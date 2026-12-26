@@ -66,9 +66,49 @@ jobs:
       - name: Performance baseline smoke (correctness gate only, no thresholds)
         run: mix run --no-start scripts/bench/run.exs --profile smoke --data-dir "$RUNNER_TEMP/s5a-data" --out "$RUNNER_TEMP/s5a-smoke"
 
+  upgrade:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    strategy:
+      matrix:
+        include:
+          - version: 0.4.0
+            sha: 78eb808fd4b4b7d8daf828a1ab1a5ac10d8c3306
+          - version: 0.5.0
+            sha: 7fe4dc4e67a39daa5ba08134d6f0ddbcbdea9c6c
+    env:
+      ERL_FLAGS: "+S 4:4"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ matrix.sha }}
+          path: .upgrade-baseline
+          persist-credentials: false
+      - uses: erlef/setup-beam@v1
+        with:
+          version-file: .tool-versions
+          version-type: strict
+      - name: Compile both releases with independent build directories
+        run: |
+          test "$(cat .upgrade-baseline/VERSION)" = "${{ matrix.version }}"
+          (cd .upgrade-baseline && mix deps.get && mix compile --force --warnings-as-errors)
+          mix deps.get
+          mix compile --force --warnings-as-errors
+      - name: Recover MQTT and AMQP stores across releases and restart again
+        run: |
+          bash scripts/qualification/upgrade.sh .upgrade-baseline
+          GRAVITON_MQ_LINUX_LOCK=flock bash scripts/qualification/upgrade.sh .upgrade-baseline
+
   interoperability:
     runs-on: ubuntu-24.04
-    timeout-minutes: 30
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        profile: [standard, durable]
     env:
       ERL_FLAGS: "+S 4:4"
     steps:
@@ -95,15 +135,23 @@ jobs:
           mix deps.get
           mix compile --warnings-as-errors
       - name: Four network roles and crash recovery against independent peers
+        if: matrix.profile == 'standard'
         run: python scripts/interop/run.py --directory "$RUNNER_TEMP/graviton-peers" --logs "$RUNNER_TEMP/interop-tests" -- mix test
       - name: Sustained four-role memory traffic and resource bounds
+        if: matrix.profile == 'standard'
         run: python scripts/interop/run.py --directory "$RUNNER_TEMP/graviton-peers" --logs "$RUNNER_TEMP/interop-soak" -- mix run --no-start scripts/interop/soak.exs --duration 300 --rate 10 --payload-bytes 2048 --logs "$RUNNER_TEMP/soak"
+      - name: Exercise both broker WALs and reopen stores under real peer traffic
+        if: matrix.profile == 'durable'
+        env:
+          DURATION: ${{ github.ref == 'refs/heads/main' && '1200' || '60' }}
+        run: python scripts/interop/run.py --directory "$RUNNER_TEMP/graviton-peers" --logs "$RUNNER_TEMP/interop-durable" -- mix run --no-start scripts/interop/soak.exs --duration "$DURATION" --rate 4 --payload-bytes 2048 --durable --logs "$RUNNER_TEMP/durable-soak"
       - name: Build seven archives and qualify three clean installed consumers
+        if: matrix.profile == 'standard'
         run: |
           elixir scripts/stage_hex.exs "$RUNNER_TEMP/graviton-hex"
           python scripts/interop/run.py --directory "$RUNNER_TEMP/graviton-peers" --logs "$RUNNER_TEMP/interop-packages" -- elixir scripts/build_hex.exs "$RUNNER_TEMP/graviton-hex"
       - name: Save peer configuration and cleanup evidence
-        if: always()
+        if: always() && matrix.profile == 'standard'
         uses: actions/upload-artifact@v4
         with:
           name: independent-peer-evidence
@@ -112,3 +160,59 @@ jobs:
             ${{ runner.temp }}/interop-packages
             ${{ runner.temp }}/interop-soak
             ${{ runner.temp }}/soak
+      - name: Save durable measurements without store contents
+        if: always() && matrix.profile == 'durable'
+        uses: actions/upload-artifact@v4
+        with:
+          name: durable-peer-evidence
+          path: |
+            ${{ runner.temp }}/interop-durable/evidence.json
+            ${{ runner.temp }}/durable-soak/summary.json
+            ${{ runner.temp }}/durable-soak/samples.jsonl
+
+  publish-source:
+    needs: [checks, upgrade, interoperability]
+    if: >-
+      github.repository == 'gsmlg-dev/graviton_mq' &&
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      startsWith(github.event.head_commit.message, 'release(source): v')
+    permissions:
+      actions: read
+      contents: write
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    concurrency: source-release
+    steps:
+      - name: Verify version, standalone tests and release notes at the tested commit
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SUBJECT: ${{ github.event.head_commit.message }}
+        run: |
+          set -euo pipefail
+          api="repos/$GITHUB_REPOSITORY"
+          read_source() {
+            gh api -H 'Accept: application/vnd.github.raw+json' "$api/contents/$1?ref=$GITHUB_SHA"
+          }
+          version=$(read_source VERSION)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          tag="v$version"
+          test "$SUBJECT" = "release(source): $tag"
+          read_source "docs/releases/$version.md" > "$RUNNER_TEMP/notes.md"
+          grep -Fxq "# GravitonMQ $version" "$RUNNER_TEMP/notes.md"
+
+          # Tests runs independently. Accept only a successful push on this SHA.
+          for attempt in {1..24}; do
+            state=$(gh api "$api/actions/workflows/test.yml/runs?branch=main&event=push&head_sha=$GITHUB_SHA" \
+              --jq '.workflow_runs[0].conclusion // "pending"')
+            case "$state" in
+              success) break ;;
+              pending) sleep 10 ;;
+              *) echo "Tests concluded with $state" >&2; exit 1 ;;
+            esac
+          done
+          test "$state" = success
+          test "$(gh api "$api/commits/main" --jq .sha)" = "$GITHUB_SHA"
+          gh api "$api/git/matching-refs/tags/$tag" |
+            jq -e --arg ref "refs/tags/$tag" 'all(.[]; .ref != $ref)'
+          gh release create "$tag" --repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" \
+            --title "$tag" --notes-file "$RUNNER_TEMP/notes.md"

@@ -483,6 +483,288 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     Queue.response(exchange, token, :gen_server.receive_response(request, 5_000))
   end
 
+  test "16 queued claims and 16 retires share two full sync barriers in FIFO order", context do
+    for {mode, barriers} <- [serial: 32, burst: 2] do
+      counts = :ets.new(:syncs, [:public])
+
+      fault = fn
+        stage, _ when stage in [:append_write, :wal_sync, :checkpoint_sync, :directory_sync] ->
+          :ets.update_counter(counts, stage, 1, {stage, 0})
+          :ok
+
+        _, _ ->
+          :ok
+      end
+
+      config =
+        config(context, Atom.to_string(mode))
+        |> put_in([:queue_options, :max_messages], 16)
+        |> put_in([:persistence, :fault_injector], fault)
+
+      queue = open!(config)
+      exchange = :ets.new(:exchange, [:public])
+      messages = Enum.map(1..16, &Integer.to_string/1)
+
+      for item <- burst(queue, exchange, Enum.map(messages, &command/1)) do
+        assert {:known, {:ok, {:accepted_durable, _}}} = response(exchange, item)
+      end
+
+      assert {:ok, lease} = Queue.register(queue, "reader", self())
+      :ets.delete_all_objects(counts)
+
+      run = fn commands ->
+        groups = if mode == :serial, do: Enum.chunk_every(commands, 1), else: [commands]
+
+        for group <- groups, item <- burst(queue, exchange, group) do
+          assert {:known, reply} = response(exchange, item)
+          reply
+        end
+      end
+
+      claims = run.(List.duplicate({:claim, "reader", lease, 1, 8192}, 16))
+
+      retires =
+        for {claim, payload} <- Enum.zip(claims, messages) do
+          assert {:ok, [{delivery, %{encoded_content: ^payload}, %{attempt: 1}}]} = claim
+          {:settle, "reader", lease, delivery.id, %Outcome.Retire{}}
+        end
+
+      assert run.(retires) == List.duplicate(:ok, 16)
+
+      assert Map.new(:ets.tab2list(counts)) == %{
+               append_write: 32,
+               wal_sync: barriers,
+               checkpoint_sync: barriers,
+               directory_sync: barriers
+             }
+
+      assert %{messages: 0, inflight: 0} = Queue.status(queue)
+      :ok = GenServer.stop(queue)
+      restored = open!(config)
+      assert %{messages: 0, inflight: 0, consumers: 0} = Queue.status(restored)
+    end
+  end
+
+  test "an uncertain claim group releases no deliveries or watches before directory sync",
+       context do
+    parent = self()
+    control = :ets.new(:claim_sync, [:public])
+
+    fault = fn
+      :directory_sync, _ ->
+        if :ets.take(control, :armed) != [] do
+          send(parent, {:sync, self()})
+
+          receive do
+            :fail -> {:unknown, :lost}
+          after
+            5_000 -> {:error, :timeout}
+          end
+        else
+          :ok
+        end
+
+      _, _ ->
+        :ok
+    end
+
+    config = config(context)
+    queue = open!(put_in(config.persistence.fault_injector, fault))
+    assert {:ok, lease} = Queue.register(queue, "reader", self())
+    for body <- ~w(a b), do: assert({:ok, _} = enqueue(queue, body, true))
+    before = Queue.status(queue)
+    :ok = Queue.watch(queue, self())
+    :ets.insert(control, {:armed, true})
+    exchange = :ets.new(:exchange, [:public])
+    claim = {:claim, "reader", lease, 1, 8192}
+    [a, b, empty] = burst(queue, exchange, [claim, claim, claim])
+    assert_receive {:sync, wal}, 5_000
+
+    for {request, token} <- [a, b] do
+      assert :timeout = :gen_server.wait_response(request, 0)
+      assert :uncertain = Queue.response(exchange, token, :timeout)
+    end
+
+    refute_receive {:amqp10_queue_changed, ^queue}, 0
+    send(wal, :fail)
+    assert_receive {:amqp10_queue_changed, ^queue}, 5_000
+
+    for item <- [a, b] do
+      assert {:known, {:error, :unknown_outcome}} = response(exchange, item)
+    end
+
+    assert {:known, {:error, :persistence_failed}} = response(exchange, empty)
+    assert %{storage: :failed, ready: 2, inflight: 0} = failed = Queue.status(queue)
+    assert failed.durable_through == before.durable_through
+    :ok = GenServer.stop(queue)
+
+    restored = open!(config)
+    assert %{consumers: 0, ready: 2, inflight: 0} = Queue.status(restored)
+    assert {:ok, fresh} = Queue.register(restored, "reader", self())
+    assert {:ok, deliveries} = Queue.claim(restored, "reader", fresh, 2, 8192)
+
+    assert [{"a", 2}, {"b", 2}] ==
+             Enum.map(deliveries, fn {_, msg, meta} -> {msg.encoded_content, meta.attempt} end)
+  end
+
+  test "a torn second retire fails both callers and recovery replays only complete records",
+       context do
+    control = :ets.new(:retire_fault, [:public])
+
+    fault = fn
+      :append_write, _ ->
+        if :ets.member(control, :armed) and :ets.update_counter(control, :armed, 1) == 2,
+          do: {:partial, 13},
+          else: :ok
+
+      _, _ ->
+        :ok
+    end
+
+    config = config(context)
+    queue = open!(put_in(config.persistence.fault_injector, fault))
+    assert {:ok, lease} = Queue.register(queue, "reader", self())
+    for body <- ~w(a b), do: assert({:ok, _} = enqueue(queue, body, true))
+    assert {:ok, entries} = Queue.claim(queue, "reader", lease, 2, 8192)
+    before = Queue.status(queue)
+    :ets.insert(control, {:armed, 0})
+    exchange = :ets.new(:exchange, [:public])
+
+    retires =
+      for {delivery, _, _} <- entries,
+          do: {:settle, "reader", lease, delivery.id, %Outcome.Retire{}}
+
+    for item <- burst(queue, exchange, retires) do
+      assert {:known, {:error, :unknown_outcome}} = response(exchange, item)
+    end
+
+    assert %{storage: :failed, messages: 2, inflight: 2} = failed = Queue.status(queue)
+    assert failed.durable_through == before.durable_through
+    assert failed.event_sequence == before.event_sequence
+    :ok = GenServer.stop(queue)
+
+    restored = open!(config)
+    assert %{consumers: 0, ready: 1, inflight: 0} = Queue.status(restored)
+    assert {:ok, fresh} = Queue.register(restored, "reader", self())
+
+    assert {:ok, [{_, %{encoded_content: "b"}, %{attempt: 2}}]} =
+             Queue.claim(restored, "reader", fresh, 2, 8192)
+  end
+
+  test "staged claims preserve lease, byte and empty results and repeated retires stay isolated",
+       context do
+    queue = open!(config(context))
+    assert {:ok, lease} = Queue.register(queue, "reader", self())
+    exchange = :ets.new(:exchange, [:public])
+    claim = {:claim, "reader", lease, 1, 8192}
+    stale = {:claim, "reader", lease + 1, 1, 8192}
+    small = {:claim, "reader", lease, 1, 1}
+
+    [a, b, skipped, one, invalid, two, empty, status] =
+      burst(queue, exchange, [
+        command("a"),
+        command("b"),
+        small,
+        claim,
+        stale,
+        claim,
+        claim,
+        :status
+      ])
+
+    assert {:known, {:ok, {:accepted_durable, committed}}} = response(exchange, a)
+    assert {:known, {:ok, {:accepted_durable, ^committed}}} = response(exchange, b)
+    assert {:known, {:ok, []}} = response(exchange, skipped)
+    assert {:known, {:ok, [{first, %{encoded_content: "a"}, _}]}} = response(exchange, one)
+    assert {:known, {:error, :stale_consumer}} = response(exchange, invalid)
+    assert {:known, {:ok, [{last, %{encoded_content: "b"}, _}]}} = response(exchange, two)
+    assert {:known, {:ok, []}} = response(exchange, empty)
+    assert {:known, %{inflight: 2, ready: 0, durable_through: ref}} = response(exchange, status)
+    assert ref.position == committed.position + 2
+
+    retire = {:settle, "reader", lease, first.id, %Outcome.Retire{}}
+    release = {:settle, "reader", lease, last.id, %Outcome.MakeAvailable{}}
+    [ok, repeated, released, again] = burst(queue, exchange, [retire, retire, release, claim])
+    assert {:known, :ok} = response(exchange, ok)
+    assert {:known, {:error, :unknown_delivery}} = response(exchange, repeated)
+    assert {:known, :ok} = response(exchange, released)
+
+    assert {:known, {:ok, [{_, %{encoded_content: "b"}, %{attempt: 2}}]}} =
+             response(exchange, again)
+  end
+
+  test "claim groups reserve headroom for each additional release before committing", context do
+    control = :ets.new(:claim_syncs, [:public])
+
+    fault = fn
+      :directory_sync, _ ->
+        if :ets.member(control, :armed) and :ets.update_counter(control, :armed, 1) == 2,
+          do: {:unknown, :lost},
+          else: :ok
+
+      _, _ ->
+        :ok
+    end
+
+    # Enough for the consumer and one worst-case release, but not two.
+    config = put_in(config(context).persistence.max_log_bytes, 18_432)
+    queue = open!(put_in(config.persistence.fault_injector, fault))
+    assert {:ok, lease} = Queue.register(queue, "reader", self())
+    for body <- ~w(a b), do: assert({:ok, _} = enqueue(queue, body, true))
+    :ets.insert(control, {:armed, 0})
+    exchange = :ets.new(:exchange, [:public])
+    claim = {:claim, "reader", lease, 1, 8192}
+    [a, b] = burst(queue, exchange, [claim, claim])
+    assert {:known, {:ok, [{_, %{encoded_content: "a"}, _}]}} = response(exchange, a)
+    assert {:known, {:error, :unknown_outcome}} = response(exchange, b)
+    assert %{storage: :failed, ready: 1, inflight: 1} = Queue.status(queue)
+    :ok = GenServer.stop(queue)
+    assert %{storage: :ready, ready: 2, inflight: 0, consumers: 0} = Queue.status(open!(config))
+  end
+
+  test "each queued caller sees only deliveries for its own lease", context do
+    queue = open!(config(context))
+    assert {:ok, first} = Queue.register(queue, "first", self())
+    for body <- ~w(a b), do: assert({:ok, _} = enqueue(queue, body, true))
+    exchange = :ets.new(:exchange, [:public])
+    parent = self()
+
+    other =
+      Task.async(fn ->
+        assert {:ok, second} = Queue.register(queue, "second", self())
+        send(parent, :registered)
+
+        receive do
+          :go -> :ok
+        end
+
+        table = :ets.new(:exchange, [:public])
+        mine = Queue.send_request(queue, table, {:claim, "second", second, 1, 8192})
+        wrong = Queue.send_request(queue, table, {:claim, "first", first, 1, 8192})
+        send(parent, :queued)
+        {response(table, mine), response(table, wrong)}
+      end)
+
+    assert_receive :registered, 5_000
+    :ok = :sys.suspend(queue)
+
+    one =
+      try do
+        item = Queue.send_request(queue, exchange, {:claim, "first", first, 1, 8192})
+        send(other.pid, :go)
+        assert_receive :queued, 5_000
+        item
+      after
+        :ok = :sys.resume(queue)
+      end
+
+    assert {:known, {:ok, [{%{consumer_id: "first"}, %{encoded_content: "a"}, _}]}} =
+             response(exchange, one)
+
+    assert {{:known, {:ok, [{%{consumer_id: "second"}, %{encoded_content: "b"}, _}]}},
+            {:known, {:error, :wrong_owner}}} = Task.await(other)
+  end
+
   test "consecutive enqueues share a barrier before any receipt, watch or following read",
        context do
     parent = self()

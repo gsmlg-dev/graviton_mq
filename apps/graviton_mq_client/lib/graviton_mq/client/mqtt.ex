@@ -429,10 +429,10 @@ defmodule GravitonMQ.Client.MQTT do
 
     Enum.each(state.machine.deliveries, fn {id, entry} ->
       if entry.delivered do
-        # Preserve the on-disk handshake phase. A durable host decision
-        # can precede PUBREC while waiting for a replay or an earlier ACK.
+        # A durable host decision can precede PUBACK/PUBREC while waiting
+        # for a retransmission or an earlier ACK on this connection.
         phase =
-          if entry.qos2_phase == :await_host and entry.ack_pending,
+          if entry.ack_pending and not entry.ack_sent,
             do: :ack_pending,
             else: entry.qos2_phase
 

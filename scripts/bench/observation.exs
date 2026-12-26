@@ -18,9 +18,24 @@ defmodule GravitonMQBench.Observation do
   end
 
   def observe([_, :amqp10, :stage], m, %{operation: op}, table)
-      when op in [:claim, :settle, :credit, :transfer, :enqueue, :group_commit] do
+      when op in [
+             :claim,
+             :settle,
+             :credit,
+             :transfer,
+             :enqueue,
+             :group_commit,
+             :claim_group_commit,
+             :retire_group_commit
+           ] do
     duration(table, op, m.duration)
-    if op == :group_commit, do: record(table, :group_size, m.count)
+
+    case op do
+      :group_commit -> record(table, :group_size, m.count)
+      :claim_group_commit -> record(table, :claim_group_size, m.count)
+      :retire_group_commit -> record(table, :retire_group_size, m.count)
+      _ -> :ok
+    end
   end
 
   def observe([_, :amqp10, :queue], m, _, table) do

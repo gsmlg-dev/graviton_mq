@@ -11,10 +11,12 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   Memory admission returns `{:ok, :accepted_in_memory}` and retains no event
   log. Opt-in local durability returns `{:ok, {:accepted_durable, commit_ref}}`
   after the event WAL reaches that durable-through boundary. Up to 16 adjacent
-  enqueues share a sync and the same inclusive end reference. Every persistent
-  transition is synchronized before its effects escape. Recovery streams real
-  logical events, validates stable identities and releases lost leases before
-  admission. Failed/unknown storage freezes further transitions explicitly.
+  enqueues share a sync and the same inclusive end reference. Single-credit
+  claims and retirements can each share a separate sync in groups of up to 16.
+  Every persistent transition is synchronized before its effects escape.
+  Recovery streams real logical events, validates stable identities and
+  releases lost leases before admission. Failed/unknown storage freezes
+  further transitions explicitly.
   A synchronous call timeout returns `{:error, :unknown_outcome}` because an
   admitted command may still execute. Asynchronous callers (`send_request/3`)
   classify a missed reply by taking the request back from their exchange:
@@ -145,22 +147,35 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     end)
   end
 
-  # Only already queued enqueues can share a commit. Keep speculative state
-  # private. A self-message bounds the wait without selective receive. Calls
-  # other than enqueues and all timer/monitor messages cross the barrier.
-  defp dispatch(
-         {:enqueue, _, _, _, _} = request,
-         waiter,
-         %{persistence: p, storage_failure: nil} = data
-       )
+  # Only already queued requests of one kind share a commit. A self-message
+  # bounds the wait without selective receive. Other requests and every
+  # timer/monitor message cross the barrier before observing queue state.
+  defp group_kind({:enqueue, _, _, _, _}), do: :enqueue
+  defp group_kind({:claim, _, _, 1, _}), do: :claim
+  defp group_kind({:settle, _, _, _, %Outcome.Retire{}}), do: :retire
+  defp group_kind(_), do: nil
+
+  defp dispatch(request, waiter, %{persistence: p, storage_failure: nil} = data)
        when not is_nil(p) do
+    kind = group_kind(request)
     pending = if data.group, do: data.group.machine, else: data.machine
     deadline = Machine.next_expiry(pending)
 
-    if deadline && deadline <= System.system_time(:millisecond) do
-      dispatch_now(request, waiter, data)
-    else
-      stage(request, waiter, data, pending)
+    cond do
+      is_nil(kind) or (is_integer(deadline) and deadline <= System.system_time(:millisecond)) ->
+        dispatch_now(request, waiter, data)
+
+      data.group && data.group.kind != kind ->
+        dispatch(request, waiter, flush(data))
+
+      # An idle single consumer needs no speculative copy, WAL size
+      # estimate or extra round trip. Enqueues retain group telemetry.
+      is_nil(data.group) and kind != :enqueue and
+          Process.info(self(), :message_queue_len) == {:message_queue_len, 0} ->
+        dispatch_now(request, waiter, data)
+
+      true ->
+        stage(kind, request, waiter, data, pending)
     end
   end
 
@@ -177,37 +192,73 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     GenServer.reply(from, :ok)
   end
 
-  defp stage(request, waiter, data, pending) do
+  defp stage(kind, request, {{caller, _}, _, _} = waiter, data, pending) do
     started = System.monotonic_time()
-    op = make_ref()
 
-    group =
-      data.group ||
-        %{
-          events: [],
-          waiters: [],
-          remaining: min(@group_bytes, Persistence.group_budget(data.persistence, pending))
-        }
-
-    with {next, [{:event, event}, {:available, _}, {:operation, ^op, {:ok, :enqueued}}]} <-
-           Machine.apply(pending, {:enqueue, op, message(request)}),
-         {:ok, size} <- Persistence.event_size(data.persistence, event),
-         true <- size <= group.remaining do
-      if is_nil(data.group), do: send(self(), :flush_enqueues)
+    with {:ok, next, event, result, charge} <-
+           prepare(request, caller, data, pending, make_ref()),
+         {:ok, size} <- Persistence.group_cost(data.persistence, event, kind),
+         group =
+           data.group ||
+             %{
+               events: [],
+               waiters: [],
+               remaining: min(@group_bytes, Persistence.group_budget(data.persistence, pending))
+             },
+         true <- size + charge <= group.remaining do
+      if is_nil(data.group), do: send(self(), :flush_group)
 
       group = %{
+        kind: kind,
         machine: next,
         events: [event | group.events],
-        waiters: [{waiter, started} | group.waiters],
-        remaining: group.remaining - size
+        waiters: [{waiter, started, result} | group.waiters],
+        remaining: group.remaining - size - charge
       }
 
       data = %{data | group: group}
       if length(group.events) == @group_size, do: flush(data), else: data
     else
+      :empty when is_nil(data.group) ->
+        # Avoid a second scan of excluded or oversized messages.
+        GravitonMQ.Runtime.Telemetry.queue(data.machine, started, {:ok, 0})
+        reply(waiter, {:ok, []})
+        data
+
       # Re-evaluate after the earlier commit. Isolate capacity and validation
       # failures and retain support for individually larger WAL records.
-      _ -> dispatch_now(request, waiter, data)
+      _ ->
+        dispatch_now(request, waiter, data)
+    end
+  end
+
+  defp prepare({:enqueue, _, _, _, _} = request, _, _, pending, op) do
+    with {next, [{:event, event}, {:available, _}, {:operation, ^op, {:ok, :enqueued}}]} <-
+           Machine.apply(pending, {:enqueue, op, message(request)}) do
+      {:ok, next, event, :receipt, 0}
+    end
+  end
+
+  defp prepare({:claim, id, generation, 1, bytes}, caller, data, pending, op) do
+    with :ok <- lease_controller(data, id, generation, caller),
+         :ok <- claim_limit(pending, id, 1),
+         {next,
+          [{:event, event}, {:delivery, delivery, message, metadata}, {:operation, ^op, {:ok, 1}}]} <-
+           Machine.apply(pending, {:claim, op, id, generation, 1, bytes}) do
+      # Include the retained reply in the bounded group even though the WAL
+      # event references only the message ID.
+      {:ok, next, event, {:ok, [{delivery, message, metadata}]}, metadata.charged_bytes}
+    else
+      {_, [{:operation, ^op, {:ok, 0}}]} -> :empty
+      _ -> :single
+    end
+  end
+
+  defp prepare({:settle, id, generation, ref, outcome}, caller, data, pending, op) do
+    with :ok <- lease_controller(data, id, generation, caller),
+         {next, [{:event, event}, {:operation, ^op, {:ok, :settled}}]} <-
+           Machine.apply(pending, {:settle, op, id, generation, ref, outcome}) do
+      {:ok, next, event, :ok, 0}
     end
   end
 
@@ -216,20 +267,31 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   defp flush(%{group: group} = data) do
     events = Enum.reverse(group.events)
 
-    {next, result} =
+    next =
       case Persistence.commit(data.persistence, events, data.machine, group.machine) do
-        {:ok, p} ->
-          {%{data | persistence: p, machine: group.machine},
-           {:ok, {:accepted_durable, p.durable}}}
-
-        {:error, reason} ->
-          {%{data | storage_failure: reason}, {:error, reason}}
+        {:ok, p} -> %{data | persistence: p, machine: group.machine}
+        {:error, reason} -> %{data | storage_failure: reason}
       end
 
-    [{_, first} | _] = waiters = Enum.reverse(group.waiters)
-    GravitonMQ.Runtime.Telemetry.stage(:group_commit, first, length(events))
+    [{_, first, _} | _] = waiters = Enum.reverse(group.waiters)
 
-    for {waiter, started} <- waiters do
+    stage =
+      case group.kind do
+        :enqueue -> :group_commit
+        :claim -> :claim_group_commit
+        :retire -> :retire_group_commit
+      end
+
+    GravitonMQ.Runtime.Telemetry.stage(stage, first, length(events))
+
+    for {waiter, started, prepared} <- waiters do
+      result =
+        cond do
+          next.storage_failure -> {:error, next.storage_failure}
+          prepared == :receipt -> {:ok, {:accepted_durable, next.persistence.durable}}
+          true -> prepared
+        end
+
       GravitonMQ.Runtime.Telemetry.queue(next.machine, started, result)
       reply(waiter, result)
     end

@@ -41,7 +41,8 @@ WAL mode is `:events` or `:opaque`. The status categories are `:ok`, `:error`
 and `:unknown_outcome`. Use sync request counts to observe sharing at a single
 WAL owner. One snapshot may represent multiple MQTT decisions even when the
 WAL sees one request. A durable AMQP queue can issue one WAL request for
-up to 16 enqueues. Compare `records` with `requests` on an append and
+up to 16 enqueues, single-credit claims or Retire settlements of a single kind.
+Compare `records` with `requests` on an append and
 correlate with queue results. An append alone is insufficient to count
 successfully synchronized publications. A large AMQP recovery can append multiple chunks before
 one final sync. No event replaces an acknowledgement or a durable CommitRef.
@@ -57,6 +58,12 @@ metadata is the operation. Count is one except for a group.
 | `:transfer` | Send command to its resolution, potentially including remote settlement |
 | `:claim`, `:enqueue`, `:settle` | Queue request to the Manager receiving an on-time reply, including queue wait and storage work |
 | `:group_commit` | First staged enqueue to commit result before releasing replies, with the number of enqueues in the group |
+| `:claim_group_commit` | First staged single-credit claim to commit result, with claim count |
+| `:retire_group_commit` | First staged Retire settlement to commit result, with settlement count |
+
+A serial claim or retirement that bypasses staging has no group sample.
+Grouped counts include attempted transitions. Check queue and WAL status
+separately for failures.
 
 These intervals overlap. Do not add them to estimate end-to-end latency or
 interpret a completed interval as success. Timed out or abandoned queue

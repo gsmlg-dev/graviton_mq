@@ -104,23 +104,102 @@ defmodule GravitonMQ.MQTTClient.PersistenceFaultTest do
     end
   end
 
-  test "host ACK fails explicitly before PUBREC when synchronization fails", context do
-    {client, socket} = connected!(context)
-    monitor = Process.monitor(client)
-    assert :ok = Client.request(client, 1)
-    # Independent wire PUBLISH, QoS2, packet ID 7, no properties.
-    :ok = :gen_tcp.send(socket, <<0x34, 9, 0, 1, ?a, 0, 7, 0, "msg">>)
-    assert_receive {:graviton_mq, ^client, {:delivery, delivery, _}}, 2_000
+  for {flags, ack} <- [{0x32, "PUBACK"}, {0x34, "PUBREC"}] do
+    @flags flags
+    test "host ACK fails explicitly before #{ack} when synchronization fails", context do
+      {client, socket} = connected!(context)
+      monitor = Process.monitor(client)
+      assert :ok = Client.request(client, 1)
+      # Independent wire PUBLISH, packet ID 7, no properties.
+      :ok = :gen_tcp.send(socket, <<@flags, 9, 0, 1, ?a, 0, 7, 0, "msg">>)
+      assert_receive {:graviton_mq, ^client, {:delivery, delivery, _}}, 2_000
 
-    :sys.replace_state(client, fn state ->
-      Process.put(:mqtt_persistence_fault, :sync)
-      state
-    end)
+      :sys.replace_state(client, fn state ->
+        Process.put(:mqtt_persistence_fault, :sync)
+        state
+      end)
 
-    assert {:error, {:persistence, {:failed, :eio}}} = Client.ack(client, delivery)
-    assert_receive {:graviton_mq, ^client, {:storage_error, {:failed, :eio}}}, 2_000
-    assert {:error, :closed} = :gen_tcp.recv(socket, 0, 1_000)
-    assert_receive {:DOWN, ^monitor, :process, ^client, :normal}, 2_000
+      assert {:error, {:persistence, {:failed, :eio}}} = Client.ack(client, delivery)
+      assert_receive {:graviton_mq, ^client, {:storage_error, {:failed, :eio}}}, 2_000
+      assert {:error, :closed} = :gen_tcp.recv(socket, 0, 1_000)
+      assert_receive {:DOWN, ^monitor, :process, ^client, :normal}, 2_000
+    end
+  end
+
+  for version <- [:v5, :v3_1_1] do
+    @version version
+    test "#{version} QoS1 pending host decision survives two restarts and waits for DUP",
+         context do
+      {first, socket} = connected!(context, version: @version)
+      :ok = Client.request(first, 1)
+      :ok = :gen_tcp.send(socket, qos1(@version, false, ?a))
+      assert_receive {:graviton_mq, ^first, {:delivery, _, _}}, 2_000
+      kill!(first)
+
+      {second, socket} = connected!(context, version: @version, session_present: true)
+      assert_receive {:graviton_mq, ^second, {:recovered_delivery, handle, _, nil}}, 2_000
+      :ok = Client.ack(second, handle)
+      assert {:error, :timeout} = :gen_tcp.recv(socket, 0, 50)
+      kill!(second)
+
+      {third, socket} = connected!(context, version: @version, session_present: true)
+
+      assert_receive {:graviton_mq, ^third, {:recovered_delivery, pending, _, :ack_pending}},
+                     2_000
+
+      assert {:error, :ack_pending} = Client.ack(third, pending)
+      assert {:error, :timeout} = :gen_tcp.recv(socket, 0, 50)
+      :ok = :gen_tcp.send(socket, qos1(@version, true, ?a))
+      assert {:ok, <<0x40, 2, 0, 7>>} = :gen_tcp.recv(socket, 4, 2_000)
+      assert Client.status(third).deliveries == 0
+
+      :ok = Client.request(third, 1)
+      :ok = :gen_tcp.send(socket, qos1(@version, false, ?b))
+      assert_receive {:graviton_mq, ^third, {:delivery, next, %{payload: "b"}}}, 2_000
+      assert {:error, :timeout} = :gen_tcp.recv(socket, 0, 50)
+      :ok = Client.ack(third, next)
+      assert {:ok, <<0x40, 2, 0, 7>>} = :gen_tcp.recv(socket, 4, 2_000)
+    end
+
+    test "#{version} crash after commit before PUBACK permits a fresh at-least-once delivery",
+         context do
+      {first, socket} = connected!(context, version: @version)
+      :ok = Client.request(first, 1)
+      :ok = :gen_tcp.send(socket, qos1(@version, false, ?a))
+      assert_receive {:graviton_mq, ^first, {:delivery, {^first, id} = handle, _}}, 2_000
+
+      :sys.replace_state(first, fn state ->
+        Process.put(:mqtt_persistence_fault, :kill_after_directory)
+        state
+      end)
+
+      assert catch_exit(Client.ack(first, handle))
+      assert {:error, :closed} = :gen_tcp.recv(socket, 0, 2_000)
+      {second, socket} = connected!(context, version: @version, session_present: true)
+      refute_received {:graviton_mq, ^second, {:recovered_delivery, _, _, _}}
+      assert {:error, :timeout} = :gen_tcp.recv(socket, 0, 50)
+      :ok = Client.request(second, 1)
+      :ok = :gen_tcp.send(socket, qos1(@version, true, ?a))
+      assert_receive {:graviton_mq, ^second, {:delivery, {^second, next}, %{dup: true}}}, 2_000
+      assert next > id
+      :ok = Client.ack(second, {second, next})
+      assert {:ok, <<0x40, 2, 0, 7>>} = :gen_tcp.recv(socket, 4, 2_000)
+    end
+  end
+
+  defp kill!(pid) do
+    monitor = Process.monitor(pid)
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}, 2_000
+  end
+
+  defp qos1(version, dup, byte) do
+    flags = if dup, do: 0x3A, else: 0x32
+
+    case version do
+      :v5 -> <<flags, 7, 0, 1, ?a, 0, 7, 0, byte>>
+      :v3_1_1 -> <<flags, 6, 0, 1, ?a, 0, 7, byte>>
+    end
   end
 
   test "a crash after terminal-result synchronization recovers the outbox before any ordinary success",
@@ -250,10 +329,15 @@ defmodule GravitonMQ.MQTTClient.PersistenceFaultTest do
     on_exit(fn -> :gen_tcp.close(listener) end)
     {:ok, port} = :inet.port(listener)
 
+    version = Keyword.get(options, :version, :v5)
+    present = if Keyword.get(options, :session_present, false), do: 1, else: 0
+
     client =
       start_supervised!(
         {Client,
          [
+           version: version,
+           clean_start: version == :v5,
            client_id: "durable",
            host: "127.0.0.1",
            port: port,
@@ -269,8 +353,12 @@ defmodule GravitonMQ.MQTTClient.PersistenceFaultTest do
       )
 
     {:ok, socket} = :gen_tcp.accept(listener, 2_000)
-    {:ok, <<0x10, _::binary>>} = :gen_tcp.recv(socket, 0, 2_000)
-    :ok = :gen_tcp.send(socket, <<0x20, 3, 0, 0, 0>>)
+    {:ok, <<0x10, size>>} = :gen_tcp.recv(socket, 2, 2_000)
+    level = if version == :v5, do: 5, else: 4
+    {:ok, <<0, 4, "MQTT", ^level, flags, _::binary>>} = :gen_tcp.recv(socket, size, 2_000)
+    if present == 1 or version == :v3_1_1, do: assert(flags == 0)
+    connack = if version == :v5, do: <<0x20, 3, present, 0, 0>>, else: <<0x20, 2, present, 0>>
+    :ok = :gen_tcp.send(socket, connack)
     assert_receive {:graviton_mq, ^client, {:connected, _}}, 2_000
     {client, socket}
   end

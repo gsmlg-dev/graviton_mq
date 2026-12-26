@@ -1,7 +1,7 @@
 # Run through scripts/interop/run.py so Mosquitto/Artemis are real pinned peers:
 # mix run --no-start scripts/interop/soak.exs --duration 10 --rate 10 --payload-bytes 2048 --logs /tmp/soak
-# Memory profiles only. This is sustained network qualification, not crash,
-# storage durability, TLS, clustering or unbounded production load acceptance.
+# Optional --durable exercises both local broker WALs and reopens the drained stores.
+# Power loss, TLS, clustering and external broker persistence are outside this probe.
 defmodule GravitonMQ.Interop.Soak do
   alias GravitonMQ.AMQP10.{Outcome, Value}
   alias GravitonMQ.AMQP10.Codec.Message
@@ -14,8 +14,14 @@ defmodule GravitonMQ.Interop.Soak do
     config = options(arguments)
     File.mkdir_p!(config.logs)
     samples = Path.join(config.logs, "samples.jsonl")
-    if File.exists?(samples), do: raise("choose a new soak evidence directory")
+
+    if File.exists?(samples) or File.exists?(Path.join(config.logs, "summary.json")),
+      do: raise("choose a new soak evidence directory")
+
     {:ok, _} = Application.ensure_all_started(:ssl)
+    if config.durable, do: File.mkdir!(Path.join(config.logs, "stores"))
+    {:ok, _} = Application.ensure_all_started(:telemetry)
+    {handler, counters} = track_wal()
     Process.put(:soak_workers, [])
     Process.put(:soak_os_pids, [])
     Process.put(:soak_broker, nil)
@@ -53,15 +59,24 @@ defmodule GravitonMQ.Interop.Soak do
 
         eventually(fn -> drained?(broker, config.address) end, now() + 5_000)
 
+        duration = now() - started
+        final = broker_status(broker, config.address)
+        wal = wal_counts(counters)
+        reopened = verify_stores(broker, config, wal)
+
         {:ok,
          %{
            status: :PASS,
-           duration_ms: now() - started,
+           duration_ms: duration,
+           wal: wal,
+           reopened: reopened,
            roles: results,
-           final_broker: broker_status(broker, config.address)
+           final_broker: final
          }}
       rescue
         error -> {:error, error, __STACKTRACE__}
+      after
+        :telemetry.detach(handler)
       end
 
     cleanup = cleanup()
@@ -69,7 +84,9 @@ defmodule GravitonMQ.Interop.Soak do
     summary =
       case outcome do
         {:ok, summary} ->
-          Map.put(summary, :cleanup, cleanup)
+          if Enum.all?(Map.values(cleanup)),
+            do: Map.put(summary, :cleanup, cleanup),
+            else: Map.merge(summary, %{cleanup: cleanup, status: :FAIL})
 
         {:error, error, _stack} ->
           %{status: :FAIL, error: Exception.message(error), cleanup: cleanup}
@@ -92,7 +109,13 @@ defmodule GravitonMQ.Interop.Soak do
   defp options(arguments) do
     {options, rest, invalid} =
       OptionParser.parse(arguments,
-        strict: [duration: :integer, rate: :integer, payload_bytes: :integer, logs: :string]
+        strict: [
+          durable: :boolean,
+          duration: :integer,
+          rate: :integer,
+          payload_bytes: :integer,
+          logs: :string
+        ]
       )
 
     if rest != [] or invalid != [],
@@ -102,12 +125,13 @@ defmodule GravitonMQ.Interop.Soak do
     rate = Keyword.get(options, :rate, env_integer("GRAVITON_SOAK_RATE", 10))
     bytes = Keyword.get(options, :payload_bytes, env_integer("GRAVITON_SOAK_PAYLOAD_BYTES", 2048))
 
-    unless duration in 5..3600 and rate in 1..50 and bytes in 16..16_384,
-      do: raise("soak bounds: duration5..3600, rate1..50, payload16..16384")
+    unless duration in 5..86400 and rate in 1..50 and bytes in 16..16_384,
+      do: raise("soak bounds: duration5..86400, rate1..50, payload16..16384")
 
     unique = System.unique_integer([:positive])
 
     %{
+      durable: Keyword.get(options, :durable, false),
       duration: duration,
       rate: rate,
       payload_bytes: bytes,
@@ -125,6 +149,76 @@ defmodule GravitonMQ.Interop.Soak do
     }
   end
 
+  defp persistence(%{durable: false}, _), do: nil
+
+  defp persistence(config, role) do
+    limit = if role == :mqtt, do: :max_snapshot_bytes, else: :max_record_bytes
+
+    [
+      {limit, 524_288},
+      directory: Path.join([config.logs, "stores", to_string(role)]),
+      stream_id: "soak-#{role}",
+      max_log_bytes: 2_097_152
+    ]
+  end
+
+  # MQTT snapshots are opaque records. AMQP persists queue events.
+  @slots [:append, :records, :sync, :compact, :errors]
+  defp track_wal do
+    id = make_ref()
+    counters = Map.new([:opaque, :events], &{&1, :counters.new(length(@slots), [])})
+    events = for op <- [:append, :sync, :compact], do: [:graviton_mq, :wal, op]
+    :ok = :telemetry.attach_many(id, events, &__MODULE__.wal_event/4, counters)
+    {id, counters}
+  end
+
+  def wal_event([_, :wal, op], measurements, metadata, counters) do
+    ref = Map.fetch!(counters, metadata.mode)
+
+    case {metadata.status, op} do
+      {:ok, :append} ->
+        :counters.add(ref, 1, 1)
+        :counters.add(ref, 2, measurements.records)
+
+      {:ok, :sync} ->
+        :counters.add(ref, 3, 1)
+
+      {:ok, :compact} ->
+        :counters.add(ref, 4, 1)
+
+      _ ->
+        :counters.add(ref, 5, 1)
+    end
+  end
+
+  defp wal_counts(counters) do
+    Map.new([mqtt: :opaque, amqp: :events], fn {role, mode} ->
+      counts =
+        Map.new(Enum.with_index(@slots, 1), fn {name, i} ->
+          {name, :counters.get(Map.fetch!(counters, mode), i)}
+        end)
+
+      {role, counts}
+    end)
+  end
+
+  defp verify_stores(_, %{durable: false}, _), do: nil
+
+  defp verify_stores(broker, config, wal) do
+    for {role, counts} <- wal do
+      unless counts.errors == 0 and counts.sync > 0 and counts.records > 0,
+        do: raise("invalid #{role} WAL activity: #{inspect(counts)}")
+    end
+
+    :ok = Supervisor.stop(broker, :normal, 5_000)
+    {:ok, fresh} = broker(config)
+    Process.put(:soak_broker, fresh)
+    eventually(fn -> drained?(fresh, config.address) end, now() + 5_000)
+    status = broker_status(fresh, config.address)
+    true = status.mqtt.sessions == 1
+    status
+  end
+
   defp broker(config) do
     listener = [[transport: :tcp, ip: {127, 0, 0, 1}, port: 0]]
 
@@ -132,6 +226,7 @@ defmodule GravitonMQ.Interop.Soak do
       name: nil,
       runtime_supervisor_name: nil,
       mqtt: [
+        persistence: persistence(config, :mqtt),
         auth: :anonymous,
         tick_interval: 20,
         listeners: listener,
@@ -147,6 +242,7 @@ defmodule GravitonMQ.Interop.Soak do
         max_offline_bytes: 1_048_576
       ],
       amqp10: [
+        persistence: persistence(config, :amqp),
         container_id: config.address,
         auth: :anonymous,
         queues: [config.address],
@@ -368,7 +464,14 @@ defmodule GravitonMQ.Interop.Soak do
     end
   end
 
-  defp operation(_client, result), do: raise("command admission failed: #{inspect(result)}")
+  defp operation(client, result) do
+    receive do
+      {:graviton_mq, ^client, {:disconnected, reason}} ->
+        raise("client disconnected before admission: #{inspect(reason)}")
+    after
+      0 -> raise("command admission failed: #{inspect(result)}")
+    end
+  end
 
   defp loop(config, parent, role, roundtrip) do
     start = now()
@@ -459,6 +562,8 @@ defmodule GravitonMQ.Interop.Soak do
       "--payload-bytes",
       to_string(config.payload_bytes)
     ]
+
+    args = if config.durable, do: args ++ ["--durable"], else: args
 
     port =
       Port.open({:spawn_executable, executable}, [
@@ -718,15 +823,26 @@ defmodule GravitonMQ.Interop.Soak do
       if Process.alive?(worker.pid), do: Process.exit(worker.pid, :kill)
     end
 
+    # Port closure can precede reaping the helper. Use the same bounded
+    # cleanup deadline and report any surviving OS process.
+    os_pids = Process.get(:soak_os_pids, [])
+    for os_pid <- os_pids, do: wait_for_exit(os_pid, deadline)
+
     broker = Process.get(:soak_broker)
     if is_pid(broker) and Process.alive?(broker), do: Supervisor.stop(broker, :normal, 5_000)
 
     %{
       workers_stopped: Enum.all?(workers, &(not Process.alive?(&1.pid))),
       broker_stopped: is_nil(broker) or not Process.alive?(broker),
-      python_peers_stopped:
-        Enum.all?(Process.get(:soak_os_pids, []), &(not File.exists?("/proc/#{&1}")))
+      python_peers_stopped: Enum.all?(os_pids, &(not File.exists?("/proc/#{&1}")))
     }
+  end
+
+  defp wait_for_exit(os_pid, deadline) do
+    if File.exists?("/proc/#{os_pid}") and now() < deadline do
+      Process.sleep(20)
+      wait_for_exit(os_pid, deadline)
+    end
   end
 
   defp wait_stopped(pid, deadline) do

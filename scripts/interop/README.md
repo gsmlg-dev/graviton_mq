@@ -33,11 +33,32 @@ retirement, and client-owned QoS2 delivery recovery through Mosquitto.
 The bounded soak runs all four paths concurrently, one outstanding round trip
 per role, alternating MQTT QoS1/2 and explicitly settling AMQP deliveries.
 It checks exact payload order/bytes, counted progress, VM/peer resources and
-drained queues/connections before cleanup. Duration is 5–3600 seconds, rate
-1–50 per role per second and payload16–16384 bytes. This exercises memory/TCP
-profiles; it does not establish durability, TLS or unbounded-load behavior.
-The CI duration is five minutes; longer local results retain their exact
-duration and limits in the qualification record.
+drained queues/connections before cleanup. Duration is 5–86400 seconds,
+rate 1–50 per role per second and payload 16–16384 bytes. Memory/TCP is the
+default. The optional Linux `--durable` profile enables both local broker
+WALs, a persistent Paho session and durable Proton messages. It requires
+successful WAL activity on both paths, zero observed WAL errors and a clean
+reopen with one retained MQTT session and an empty AMQP queue. It does not
+test power loss, TLS or remote broker persistence.
+
+```bash
+python scripts/interop/run.py --directory /tmp/graviton-peers \
+  --logs /tmp/durable-peers -- mix run --no-start scripts/interop/soak.exs \
+  --duration 1200 --rate 4 --payload-bytes 2048 --durable --logs /tmp/durable-run
+```
+
+Choose a fresh evidence directory on the disk under test. WAL and checkpoint
+files remain in `stores/` for inspection. Publish only `samples.jsonl`,
+`summary.json` and the wrapper's `evidence.json`. The summary counts
+successful append calls, appended records, sync operations and compactions
+through drain. Failed or indeterminate WAL operations count as errors.
+The wrapper records early broker exits separately from cleanup. A missing
+summary, nonzero exit or failed cleanup invalidates a run.
+
+CI runs the five-minute memory profile and a separate durable job. The
+durable interval is 20 minutes on main and 60 seconds for tags and pull
+requests. For a 24-hour run on target hardware, pass `--duration 86400`
+and budget disk space for one JSON sample per second.
 
 Omitting the command from `run.py` performs the startup probe. It validates
 the real AMQP header over TCP and verified TLS, restricts peer listeners to loopback, chooses temporary

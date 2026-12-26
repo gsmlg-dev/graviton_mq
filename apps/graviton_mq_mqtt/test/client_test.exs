@@ -2,7 +2,18 @@ defmodule GravitonMQ.MQTT.ClientTest do
   use ExUnit.Case, async: true
 
   alias GravitonMQ.MQTT.Client
-  alias GravitonMQ.MQTT.Packet.{Connect, Connack, Disconnect, Pingreq, Pingresp, Puback, Publish}
+
+  alias GravitonMQ.MQTT.Packet.{
+    Connect,
+    Connack,
+    Disconnect,
+    Pingreq,
+    Pingresp,
+    Puback,
+    Pubrec,
+    Publish
+  }
+
   alias GravitonMQ.MQTT.Packet.{Suback, Subscribe, Unsuback, Unsubscribe, Will}
 
   defp connect(properties \\ []) do
@@ -681,12 +692,139 @@ defmodule GravitonMQ.MQTT.ClientTest do
         {state, Enum.filter(effects, &match?({:send, %Puback{}, _}, &1))}
       end)
 
-    {_state, effects} = Client.transition(state, {:ack, 1, 31})
+    {state, []} = Client.transition(state, {:ack, 1, 31})
+    assert state.received_inflight == MapSet.new()
 
-    assert effects == [
-             {:send, %Puback{packet_id: 9}, {:ack, 9}},
-             {:send, %Puback{packet_id: 3}, {:ack, 3}}
-           ]
+    {state, [{:send, %Puback{packet_id: 9}, _}]} =
+      Client.transition(state, {:packet, 2, %{first | dup: true}, 32})
+
+    {state, [{:send, %Puback{packet_id: 3}, _}]} =
+      Client.transition(state, {:packet, 2, %{second | dup: true}, 33})
+
+    assert state.deliveries == %{}
+    assert state.received_inflight == MapSet.new()
+  end
+
+  test "uncertain PUBACK releases the delivery and a lost ACK allows QoS1 redelivery" do
+    state =
+      online([],
+        max_deliveries: 1,
+        reconnect_max: 1,
+        connect_properties: [session_expiry_interval: 60]
+      )
+
+    packet = %Publish{topic: "a", payload: "x", qos: 1, packet_id: 7}
+    {state, _} = Client.transition(state, {:demand, 1, 9})
+    {state, [{:notify, {:delivery, 1, _}}]} = Client.transition(state, {:packet, 1, packet, 10})
+    {state, [{:send, %Puback{}, token}]} = Client.transition(state, {:ack, 1, 11})
+
+    for replay <- [%{packet | dup: true}, %{packet | payload: "new"}, %{packet | packet_id: 8}] do
+      {connected, [{:notify, {:connected, _}}]} = resume_at(state, 30)
+      assert connected.incoming == %{}
+      assert connected.deliveries == %{}
+      {ready, []} = Client.transition(connected, {:demand, 1, 31})
+
+      {pending, [{:notify, {:delivery, 2, ^replay}}]} =
+        Client.transition(ready, {:packet, 2, replay, 32})
+
+      {^pending, []} = Client.transition(pending, {:sent, 1, token, :ok, 33})
+      assert pending.received_inflight == MapSet.new([2])
+      {_, [{:send, %Puback{packet_id: id}, _}]} = Client.transition(pending, {:ack, 2, 34})
+      assert id == replay.packet_id
+    end
+  end
+
+  test "a late PUBACK write receipt cannot delete a subsequent use of the same ID" do
+    packet = %Publish{topic: "a", payload: "x", qos: 1, packet_id: 7}
+    {state, _} = Client.transition(online(), {:demand, 2, 9})
+    {state, _} = Client.transition(state, {:packet, 1, packet, 10})
+    {state, [{:send, %Puback{}, token}]} = Client.transition(state, {:ack, 1, 11})
+
+    {state, [{:notify, {:delivery, 2, _}}]} =
+      Client.transition(state, {:packet, 1, %{packet | qos: 2, payload: "new"}, 12})
+
+    {state, []} = Client.transition(state, {:sent, 1, token, :ok, 13})
+    assert state.incoming == %{7 => 2}
+    assert state.deliveries[2].packet.qos == 2
+    assert state.received_inflight == MapSet.new([2])
+  end
+
+  test "an uncertain first PUBACK can precede an older host handle without blocking or reordering" do
+    state =
+      online([],
+        max_deliveries: 2,
+        reconnect_max: 1,
+        connect_properties: [session_expiry_interval: 60]
+      )
+
+    first = %Publish{topic: "a", payload: "1", qos: 1, packet_id: 9}
+    second = %{first | payload: "2", packet_id: 3}
+    {state, _} = Client.transition(state, {:demand, 2, 9})
+    {state, _} = Client.transition(state, {:packet, 1, first, 10})
+    {state, _} = Client.transition(state, {:packet, 1, second, 11})
+    {state, [{:send, %Puback{packet_id: 9}, _}]} = Client.transition(state, {:ack, 1, 12})
+    {state, [{:notify, {:connected, _}}]} = resume_at(state, 30)
+    {state, []} = Client.transition(state, {:ack, 2, 31})
+    {state, []} = Client.transition(state, {:demand, 1, 32})
+
+    {state, [{:notify, {:delivery, 3, _}}]} =
+      Client.transition(state, {:packet, 2, %{first | dup: true}, 33})
+
+    {state, []} = Client.transition(state, {:packet, 2, %{second | dup: true}, 34})
+    {state, []} = Client.transition(state, {:packet, 2, %{second | dup: true}, 35})
+    assert state.received_inflight == MapSet.new([2, 3])
+
+    {state, [{:send, %Puback{packet_id: 9}, _}, {:send, %Puback{packet_id: 3}, _}]} =
+      Client.transition(state, {:ack, 3, 36})
+
+    assert state.incoming == %{}
+    assert state.received_inflight == MapSet.new()
+  end
+
+  test "a pending QoS1 host decision cannot acknowledge a mismatched replay" do
+    state = online([], reconnect_max: 1, connect_properties: [session_expiry_interval: 60])
+    packet = %Publish{topic: "a", payload: "1", qos: 1, packet_id: 9}
+    {state, _} = Client.transition(state, {:demand, 1, 9})
+    {state, _} = Client.transition(state, {:packet, 1, packet, 10})
+    {state, _} = resume_at(state, 30)
+    {state, []} = Client.transition(state, {:ack, 1, 31})
+
+    for wrong <- [packet, %{packet | dup: true, payload: "changed"}] do
+      {stopped, effects} = Client.transition(state, {:packet, 2, wrong, 32})
+      assert {:close, :packet_identifier_in_use} in effects
+      refute Enum.any?(effects, &match?({:send, %Puback{}, _}, &1))
+      assert stopped.received_inflight == MapSet.new()
+    end
+  end
+
+  test "replay preserves the order of User Properties across other property types" do
+    for {qos, reply} <- [{1, Puback}, {2, Pubrec}] do
+      state = online([], reconnect_max: 1, connect_properties: [session_expiry_interval: 60])
+      a = {:user_property, {"x", "a"}}
+      b = {:user_property, {"x", "b"}}
+      type = {:content_type, "text/plain"}
+
+      packet = %Publish{
+        topic: "q",
+        payload: "x",
+        qos: qos,
+        packet_id: 7,
+        properties: [a, type, b]
+      }
+
+      {state, _} = Client.transition(state, {:demand, 1, 9})
+      {state, _} = Client.transition(state, {:packet, 1, packet, 10})
+      {state, _} = resume_at(state, 30)
+      {state, []} = Client.transition(state, {:ack, 1, 31})
+      reordered = %{packet | dup: true, properties: [type, a, b]}
+
+      assert {_, [{:send, %{__struct__: ^reply, packet_id: 7}, _}]} =
+               Client.transition(state, {:packet, 2, reordered, 32})
+
+      changed = %{packet | dup: true, properties: [type, b, a]}
+      {_, effects} = Client.transition(state, {:packet, 2, changed, 32})
+      assert {:close, :packet_identifier_in_use} in effects
+    end
   end
 
   test "expired later incoming publications wait for earlier PUBACK order" do
@@ -753,8 +891,9 @@ defmodule GravitonMQ.MQTT.ClientTest do
     state = online([], reconnect_max: 1, connect_properties: [session_expiry_interval: 60])
     {state, _} = Client.transition(state, {:demand, 1, 9})
     {state, _} = Client.transition(state, {:packet, 1, first, 10})
-    {state, [{:send, %Puback{}, _}]} = Client.transition(state, {:ack, 1, 11})
-    {state, effects} = resume_at(state, 30, maximum_packet_size: 3)
+    {state, [{:notify, {:connected, _}}]} = resume_at(state, 30, maximum_packet_size: 3)
+    {state, []} = Client.transition(state, {:ack, 1, 31})
+    {state, effects} = Client.transition(state, {:packet, 2, %{first | dup: true}, 32})
     assert state.phase == :stopped
     refute Enum.any?(effects, &match?({:send, %Puback{}, _}, &1))
     assert {:close, :peer_packet_size} in effects

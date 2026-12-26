@@ -117,7 +117,17 @@ defmodule GravitonMQBench.FairnessTest do
       operation: :group_commit
     })
 
+    for {op, count} <- [claim_group_commit: 4, retire_group_commit: 3] do
+      :telemetry.execute([:graviton_mq, :amqp10, :stage], %{duration: us.(56), count: count}, %{
+        operation: op
+      })
+    end
+
     result = Observation.snapshot(table)
+    assert result.claim_group_size.p99 == 4
+    assert result.retire_group_size.p99 == 3
+    assert result["claim_group_commit_us"].p99 == 56
+    assert result["retire_group_commit_us"].p99 == 56
     assert result["wal_wait_us"].p99 == 3
     assert result["wal_file_sync_us"].p99 == 20
     assert result["checkpoint_sync_us"].p99 == 23

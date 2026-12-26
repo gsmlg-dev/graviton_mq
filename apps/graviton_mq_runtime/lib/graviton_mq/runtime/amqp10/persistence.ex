@@ -123,8 +123,14 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
     :exit, _ -> 0
   end
 
-  def event_size(persistence, event),
-    do: WAL.Codec.measure(event, :events, persistence.max_record_bytes)
+  # group_budget/2 reserves only existing leases and claims. Every newly
+  # staged claim needs its own crash release. Do not spend the space freed
+  # by retires until the whole group is durable.
+  def group_cost(persistence, event, kind) do
+    with {:ok, size} <- WAL.Codec.measure(event, :events, persistence.max_record_bytes) do
+      {:ok, size + if(kind == :claim, do: @release_bound, else: 0)}
+    end
+  end
 
   def commit(persistence, events), do: persistence |> write(events) |> full_log()
 

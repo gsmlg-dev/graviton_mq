@@ -67,6 +67,35 @@ defmodule GravitonMQ.MQTTClient.CheckpointTest do
     assert recovered.disconnected_at == -10_000
   end
 
+  test "v1 QoS1 PUBACK in doubt is retired on restore, preserving unsent host decisions" do
+    {:ok, fresh} = Machine.new(%Connect{version: :v5, clean_start: true, client_id: "one"})
+
+    old = %{
+      packet: %Publish{qos: 1, packet_id: 7, topic: "a", payload: "old"},
+      delivered: true,
+      ack_pending: true,
+      ack_sent: true,
+      received_at: 0,
+      qos2_phase: nil
+    }
+
+    waiting = %{old | ack_sent: false, packet: %{old.packet | packet_id: 8}}
+
+    machine = %{
+      fresh
+      | incoming: %{7 => 1, 8 => 2},
+        deliveries: %{1 => old, 2 => waiting},
+        next_delivery_id: 3
+    }
+
+    meta = %{next_operation: 1, deadlines: %{}, results: %{}}
+    {:ok, snapshot} = Checkpoint.capture(machine, meta, 0, 0)
+    {:ok, restored, _} = Checkpoint.restore(snapshot, fresh, 0, 0)
+    assert restored.incoming == %{8 => 2}
+    assert restored.deliveries == %{2 => waiting}
+    assert restored.next_delivery_id == 3
+  end
+
   test "checkpoint rejects runtime operation identities and mismatched client ownership" do
     assert Code.ensure_loaded?(Checkpoint)
     {:ok, fresh} = Machine.new(%Connect{version: :v5, clean_start: true, client_id: "one"})

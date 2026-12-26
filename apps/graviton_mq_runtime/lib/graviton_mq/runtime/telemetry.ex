@@ -62,7 +62,16 @@ defmodule GravitonMQ.Runtime.Telemetry do
   defp mqtt_op(_), do: :other
 
   def stage(operation, started, count \\ 1)
-      when operation in [:claim, :settle, :enqueue, :credit, :transfer, :group_commit] do
+      when operation in [
+             :claim,
+             :settle,
+             :enqueue,
+             :credit,
+             :transfer,
+             :group_commit,
+             :claim_group_commit,
+             :retire_group_commit
+           ] do
     :telemetry.execute(
       [:graviton_mq, :amqp10, :stage],
       %{duration: System.monotonic_time() - started, count: count},

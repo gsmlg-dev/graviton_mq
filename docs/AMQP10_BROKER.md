@@ -337,15 +337,20 @@ sending publisher Accepted. The internal queue receipt is
 incarnation/identities and exact retirement/rejection/release/Modified decisions
 are retained. Append ordering alone never establishes successful acceptance.
 
-A queue batches consecutive enqueues already in its mailbox. The group stops
-at 16 requests, 8 MiB of encoded WAL frames or the space reserved for lease
-recovery. A self-message caps waiting without a batching delay. A read, claim,
-settlement, disconnect, timer or monitor flushes staged writes first. Large
-single events still use the configured record limit. All members of a group
-share the last durable CommitRef. No reply or watcher notification escapes
-before synchronization. An uncertain write freezes that queue and closes the
-publishing Connection without sending an outcome. Group commit changes the
-sync boundary and does not promise atomic application of a batch on replay.
+A queue batches adjacent enqueues, single-credit claims or Retire settlements
+already in its mailbox. Each group contains one kind of operation. The limit
+is 16 requests, an 8 MiB budget or available log headroom, whichever comes
+first. Claims also charge their retained reply and crash-release reservation.
+An idle consumer proceeds directly. A self-message bounds the wait without
+a timer. A change of kind, a read, multi-claim, other settlement, disconnect,
+timer, monitor or due expiry flushes the group first. Large individual events
+still use the configured record limit.
+
+Enqueues in the same group share the last durable CommitRef. A successful
+claim, settlement or watcher notification waits for the same sync boundary.
+Uncertain writes freeze that queue. A publishing Connection closes without
+an outcome. Recovery can replay a complete prefix of a partially written
+group. Applications must reconcile uncertain outcomes.
 
 While consumers make progress, the Manager defers new publisher credit at
 two ready messages per registered consumer. A durable queue also defers at
@@ -446,7 +451,7 @@ listeners: [[
 ]]
 ```
 
-TLS listeners (S1b, 2026-11-13, unreleased) accept through `hell` with
+TLS listeners (S1b, 2026-11-13) accept through `hell` with
 `ex_ssl`; the runtime neither references nor starts OTP `:ssl`, and the host
 does not need to start it. They negotiate **TLS 1.3 only**: TLS 1.2 and older
 clients are refused during the handshake. `tls_options` are validated before
@@ -484,6 +489,6 @@ records selected-profile obligations and their source/unit/peer/recovery
 evidence. Shared scalar/array wire support and opt-in local persistence have
 dedicated tests; see [G6 qualification](qualification/2026-10-30-g6-local-durability.md)
 and the [G7 local record](qualification/2026-10-30-g7-local-qualification.md)
-for exact source, resource/model/fuzz/soak and installation evidence. Hosted
-CI for the uncommitted tree is NOT RUN.
+for exact source, resource/model/fuzz/soak and installation evidence. See [Phase 5](qualification/2026-12-26-phase5.md)
+for the current queue batching and upgrade checks.
 Transactions, clustering, Raft, management UI and bridges are outside the Goal.

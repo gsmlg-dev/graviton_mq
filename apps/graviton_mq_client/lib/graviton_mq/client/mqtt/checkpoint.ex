@@ -50,7 +50,7 @@ defmodule GravitonMQ.Client.MQTT.Checkpoint do
          true <- wall >= snapshot.wall do
       downtime = wall - snapshot.wall
       offset = mono - snapshot.mono - downtime
-      retained = snapshot.machine
+      retained = retire_uncertain_pubacks(snapshot.machine)
 
       outbound =
         Map.new(retained.outbound, fn {id, entry} ->
@@ -84,6 +84,23 @@ defmodule GravitonMQ.Client.MQTT.Checkpoint do
       false -> {:error, :wall_clock_regressed}
       error -> error
     end
+  end
+
+  # Older v1 writers kept a QoS 1 delivery between committing PUBACK and
+  # receiving its local write receipt. Its Packet Identifier may already
+  # belong to a new publication. Validate first, then retire both indexes.
+  defp retire_uncertain_pubacks(retained) do
+    Enum.reduce(retained.deliveries, retained, fn
+      {id, %{packet: %Publish{qos: 1, packet_id: packet_id}, ack_sent: true}}, state ->
+        %{
+          state
+          | deliveries: Map.delete(state.deliveries, id),
+            incoming: Map.delete(state.incoming, packet_id)
+        }
+
+      _, state ->
+        state
+    end)
   end
 
   defp shift(nil, _offset), do: nil

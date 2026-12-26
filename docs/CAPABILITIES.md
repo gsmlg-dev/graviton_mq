@@ -1,5 +1,14 @@
 # Capability and qualification matrix
 
+## [0.5.1 GitHub source release](releases/0.5.1.md)
+
+- MQTT 5 and 3.1.1 preserve unsent host decisions on inbound QoS 1.
+  Recovery can report `:ack_pending`. Lost PUBACK can cause redelivery.
+- Persistent AMQP queues batch single-credit claims and Retire settlements
+  independently. The maximum is 16 per group. Recovery can replay a prefix.
+- [Upgrade and sustained-load checks](qualification/2026-12-26-phase5.md)
+  exercise single-node Linux stores, including a second restart.
+
 ## [0.5.0 GitHub source release](releases/0.5.0.md)
 
 See [Phase 4 qualification](qualification/2026-12-26-phase4.md) for tests,

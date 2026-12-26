@@ -120,7 +120,11 @@ def mqtt_role(args):
     client.max_inflight_messages_set(1)
     client.max_queued_messages_set(4)
     try:
-        client.connect('127.0.0.1', args.port, keepalive=10)
+        properties = None
+        if args.durable:
+            properties = mqtt.Properties(mqtt.PacketTypes.CONNECT)
+            properties.SessionExpiryInterval = 3600
+        client.connect('127.0.0.1', args.port, keepalive=10, properties=properties)
         client.loop_start()
         if not connected.wait(5):
             raise TimeoutError('Paho CONNECT timeout')
@@ -169,10 +173,12 @@ def amqp_role(args):
         start_gate('amqp', stopped)
 
         def roundtrip(body, _qos):
-            delivery = sender.send(Message(body=body), timeout=5)
+            delivery = sender.send(Message(body=body, durable=args.durable), timeout=5)
             if delivery.remote_state != Delivery.ACCEPTED:
                 raise RuntimeError(f'Proton publication outcome {delivery.remote_state}')
             message = receiver.receive(timeout=5)
+            if args.durable and not message.durable:
+                raise RuntimeError('Proton durable header was lost')
             if bytes(message.body) != body:
                 raise RuntimeError('Proton body bytes or message order changed')
             receiver.accept()
@@ -190,10 +196,11 @@ def main():
     parser.add_argument('--duration', type=int, required=True)
     parser.add_argument('--rate', type=int, required=True)
     parser.add_argument('--payload-bytes', type=int, required=True)
+    parser.add_argument('--durable', action='store_true')
     args = parser.parse_args()
-    if not (1 <= args.port <= 65535 and 5 <= args.duration <= 3600 and 1 <= args.rate <= 50
+    if not (1 <= args.port <= 65535 and 5 <= args.duration <= 86400 and 1 <= args.rate <= 50
             and 16 <= args.payload_bytes <= 16384):
-        parser.error('soak bounds: duration5..3600, rate1..50, payload16..16384, valid port')
+        parser.error('soak bounds: duration5..86400, rate1..50, payload16..16384, valid port')
     (mqtt_role if args.role == 'mqtt' else amqp_role)(args)
 
 

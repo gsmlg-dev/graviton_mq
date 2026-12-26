@@ -134,10 +134,18 @@ receive do
 end
 ```
 
-PUBACK for inbound QoS1 follows the observer's acknowledgement. An unacknowledged
-duplicate does not create another local delivery. Pending/outstanding deliveries
-are finite; the client advertises Receive Maximum and its `:topic_alias_maximum`
-(default 0).
+PUBACK for inbound QoS1 follows the observer's acknowledgement. While the
+original delivery is outstanding, a matching DUP retains its handle. On
+reconnect, the client waits for the matching PUBLISH and sends PUBACK in
+arrival order on the current connection. A durable client retires the old
+identifier in the checkpoint before issuing PUBACK. Loss of PUBACK can lead
+to a new delivery with a new handle, even for the same payload and identifier.
+An old write receipt cannot retire that new delivery. Use an application key
+for deduplication. This applies to MQTT 5 and 3.1.1. For MQTT 5, changes to
+remaining expiry and interleaving of property types are allowed. Repeated
+User Properties retain their order. Pending deliveries are bounded by the
+client configuration. It advertises Receive Maximum and its
+`:topic_alias_maximum` (default 0).
 Inbound QoS2 sends PUBREC only after host ACK and retains protocol ownership
 until PUBREL/PUBCOMP, suppressing duplicate local delivery. Inbound aliases
 above the advertised maximum terminate with 0x94 and unknown aliases with 0x82;
@@ -247,12 +255,13 @@ Persistent admission sends the caller
 `{:recovered_operation, stable_id, kind}` and terminal
 `{:recovered_operation_result, stable_id, result}` events. Previously delivered
 incoming ownership uses
-`{:recovered_delivery, {new_client_pid, delivery_id}, packet, qos2_phase}`;
-it is not silently repeated as an ordinary delivery. For QoS2, acknowledge
-the new reference only at `:await_host`. The additional recovery phase
-`:ack_pending` means the host decision is already durable and the client
-is waiting for the matching PUBLISH or an earlier host ACK before sending
-PUBREC. It is derived from the existing checkpoint fields. Do not process
+`{:recovered_delivery, {new_client_pid, delivery_id}, packet, phase}`.
+Acknowledge the new reference only for QoS 0/1 at `nil` or QoS 2 at
+`:await_host`. For QoS 1 and 2, `:ack_pending` means the host decision is
+already durable and the client is waiting for the matching PUBLISH or an
+earlier host ACK before sending PUBACK or PUBREC. It is derived from the
+existing checkpoint fields. Older QoS 1 checkpoints marked `ack_sent` are
+retired on restore because that identifier may already be in use again. Do not process
 the payload again or acknowledge it at `:ack_pending`, `:await_pubrel` or
 `:completing`. Another crash can repeat an outbox event. Deduplicate
 recovery events by stable identity.

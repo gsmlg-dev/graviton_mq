@@ -190,7 +190,12 @@ def main():
                 if command:
                     result = subprocess.run(command, env=env)
                     evidence["command_exit_code"] = result.returncode
-                    return result.returncode
+                    for name, process in (("artemis", amqp), ("mosquitto", mqtt)):
+                        code = process.poll()
+                        evidence[name + "_exit_before_cleanup"] = code
+                        if code is not None:
+                            print(f"{name} exited before cleanup with code {code}", flush=True)
+                    return result.returncode or int(any(process.returncode is not None for process in (mqtt, amqp)))
                 return 0
     finally:
         stop(mqtt)

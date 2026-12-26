@@ -55,8 +55,9 @@ writes `results.json` under `--out` after shutdown.
 - The `broker` section aggregates [Telemetry](../../docs/TELEMETRY.md)
   through final drain, including startup and warmup. Durations are in
   microseconds. WAL file, checkpoint and directory sync each contribute
-  to total sync. Queue depth samples are event-weighted. Group size
-  counts publications per queue batch. Stages can overlap. Missing events
+  to total sync. Queue depth samples are event-weighted. `group_size`
+  counts publications per queue batch. `claim_group_size` and
+  `retire_group_size` measure staged consumer batches separately. Stages can overlap. Missing events
   are omitted. Observation adds synchronous work to the broker.
 - Success requires a drained durable queue, accepted publications, progress
   by each undelayed receiver and complete per-publisher sequences, including

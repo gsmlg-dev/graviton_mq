@@ -49,13 +49,14 @@ defmodule GravitonMQ.MQTTClient do
   {store_uuid, integer}}`. After owner/VM recovery the new observer receives
   `{:recovered_operation, stable_id, kind}`, terminal
   `{:recovered_operation_result, stable_id, result}`, and previously owned
-  `{:recovered_delivery, {new_client_pid, delivery_id}, packet, qos2_phase}`
-  events. For recovered QoS2 only `:await_host` still needs a host ACK.
-  `:ack_pending` means the host already acknowledged the message and PUBREC
-  is waiting for retransmission or an earlier ACK.
-  Ordinary delivery events are not repeated for previously delivered
-  ownership. These explicit recovery events can repeat after another crash;
-  they do not promise business exactly-once processing. Credentials and caller
+  `{:recovered_delivery, {new_client_pid, delivery_id}, packet, phase}`
+  events. Host ACK is still needed for QoS 0/1 with phase `nil` and QoS 2
+  with `:await_host`. For QoS 1/2, `:ack_pending` means the host has already
+  acknowledged the message and PUBACK/PUBREC awaits a retransmission or
+  an earlier ACK. Once PUBACK is committed, a lost ACK may result in a
+  fresh QoS 1 delivery with a new handle, even for an identical DUP.
+  Recovery events may repeat after another crash. Applications needing
+  deduplication must use a stable application identity. Credentials and caller
   PIDs/references are supplied afresh and never enter checkpoints. Elapsed
   deadlines include wall-clock downtime; clock rollback explicitly rejects recovery.
   """

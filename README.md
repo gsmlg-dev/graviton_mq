@@ -408,12 +408,23 @@ CI runs the same substantive checks with Elixir 1.18.4 and OTP 28.5.0.1.
 
 ## Releases and Hex packages
 
-[0.5.0](docs/releases/0.5.0.md) is a GitHub source release. Read the TLS,
-Linux lock and on-disk migration notes before upgrading. The separate Hex
+[0.5.1](docs/releases/0.5.1.md) adds MQTT QoS 1 recovery, consumer group
+commit and [cross-version and load checks](docs/qualification/2026-12-26-phase5.md).
+Read the [0.5.0 recovery changes](docs/releases/0.5.0.md), TLS, Linux lock and
+on-disk migration notes before upgrading. The separate Hex
 publication workflow described below was not used for this release.
 
 `VERSION` is the canonical version for the umbrella and all seven child
-applications. The manual **Release** workflow accepts a SemVer `version`
+applications. After changing `VERSION` in an existing checkout, run
+`mix compile.app --force` for each cached `MIX_ENV` before testing an upgrade.
+For a GitHub source release, commit the new `VERSION` and
+`docs/releases/<version>.md` on main with the exact one-line message
+`release(source): v<version>`. CI requires all checks, both Linux upgrade
+paths, independent peers, the durable soak and the separate Tests workflow
+at that SHA. The release job verifies the main tip and refuses an existing
+tag. It publishes the tested sources without invoking the Hex workflow.
+
+The manual **Release** workflow accepts a SemVer `version`
 (without a `v` prefix or build metadata) and a `git_ref` branch, defaulting to
 `main`. Configure the repository or organization secret `HEX_API_KEY` with
 permission to publish all seven packages, and allow the workflow token to push
