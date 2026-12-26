@@ -56,8 +56,17 @@ A production Mix release loaded the library. The focused tests passed
 across core locks (4), storage (86), MQTT Store and faults (21) and
 release metadata (2).
 
+The [0.5.0 Phase 4 probe](2026-12-26-phase4.md) adds a third owner
+using the AMQP client checkpoint codec. Another VM contends on the original
+and alias paths, terminates the writing VM after commit and reopens the
+directory. An accepted operation remains accepted and the pending operation
+is reported as unknown. The local ext4 flock run passed.
+
 The local sandbox denied AF_UNIX with `EPERM`. Both default opens failed
-without publishing data or retaining a flock. Successful dual-mode and
-legacy socket-only contention checks still require an unrestricted Linux
-runner. CI runs both modes. These tests cover process and VM failures.
-They do not establish host power-loss or network filesystem guarantees.
+without publishing data or retaining a flock. The subsequent [GitHub Linux checks](https://github.com/gsmlg-dev/graviton_mq/actions/runs/51946134320/job/160607424378)
+on `78eb808` passed both the default dual mode and explicit flock, including
+legacy socket contention, independent VM termination and confirmed WAL and
+MQTT checkpoint readback. The installed consumer also passed the default
+probe. The [tag run](https://github.com/gsmlg-dev/graviton_mq/actions/runs/51946853774)
+passed as well. These tests cover process and VM failures. They do not
+establish host power-loss or network filesystem guarantees.

@@ -57,6 +57,8 @@ defmodule GravitonMQ.MQTT.Broker do
   defstruct [
     :limits,
     :codec,
+    # Runtime-only. The default preserves application callback deadlines.
+    auth_mode: :callback,
     connections: %{},
     sessions: %{},
     retained: %{},
@@ -184,7 +186,11 @@ defmodule GravitonMQ.MQTT.Broker do
       %{generation: ^generation} = op ->
         if live?(state, op) do
           state = prune_messages(state, now)
-          decision = if now >= op.deadline, do: {:error, :callback_timeout}, else: decision
+
+          decision =
+            if callback_expired?(state, op, now),
+              do: {:error, :callback_timeout},
+              else: decision
 
           state = %{
             state
@@ -241,7 +247,7 @@ defmodule GravitonMQ.MQTT.Broker do
   def transition(state, {:tick, now}) do
     {state, effects} =
       Enum.reduce(state.operations, {state, []}, fn {id, op}, {state, effects} ->
-        if op.deadline <= now and Map.has_key?(state.operations, id) do
+        if callback_expired?(state, op, now) and Map.has_key?(state.operations, id) do
           {state, more} =
             transition(state, {:auth_result, id, op.generation, {:error, :callback_timeout}, now})
 
@@ -768,6 +774,12 @@ defmodule GravitonMQ.MQTT.Broker do
         {state, effects ++ [{:close, id, conn.generation, :normal}]}
     end
   end
+
+  # A built-in decision waits in the owner mailbox, never on an application
+  # callback. Retain the absolute deadline to bound retries if the retained
+  # snapshot keeps changing during subscription admission.
+  defp callback_expired?(%{auth_mode: :local}, _op, _now), do: false
+  defp callback_expired?(_state, op, now), do: now >= op.deadline
 
   defp prepare(state, data, request, now) do
     data =

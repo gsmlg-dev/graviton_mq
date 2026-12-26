@@ -26,7 +26,7 @@ defmodule GravitonMQ.Storage.WAL do
 
   The optional `:on_event` observer takes an operation (:append, :sync or
   :compact), numeric measurements (duration in native units, bytes, records,
-  requests) and bounded metadata (mode, status). It runs on the owner, must
+  requests and optional queue and sync component durations) and bounded metadata (mode, status). It runs on the owner, must
   return promptly and must never call back into this WAL.
 
   Synchronization flushes the WAL, writes and flushes a checksummed checkpoint,
@@ -88,11 +88,12 @@ defmodule GravitonMQ.Storage.WAL do
   def close(owner), do: GenServer.call(owner, :close, :infinity)
 
   @doc "Append event records and wait for their shared durability boundary."
-  def commit(owner, events), do: GenServer.call(owner, {:commit, :events, events}, :infinity)
+  def commit(owner, events),
+    do: GenServer.call(owner, {:commit, :events, events, System.monotonic_time()}, :infinity)
 
   @doc "Append opaque records and wait for their shared durability boundary."
   def commit_records(owner, records),
-    do: GenServer.call(owner, {:commit, :opaque, records}, :infinity)
+    do: GenServer.call(owner, {:commit, :opaque, records, System.monotonic_time()}, :infinity)
 
   @impl GravitonMQ.Core.Storage
   def append(owner, events), do: GenServer.call(owner, {:append, :events, events}, :infinity)
@@ -146,16 +147,22 @@ defmodule GravitonMQ.Storage.WAL do
   def handle_call(_request, _from, %{poison: reason} = state) when not is_nil(reason),
     do: {:reply, {:error, {:poisoned, reason}}, state}
 
-  def handle_call({:commit, mode, _items}, _from, %{mode: actual} = state) when mode != actual,
+  # Already queued requests may predate the timestamped envelope.
+  def handle_call({:commit, mode, items}, from, state),
+    do: handle_call({:commit, mode, items, System.monotonic_time()}, from, state)
+
+  def handle_call({:commit, mode, _items, _}, _from, %{mode: actual} = state) when mode != actual,
     do: {:reply, {:error, :stream_mode}, state}
 
-  def handle_call({:commit, _mode, items}, from, state) do
+  def handle_call({:commit, _mode, items, sent}, from, state) when is_integer(sent) do
+    wait = max(0, System.monotonic_time() - sent)
+
     with {:ok, size, count} <- measure_batch(items, state),
          :ok <- capacity(size, count, state) do
       case make_room(state, size, count) do
         %{poison: nil} = state ->
           case append_batch(items, size, count, state) do
-            {:ok, state} -> {:noreply, enqueue(state, from, size, count)}
+            {:ok, state} -> {:noreply, enqueue(state, from, size, count, wait)}
             {:error, reason} -> {:reply, {:error, reason}, reject_group(state, reason)}
           end
 
@@ -268,8 +275,8 @@ defmodule GravitonMQ.Storage.WAL do
     observe(state, :append, size, count, 1, fn -> write_batch(items, state, :append_write) end)
   end
 
-  defp enqueue(state, from, size, count) do
-    group = state.group || new_group()
+  defp enqueue(state, from, size, count, wait) do
+    group = state.group || new_group(wait)
 
     group = %{
       group
@@ -287,10 +294,10 @@ defmodule GravitonMQ.Storage.WAL do
        else: state
   end
 
-  defp new_group do
+  defp new_group(wait) do
     marker = make_ref()
     send(self(), {:flush_group, marker})
-    %{marker: marker, requests: 0, bytes: 0, records: 0, waiters: []}
+    %{marker: marker, queue_duration: wait, requests: 0, bytes: 0, records: 0, waiters: []}
   end
 
   defp flush_group(%{group: nil} = state), do: state
@@ -835,11 +842,21 @@ defmodule GravitonMQ.Storage.WAL do
     observe(state, :sync, bytes, records, requests, fn -> sync_files(state) end)
   end
 
-  defp observe(%{on_event: nil}, _, _, _, _, fun), do: fun.()
+  defp observe(%{on_event: nil}, _, _, _, _, fun) do
+    case fun.() do
+      {:timed, result, _} -> result
+      result -> result
+    end
+  end
 
   defp observe(state, operation, bytes, records, requests, fun) do
     started = System.monotonic_time()
-    result = fun.()
+
+    {result, details} =
+      case fun.() do
+        {:timed, result, details} -> {result, details}
+        result -> {result, %{}}
+      end
 
     measurements = %{
       duration: System.monotonic_time() - started,
@@ -847,6 +864,13 @@ defmodule GravitonMQ.Storage.WAL do
       records: records,
       requests: requests
     }
+
+    measurements = Map.merge(measurements, details)
+
+    measurements =
+      if operation == :sync and state.group,
+        do: Map.put(measurements, :queue_duration, state.group.queue_duration),
+        else: measurements
 
     status =
       case result do
@@ -871,13 +895,29 @@ defmodule GravitonMQ.Storage.WAL do
     temp = Path.join(state.path, "durable.checkpoint.next")
     final = Path.join(state.path, "durable.checkpoint")
 
-    with :ok <- operation(state, :wal_sync, state.offset, fn -> :file.sync(state.file) end),
-         :ok <- checkpoint_file(state, temp, bytes),
+    with {:ok, log_time} <-
+           time_sync(state, :wal_sync, state.offset, fn -> :file.sync(state.file) end),
+         {:ok, checkpoint_time} <- checkpoint_file(state, temp, bytes),
          :ok <-
            operation(state, :checkpoint_rename, state.position, fn -> File.rename(temp, final) end),
-         :ok <-
-           operation(state, :directory_sync, state.position, fn -> sync_directory(state.path) end) do
-      {:ok, %{state | durable: state.position, durable_offset: state.offset}}
+         {:ok, dir_time} <-
+           time_sync(state, :directory_sync, state.position, fn -> sync_directory(state.path) end) do
+      result = {:ok, %{state | durable: state.position, durable_offset: state.offset}}
+
+      {:timed, result,
+       %{
+         wal_sync_duration: log_time,
+         checkpoint_sync_duration: checkpoint_time,
+         directory_sync_duration: dir_time
+       }}
+    end
+  end
+
+  defp time_sync(state, stage, detail, fun) do
+    started = System.monotonic_time()
+
+    with :ok <- operation(state, stage, detail, fun) do
+      {:ok, System.monotonic_time() - started}
     end
   end
 
@@ -885,9 +925,8 @@ defmodule GravitonMQ.Storage.WAL do
     case :file.open(String.to_charlist(path), [:raw, :binary, :write]) do
       {:ok, fd} ->
         try do
-          with :ok <- write(%{state | file: fd}, :checkpoint_write, 0, bytes),
-               :ok <- operation(state, :checkpoint_sync, state.position, fn -> :file.sync(fd) end) do
-            :ok
+          with :ok <- write(%{state | file: fd}, :checkpoint_write, 0, bytes) do
+            time_sync(state, :checkpoint_sync, state.position, fn -> :file.sync(fd) end)
           end
         after
           :file.close(fd)

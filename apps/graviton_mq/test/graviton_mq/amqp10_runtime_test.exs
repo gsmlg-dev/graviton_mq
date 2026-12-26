@@ -327,6 +327,134 @@ defmodule GravitonMQ.AMQP10.RuntimeTest do
     eventually!(fn -> match?(%{messages: 0, inflight: 0, consumers: 1}, queue_status(broker)) end)
   end
 
+  @tag :tmp_dir
+  @tag timeout: 30_000
+  test "interrupted first fragment restarts at byte zero after losing both owners", %{
+    tmp_dir: root
+  } do
+    port = free_port()
+
+    broker =
+      broker!(
+        max_recoverable_links: 1,
+        listeners: [[transport: :tcp, ip: {127, 0, 0, 1}, port: port]],
+        persistence: [directory: Path.join(root, "queue"), stream_id: "partial"]
+      )
+
+    queue = child(amqp_supervisor(broker), {Queue, "orders"})
+    raw = message(:binary.copy("fragment-", 640))
+    enqueue!(queue, raw, nil)
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}, active: false])
+    {:ok, proxy_port} = :inet.port(listener)
+    store = Path.join(root, "client")
+
+    options = [
+      host: {127, 0, 0, 1},
+      port: proxy_port,
+      container_id: "partial-receiver",
+      max_frame_size: 512,
+      reconnect: [max_attempts: 3, delay: 100],
+      persistence: [directory: store]
+    ]
+
+    observer = self()
+    first_relay = Task.async(fn -> relay(listener, port, observer) end)
+    first = start_supervised!({Client, options}, restart: :temporary, id: make_ref())
+    assert_receive {:graviton_mq, ^first, {:connected, _}}, 5_000
+    assert {:ok, 0} = operation(Client.open_session(first, 0), first)
+
+    assert {:ok, link} =
+             operation(
+               Client.attach(first, 0, "fragments", :receiver,
+                 address: Value.string("orders"),
+                 max_message_bytes: 8192,
+                 durable_terminus: true,
+                 resume_timeout: 60
+               ),
+               first
+             )
+
+    assert {:ok, 1} = operation(Client.request(first, 0, link, 1, 8192), first)
+    assert_receive {:first_fragment, tag, prefix}, 5_000
+    assert byte_size(prefix) in 1..511 and binary_part(raw, 0, byte_size(prefix)) == prefix
+    checkpoint = Path.join(store, "checkpoint")
+    eventually!(fn -> File.read!(checkpoint) =~ tag.value end)
+    refute File.read!(checkpoint) =~ prefix
+    refute_received {:graviton_mq, ^first, {:delivery, _, _, _, _, _}}
+
+    ref = Process.monitor(first)
+    Process.exit(first, :kill)
+    assert_receive {:DOWN, ^ref, :process, ^first, :killed}, 5_000
+    Task.shutdown(first_relay, :brutal_kill)
+    eventually!(fn -> match?({:ok, %{suspended_links: 1}}, GravitonMQ.amqp10_status(broker)) end)
+    sup = amqp_supervisor(broker)
+    manager = child(sup, Broker)
+    Process.exit(manager, :kill)
+
+    eventually!(fn ->
+      is_pid(find_child(sup, Broker)) and find_child(sup, Broker) != manager and
+        match?(
+          {:ok, %{listeners: [%{port: ^port}], suspended_links: 1}},
+          GravitonMQ.amqp10_status(broker)
+        )
+    end)
+
+    next_relay = Task.async(fn -> relay(listener, port, nil) end)
+    second = start_supervised!({Client, options}, restart: :temporary, id: make_ref())
+    assert_receive {:graviton_mq, ^second, {:restore_complete, %{restored: 2, failed: 0}}}, 5_000
+    refute_receive {:graviton_mq, ^second, {:delivery, _, _, _, _, _}}, 60
+    assert {:ok, 1} = operation(Client.request(second, 0, link, 1, 8192), second)
+    [{^raw, ^tag, delivery}] = receive_batch(second, link, 1, true)
+    assert {:ok, _} = operation(Client.settle(second, delivery, %Outcome.Accepted{}), second)
+    eventually!(fn -> queue_status(broker).messages == 0 end)
+    assert {:ok, :closed} = operation(Client.close(second), second)
+    Task.shutdown(next_relay, :brutal_kill)
+    :gen_tcp.close(listener)
+  end
+
+  # Forward the real handshake. With an observer, stop precisely after the
+  # first broker Transfer even if several frames arrived in one TCP segment.
+  defp relay(listener, port, observer) do
+    {:ok, client} = :gen_tcp.accept(listener, 5_000)
+    {:ok, upstream} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 5_000)
+    spawn_link(fn -> copy_bytes(client, upstream) end)
+
+    if observer do
+      {:ok, header} = :gen_tcp.recv(upstream, 8, 5_000)
+      :ok = :gen_tcp.send(client, header)
+      relay_frame(upstream, client, observer)
+    else
+      copy_bytes(upstream, client)
+    end
+  end
+
+  defp copy_bytes(input, output) do
+    with {:ok, bytes} <- :gen_tcp.recv(input, 0),
+         :ok <- :gen_tcp.send(output, bytes),
+         do: copy_bytes(input, output)
+  end
+
+  defp relay_frame(upstream, client, observer) do
+    {:ok, <<size::32>>} = :gen_tcp.recv(upstream, 4, 5_000)
+    {:ok, <<2, 0, _channel::16, body::binary>> = frame} = :gen_tcp.recv(upstream, size - 4, 5_000)
+    :ok = :gen_tcp.send(client, <<size::32, frame::binary>>)
+
+    case GravitonMQ.AMQP10.Codec.Performative.decode(body) do
+      {:ok, %GravitonMQ.AMQP10.Performative.Transfer{more: %{value: true}, delivery_tag: tag},
+       prefix} ->
+        send(observer, {:first_fragment, tag, prefix})
+
+        receive do
+          :stop -> :ok
+        after
+          10_000 -> :timeout
+        end
+
+      _ ->
+        relay_frame(upstream, client, observer)
+    end
+  end
+
   defp enqueue!(queue, raw, expires) do
     assert {:ok, {:accepted_durable, _}} =
              Queue.enqueue(

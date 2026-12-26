@@ -87,6 +87,47 @@ defmodule GravitonMQ.MQTT.BrokerTest do
     assert properties[:topic_alias_maximum] == 10
   end
 
+  test "only built-in CONNECT and Will decisions survive callback expiry and ticks" do
+    connect = %Connect{
+      version: :v5,
+      client_id: "one",
+      clean_start: true,
+      will: %Will{topic: "a", payload: "will"}
+    }
+
+    for mode <- [:callback, :local] do
+      state = new(auth_timeout: 5)
+      state = if mode == :local, do: %{state | auth_mode: :local}, else: state
+      {state, []} = Broker.transition(state, {:connection_open, :one, 1, 0})
+
+      {state, [{:authorize, op, _, deadline}]} =
+        Broker.transition(state, {:packet, :one, 1, connect, <<16, 0>>, 1})
+
+      case mode do
+        :callback ->
+          assert deadline == 6
+
+          for event <- [{:tick, 6}, {:auth_result, op, 1, {:ok, :anonymous}, 6}] do
+            {expired, effects} = Broker.transition(state, event)
+            assert expired.sessions == %{}
+            assert [{:send, :one, 1, _, %Connack{reason_code: 0x88}} | _] = effects
+          end
+
+        :local ->
+          assert deadline == 6
+          {state, []} = Broker.transition(state, {:tick, 6})
+
+          {state, [{:authorize, ^op, _, ^deadline}]} =
+            Broker.transition(state, {:auth_result, op, 1, {:ok, :anonymous}, 7})
+
+          {state, []} = Broker.transition(state, {:tick, 8})
+          {state, effects} = Broker.transition(state, {:auth_result, op, 1, [:ok], 9})
+          assert state.sessions["one"].principal == :anonymous
+          assert [{:send, :one, 1, _, %Connack{reason_code: 0}}] = effects
+      end
+    end
+  end
+
   test "publication admission installs every recipient and retained atomically before PUBACK" do
     {state, _} = attach(new(max_pending_deliveries: 1), :sender)
     {state, _} = attach(state, :one)
@@ -1092,6 +1133,25 @@ defmodule GravitonMQ.MQTT.BrokerTest do
 
     assert ["new"] ==
              for({:send, :receiver, _, _, %Publish{payload: payload}} <- effects, do: payload)
+  end
+
+  test "local policy still bounds retries when retained messages change during SUBSCRIBE" do
+    state = %{new(auth_timeout: 5) | auth_mode: :local}
+    {state, _} = attach(state, :reader)
+    {state, _} = attach(state, :writer)
+    subscribe = %Subscribe{packet_id: 1, subscriptions: [{"a", 1}]}
+
+    {state, [{:authorize, op, _, 6}]} =
+      Broker.transition(state, {:packet, :reader, 1, subscribe, <<1>>, 1})
+
+    publish = %Publish{topic: "a", payload: "one", retain: true}
+    {state, _} = packet(state, :writer, publish, 2)
+    {state, [{:authorize, ^op, _, 6}]} = Broker.transition(state, {:auth_result, op, 1, [:ok], 3})
+    {state, _} = packet(state, :writer, %{publish | payload: "two"}, 4)
+    {state, []} = Broker.transition(state, {:tick, 6})
+    {state, effects} = Broker.transition(state, {:auth_result, op, 1, [:ok, :ok], 6})
+    assert {:close, :reader, 1, :prepared_limit} in effects
+    refute Map.has_key?(state.operations, op)
   end
 
   test "assigned client identifiers skip existing and pending explicit identifiers" do

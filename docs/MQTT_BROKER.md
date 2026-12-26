@@ -316,6 +316,16 @@ also terminates a callback that traps ordinary exit signals. Authentication
 precedes Client-ID takeover; a different principal cannot resume or erase a
 retained session by guessing its Client ID.
 
+The built-in `:anonymous` policy calls no external code for its decisions.
+The owner evaluates the policy locally. Queued decisions keep mailbox order
+and the same durable commit boundary. Time spent behind storage work cannot
+consume an application callback deadline for this policy. Connection and
+keep-alive timeouts, prepared-operation limits and message expiry still
+apply. Retained snapshot changes can require revalidation, which remains
+bounded by the original deadline. A custom policy that returns the principal
+`:anonymous` remains subject to callback deadlines. Keep synchronous
+Telemetry handlers short.
+
 ## Topic Alias, Subscription Identifiers and shared subscriptions
 
 | Option | Default | Meaning |

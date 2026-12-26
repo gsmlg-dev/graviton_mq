@@ -163,6 +163,90 @@ defmodule GravitonMQ.MQTT.ClientQoS2Test do
              packet(state, struct!(Pubrel, packet_id: 9))
   end
 
+  test "a recovered host ACK waits for this connection's PUBLISH and emits only one PUBREC" do
+    {state, _} = Client.transition(online(), {:demand, 1, 2})
+    incoming = %Publish{topic: "a", payload: "x", qos: 2, packet_id: 9}
+    {state, [{:notify, {:delivery, id, _}}]} = packet(state, incoming)
+    {state, [{:notify, {:connected, _}}]} = resume(state)
+
+    # The broker may already have sent DUP, but the client has not seen it.
+    {state, []} = Client.transition(state, {:ack, id, 24})
+    assert state.deliveries[id].ack_pending
+    refute state.deliveries[id].ack_sent
+    {state, [{:notify, {:connected, _}}]} = resume(state, [], 25)
+
+    {state, [{:send, %Pubrec{packet_id: 9}, _}]} = packet(state, %{incoming | dup: true}, 30)
+    assert state.deliveries[id].qos2_phase == :await_pubrel
+    {state, [{:send, %Pubcomp{packet_id: 9}, token}]} = packet(state, %Pubrel{packet_id: 9}, 31)
+    {state, []} = Client.transition(state, {:sent, state.generation, token, :ok, 32})
+    assert state.deliveries == %{}
+  end
+
+  test "a resumed QoS2 delivery cannot transfer a host decision to a different publication" do
+    {state, _} = Client.transition(online(), {:demand, 1, 2})
+    original = %Publish{topic: "a", payload: "x", qos: 2, packet_id: 9}
+    {state, [{:notify, {:delivery, id, _}}]} = packet(state, original)
+    {waiting, _} = resume(state)
+    {acknowledged, []} = Client.transition(waiting, {:ack, id, 24})
+
+    for before <- [waiting, acknowledged],
+        other <- [
+          %{original | dup: true, payload: "changed"},
+          %{original | dup: true, topic: "b"},
+          %{original | dup: true, properties: [content_type: "text/plain"]},
+          original
+        ] do
+      {stopped, effects} = packet(before, other, 25)
+      assert {:close, :packet_identifier_in_use} in effects
+      refute Enum.any?(effects, &match?({:send, %Pubrec{}, _}, &1))
+      assert stopped.deliveries[id] == before.deliveries[id]
+      assert stopped.received_inflight == MapSet.new()
+    end
+  end
+
+  test "a replay can use a fresh topic alias and reduced remaining expiry" do
+    {state, _} = Client.transition(online([], topic_alias_maximum: 2), {:demand, 1, 2})
+
+    original = %Publish{
+      topic: "a",
+      payload: "x",
+      qos: 2,
+      packet_id: 9,
+      properties: [topic_alias: 1, message_expiry_interval: 5]
+    }
+
+    {state, [{:notify, {:delivery, id, _}}]} = packet(state, original)
+    {state, _} = resume(state, [], 1_020)
+    {state, []} = Client.transition(state, {:ack, id, 1_024})
+
+    {state, []} =
+      packet(state, %Publish{topic: "a", payload: "other", properties: [topic_alias: 2]}, 1_025)
+
+    replay = %{
+      original
+      | dup: true,
+        topic: "",
+        properties: [topic_alias: 2, message_expiry_interval: 4]
+    }
+
+    {state, [{:send, %Pubrec{packet_id: 9}, _}]} = packet(state, replay, 1_026)
+    assert state.deliveries[id].qos2_phase == :await_pubrel
+    assert state.deliveries[id].packet.properties == [message_expiry_interval: 5]
+  end
+
+  test "recovered host ACKs wait for the corresponding replay even when acknowledged out of order" do
+    {state, _} = Client.transition(online(), {:demand, 2, 2})
+    first = %Publish{topic: "a", payload: "first", qos: 2, packet_id: 9}
+    second = %{first | packet_id: 3, payload: "second"}
+    {state, [{:notify, {:delivery, one, _}}]} = packet(state, first)
+    {state, [{:notify, {:delivery, two, _}}]} = packet(state, second)
+    {state, []} = Client.transition(state, {:ack, two, 12})
+    {state, [{:notify, {:connected, _}}]} = resume(state)
+    {state, []} = Client.transition(state, {:ack, one, 24})
+    {state, [{:send, %Pubrec{packet_id: 9}, _}]} = packet(state, %{first | dup: true}, 25)
+    assert {_, [{:send, %Pubrec{packet_id: 3}, _}]} = packet(state, %{second | dup: true}, 26)
+  end
+
   test "Receive Maximum counts QoS1 and QoS2 together until final acknowledgement" do
     state = online([], max_deliveries: 1)
     {state, _} = packet(state, %Publish{topic: "a", payload: "x", qos: 2, packet_id: 1})

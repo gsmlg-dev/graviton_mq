@@ -28,6 +28,13 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
   @sasl <<"AMQP", 3, 1, 0, 0>>
 
   describe "configuration" do
+    test "duplicate connection options cannot bind a checkpoint to a different Open hostname" do
+      opts = [container_id: "client", observer: self(), hostname: "one"]
+      assert {:ok, _} = Config.build(opts)
+      assert {:error, :invalid_options} = Config.build(opts ++ [hostname: "two"])
+      assert {:error, :invalid_options} = Config.build(opts ++ [container_id: "client"])
+    end
+
     test "fresh receiver credit is opt-in and requires bounded positive budgets" do
       assert {:ok, %{reconnect_credit: nil}} = Config.build(container_id: "c", observer: self())
 
@@ -728,10 +735,264 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
     end
   end
 
+  defmodule FaultIO do
+    alias GravitonMQ.Client.CheckpointStore.IO, as: Real
+    defdelegate open(path), to: Real
+    defdelegate write(file, bytes), to: Real
+    defdelegate sync(file), to: Real
+    defdelegate close(file), to: Real
+    defdelegate rename(a, b), to: Real
+
+    def sync_directory(path) do
+      if Process.get(:fail_directory_sync), do: {:error, :eio}, else: Real.sync_directory(path)
+    end
+  end
+
+  describe "client checkpoints" do
+    @describetag :tmp_dir
+
+    test "pending restoration batches reserve all saved Session and Link slots", %{tmp_dir: dir} do
+      limits = [max_sessions: 10, max_operations: 16, session_options: [max_links: 10]]
+      {listener, first} = client!([persistence: [directory: dir]] ++ limits)
+      socket = handshake!(listener, first)
+      for sid <- 1..10, do: session!(first, socket, sid)
+      for n <- 1..10, do: sender!(first, socket, 0, "saved-#{n}", n)
+      kill!(first)
+
+      options = restart_options(listener, dir) ++ limits
+      second = start_supervised!({Client, options}, id: make_ref(), restart: :temporary)
+      socket = handshake!(listener, second)
+
+      # Eight Begins on the wire, two only in the saved intent.
+      for channel <- 0..7, do: assert({^channel, %Begin{}} = recv_frame!(socket))
+      assert {:error, :restoring} = Client.open_session(second, 11)
+      :ok = :gen_tcp.send(socket, Enum.map(0..7, &begin_frame/1))
+
+      for channel <- 8..9 do
+        assert {^channel, %Begin{}} = recv_frame!(socket)
+        :ok = :gen_tcp.send(socket, begin_frame(channel))
+      end
+
+      # The Session is already live, but two of its Links are still queued.
+      replies =
+        for n <- 1..8 do
+          assert {0, %Attach{} = local} = recv_frame!(socket)
+          attach_reply(local, 0, n)
+        end
+
+      assert {:error, :restoring} =
+               Client.attach(second, 1, "extra", :sender, address: Value.string("q"))
+
+      assert {:error, :restoring} = Client.recover_link(second, 1, "extra", :sender)
+      :ok = :gen_tcp.send(socket, replies)
+
+      for n <- 9..10 do
+        assert {0, %Attach{} = local} = recv_frame!(socket)
+        :ok = :gen_tcp.send(socket, attach_reply(local, 0, n))
+      end
+
+      assert_receive {:graviton_mq, ^second, {:restore_complete, %{restored: 20, failed: 0}}},
+                     5_000
+
+      assert {:error, :session_limit} = Client.open_session(second, 11)
+      kill!(second)
+      third = start_supervised!({Client, options}, id: make_ref(), restart: :temporary)
+      assert %{intent: %{sessions: 10, links: 10}} = Client.status(third)
+    end
+
+    test "a failed publish marker never reaches the wire or returns successful admission",
+         %{tmp_dir: dir} do
+      {listener, client} = client!(persistence: [directory: dir, io: __MODULE__.FaultIO])
+      socket = handshake!(listener, client)
+      session!(client, socket, 1)
+      sender = sender!(client, socket, 0, "s", 9)
+      monitor = Process.monitor(client)
+
+      :sys.replace_state(client, fn state ->
+        Process.put(:fail_directory_sync, true)
+        state
+      end)
+
+      assert {:error, {:persistence, {:unknown, :eio}}} =
+               Client.send_message(client, 1, sender, "never emitted", recovery_id: "attempt")
+
+      assert_receive {:graviton_mq, ^client, {:storage_error, {:unknown, :eio}}}, 5_000
+      assert_receive {:DOWN, ^monitor, :process, ^client, :normal}, 5_000
+      assert {:error, :closed} = :gen_tcp.recv(socket, 0, 1_000)
+
+      next = restart_client!(listener, dir)
+      assert_receive {:graviton_mq, ^next, {:recovered_publication, "attempt", :unknown}}, 5_000
+    end
+
+    test "disjoint file signatures and single ownership protect both local clients", %{
+      tmp_dir: dir
+    } do
+      Process.flag(:trap_exit, true)
+      opts = [container_id: "a", persistence: [directory: dir]]
+      first = start_supervised!({Client, opts}, restart: :temporary)
+      assert {:error, {:persistence, :locked}} = Client.start_link(opts)
+      assert {:error, :locked} = GravitonMQ.Client.MQTT.Store.open(directory: dir)
+      GenServer.stop(first)
+      assert {:error, :corrupt_checkpoint} = GravitonMQ.Client.MQTT.Store.open(directory: dir)
+      mqtt = Path.join(dir, "mqtt")
+      assert {:ok, store, nil} = GravitonMQ.Client.MQTT.Store.open(directory: mqtt)
+      assert :ok = GravitonMQ.Client.MQTT.Store.close(store)
+
+      assert {:error, {:persistence, :corrupt_checkpoint}} =
+               Client.start_link(container_id: "client", persistence: [directory: mqtt])
+
+      File.write!(Path.join(dir, "checkpoint"), "truncated")
+      assert {:error, {:persistence, :corrupt_checkpoint}} = Client.start_link(opts)
+    end
+
+    test "a changed binding is refused before connection and a changed peer sees no declaration",
+         %{tmp_dir: dir} do
+      {listener, first} = client!(persistence: [directory: dir])
+      socket = handshake!(listener, first)
+      session!(first, socket, 1)
+      opts = restart_options(listener, dir)
+      GenServer.stop(first)
+      Process.flag(:trap_exit, true)
+
+      for changed <- [
+            [container_id: "different"],
+            [host: "localhost"],
+            [hostname: "vhost"],
+            [sasl: :anonymous],
+            [transport: :tls]
+          ] do
+        assert {:error, {:persistence, :identity_mismatch}} =
+                 Client.start_link(Keyword.merge(opts, changed))
+      end
+
+      second = restart_client!(listener, dir)
+      {:ok, socket} = :gen_tcp.accept(listener, 5_000)
+      assert {:ok, @header} = :gen_tcp.recv(socket, 8, 5_000)
+      assert %Open{} = recv_pdu!(socket)
+
+      :ok =
+        :gen_tcp.send(socket, @header <> frame(%{open() | container_id: Value.string("wrong")}))
+
+      assert_receive {:graviton_mq, ^second, {:disconnected, :remote_container_changed}}, 5_000
+      refute_received {:graviton_mq, ^second, {:connected, _}}
+      assert {:error, :closed} = :gen_tcp.recv(socket, 0, 1_000)
+      GenServer.stop(second)
+
+      third = restart_client!(listener, dir)
+      socket = handshake!(listener, third)
+      assert %Begin{} = recv_pdu!(socket)
+      :ok = :gen_tcp.send(socket, begin_frame(0))
+      assert_receive {:graviton_mq, ^third, {:restore_complete, %{restored: 1}}}, 5_000
+    end
+
+    test "an interrupted send reopens as unknown even when killed before sender credit",
+         %{tmp_dir: dir} do
+      {listener, first} = client!(persistence: [directory: dir], max_operations: 1)
+      socket = handshake!(listener, first)
+      session!(first, socket, 1)
+      sender = sender!(first, socket, 0, "s", 9)
+
+      assert {:error, :invalid_recovery_id} =
+               Client.send_message(first, 1, sender, "body", recovery_id: "")
+
+      assert {:ok, _} = Client.send_message(first, 1, sender, "body", recovery_id: "one")
+      assert {:error, :publication_in_progress} = Client.ack_publication(first, "one")
+
+      assert {:error, :publication_limit} =
+               Client.send_message(first, 1, sender, "body", recovery_id: "two")
+
+      kill!(first)
+      second = restart_client!(listener, dir)
+      assert_receive {:graviton_mq, ^second, {:recovered_publication, "one", :unknown}}, 5_000
+      assert :ok = Client.ack_publication(second, "one")
+    end
+
+    test "an unsynchronized session completion never escapes as a success", %{tmp_dir: dir} do
+      {listener, client} = client!(persistence: [directory: dir])
+      socket = handshake!(listener, client)
+      monitor = Process.monitor(client)
+      File.mkdir!(Path.join(dir, ".checkpoint.pending"))
+      {:ok, op} = Client.open_session(client, 1)
+      assert %Begin{} = recv_pdu!(socket)
+      :ok = :gen_tcp.send(socket, begin_frame(0))
+      assert_receive {:graviton_mq, ^client, {:storage_error, {:failed, _}}}, 5_000
+      assert_receive {:graviton_mq, ^client, {:operation, ^op, {:unknown, :storage_error}}}, 5_000
+      assert_receive {:DOWN, ^monitor, :process, ^client, :normal}, 5_000
+      refute_received {:graviton_mq, ^client, {:operation, ^op, {:ok, _}}}
+      File.rmdir!(Path.join(dir, ".checkpoint.pending"))
+      assert %{intent: %{sessions: 0}} = Client.status(restart_client!(listener, dir))
+    end
+
+    test "a partial Transfer persists its tag, never its payload, and an abort forgets it",
+         %{tmp_dir: dir} do
+      {listener, first, socket, link} = resumable_receiver!(true, persistence: [directory: dir])
+      tag = Value.binary("restart-tag")
+      {:ok, _} = Client.request(first, 1, link, 1, 1024)
+      assert %Flow{} = recv_pdu!(socket)
+
+      {:ok, pdu} =
+        Performative.encode(%Transfer{
+          handle: Value.uint(9),
+          delivery_id: Value.uint(0),
+          delivery_tag: tag,
+          message_format: Value.uint(0),
+          more: Value.boolean(true)
+        })
+
+      payload = "not-a-complete-message"
+
+      :ok =
+        :gen_tcp.send(
+          socket,
+          <<8 + byte_size(pdu) + byte_size(payload)::32, 2, 0, 0::16, pdu::binary,
+            payload::binary>>
+        )
+
+      eventually!(fn -> File.read!(Path.join(dir, "checkpoint")) =~ tag.value end)
+      refute File.read!(Path.join(dir, "checkpoint")) =~ payload
+      refute_received {:graviton_mq, ^first, {:delivery, _, _, _, _, _}}
+      kill!(first)
+      second = restart_client!(listener, dir)
+
+      socket =
+        restore_receiver!(listener, second, socket, unsettled([tag]), unsettled([tag]), true)
+
+      transfer!(second, socket, link, tag, true, true)
+      assert_receive {:graviton_mq, ^second, {:session, 1, {:aborted, ^link, 0}}}, 5_000
+      kill!(second)
+      third = restart_client!(listener, dir)
+      restore_receiver!(listener, third, socket, unsettled([]), unsettled([]), true)
+    end
+  end
+
+  defp restart_options(listener, dir) do
+    {:ok, port} = :inet.port(listener)
+
+    [
+      host: "127.0.0.1",
+      port: port,
+      container_id: "reconnect-client",
+      persistence: [directory: dir]
+    ]
+  end
+
+  defp restart_client!(listener, dir),
+    do:
+      start_supervised!({Client, restart_options(listener, dir)},
+        restart: :temporary,
+        id: make_ref()
+      )
+
+  defp kill!(client) do
+    monitor = Process.monitor(client)
+    Process.exit(client, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^client, :killed}, 5_000
+  end
+
   defp unsettled(tags), do: Value.map(Enum.map(tags, &{&1, Value.null()}))
 
-  defp resumable_receiver!(durable \\ false) do
-    {listener, client} = client!(reconnect: [max_attempts: 1, delay: 10])
+  defp resumable_receiver!(durable \\ false, opts \\ []) do
+    {listener, client} = client!(Keyword.merge([reconnect: [max_attempts: 1, delay: 10]], opts))
     socket = handshake!(listener, client)
     session!(client, socket, 1)
     link = {Value.string("resumable"), :receiver}
@@ -919,7 +1180,10 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
     options =
       Keyword.merge([container_id: "reconnect-client", host: "127.0.0.1", port: port], options)
 
-    {listener, start_supervised!(Supervisor.child_spec({Client, options}, id: make_ref()))}
+    {listener,
+     start_supervised!(
+       Supervisor.child_spec({Client, options}, id: make_ref(), restart: :temporary)
+     )}
   end
 
   # Accepts one connection, completes header + Open and waits for :connected.

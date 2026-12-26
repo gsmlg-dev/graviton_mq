@@ -1629,9 +1629,16 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
         aborted = {:link_event, {:aborted, identity, partial.id}}
 
         events =
-          if partial.resumed,
-            do: [{:link_event, {:resume_aborted, identity, partial.tag}}, aborted],
-            else: [aborted]
+          cond do
+            partial.resumed ->
+              [{:link_event, {:resume_aborted, identity, partial.tag}}, aborted]
+
+            partial.fragments > 0 and resumable?(link) ->
+              [{:link_event, {:partial_aborted, identity, partial.tag}}, aborted]
+
+            true ->
+              [aborted]
+          end
 
         {remove_incoming(state, partial.id), events}
 
@@ -1663,7 +1670,14 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
         }
 
         if truth?(pdu.more) do
-          {put_link!(state, %{link | partial: partial}), []}
+          # Persist only the identity. A null delivery state asks for a
+          # complete retransmission, never for a suffix of these bytes.
+          events =
+            if partial.fragments == 1 and not partial.resumed and resumable?(link),
+              do: [{:link_event, {:partial_started, Link.identity(link), partial.tag}}],
+              else: []
+
+          {put_link!(state, %{link | partial: partial}), events}
         else
           # All fragments were admitted individually before this final bounded allocation.
           raw = partial.parts |> Enum.reverse() |> IO.iodata_to_binary()

@@ -93,6 +93,24 @@ defmodule GravitonMQ.Storage.WALGroupCommitTest do
     :ok = WAL.close(reopened)
   end
 
+  test "a public commit reports mailbox wait and all three sync barriers", %{wal: wal} do
+    assert {:ok, %CommitRef{position: 1}} = WAL.commit_records(wal, [{"snapshot", "payload"}])
+
+    assert_receive {:sync,
+                    %{
+                      requests: 1,
+                      records: 1,
+                      duration: total,
+                      queue_duration: wait,
+                      wal_sync_duration: log,
+                      checkpoint_sync_duration: checkpoint,
+                      directory_sync_duration: directory
+                    }, %{status: :ok}}
+
+    assert Enum.all?([wait, log, checkpoint, directory], &(is_integer(&1) and &1 >= 0))
+    assert total >= log + checkpoint + directory
+  end
+
   test "a validation error admits no prefix and the group is bounded", %{wal: wal} do
     calls = [commit("one"), commit(:invalid)] ++ List.duplicate(commit("more"), 64)
     [first, bad | rest] = burst(wal, calls)

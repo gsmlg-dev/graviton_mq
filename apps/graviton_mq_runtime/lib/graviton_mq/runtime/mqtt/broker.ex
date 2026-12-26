@@ -23,6 +23,7 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
     Process.flag(:sensitive, true)
 
     with {:ok, machine} <- Machine.new(config.machine_options),
+         machine = %{machine | auth_mode: config.auth_mode},
          {:ok, persistence, machine} <-
            Persistence.open(config.persistence, machine, now(), wall()) do
       state = %{
@@ -37,6 +38,7 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
         caller_ids: %{},
         host_operations: %{},
         jobs: %{},
+        local_auth_tag: make_ref(),
         group: [],
         connections: %{},
         next_caller: 1,
@@ -302,22 +304,27 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
     {:noreply, schedule(state)}
   end
 
+  defp info(
+         {:auth_result, id, generation, tag, decision},
+         %{config: %{auth: :anonymous}, machine: %{auth_mode: :local}, local_auth_tag: tag} =
+           state
+       ) do
+    case state.machine.operations[id] do
+      %{generation: ^generation, decision: :pending} ->
+        apply_decision(state, id, generation, decision)
+
+      _stale ->
+        {:noreply, state}
+    end
+  end
+
   defp info({:auth_result, id, generation, tag, decision}, state) do
     case Map.get(state.jobs, id) do
       %{tag: ^tag, monitor: monitor} ->
         Process.demonitor(monitor, [:flush])
 
         state = %{state | jobs: Map.delete(state.jobs, id)}
-        event = {:auth_result, id, generation, decision, now()}
-
-        if state.persistence != nil and is_nil(state.storage_failure) and
-             match?(%{kind: :publication}, state.machine.operations[id]) do
-          if state.group == [], do: send(self(), :flush_publications)
-          state = %{state | group: [event | state.group]}
-          {:noreply, if(length(state.group) == @group_limit, do: flush_group(state), else: state)}
-        else
-          {:noreply, step(flush_group(state), event)}
-        end
+        apply_decision(state, id, generation, decision)
 
       _stale ->
         {:noreply, state}
@@ -388,6 +395,19 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
   end
 
   defp info(_stale, state), do: {:noreply, state}
+
+  defp apply_decision(state, id, generation, decision) do
+    event = {:auth_result, id, generation, decision, now()}
+
+    if state.persistence != nil and is_nil(state.storage_failure) and
+         match?(%{kind: :publication}, state.machine.operations[id]) do
+      if state.group == [], do: send(self(), :flush_publications)
+      state = %{state | group: [event | state.group]}
+      {:noreply, if(length(state.group) == @group_limit, do: flush_group(state), else: state)}
+    else
+      {:noreply, step(flush_group(state), event)}
+    end
+  end
 
   @impl true
   def terminate(reason, state), do: protect(fn -> finish(reason, state) end)
@@ -534,8 +554,8 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
 
       # For the built-in anonymous policy, dispatch is a single local decision.
       # Give the consumer one turn here instead of queuing that decision behind
-      # every publisher. Yield any further deliveries through the usual task
-      # path. Host policy callbacks always run outside this process.
+      # every publisher. Yield further deliveries through the owner mailbox.
+      # Host policy callbacks always run outside this process.
       %{kind: :dispatch, generation: generation}
       when state.config.auth == :anonymous and is_nil(state.persistence) and
              not is_map_key(state, :dispatching) ->
@@ -547,6 +567,17 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
         |> Map.put(:dispatching, true)
         |> step({:auth_result, id, generation, decision, now()})
         |> Map.delete(:dispatching)
+
+      %{generation: generation}
+      when state.config.auth == :anonymous and state.machine.auth_mode == :local ->
+        # One result per bounded prepared operation. Preserve owner FIFO and
+        # publication batching without launching a task for a local decision.
+        started = System.monotonic_time()
+        decision = authorize(nil, :anonymous, request, deadline)
+        kind = if is_list(request), do: :authorize, else: :authenticate
+        Telemetry.auth(:mqtt, kind, started, decision)
+        send(self(), {:auth_result, id, generation, state.local_auth_tag, decision})
+        state
 
       operation ->
         owner = self()
@@ -696,6 +727,9 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
 
   defp authorize(supervisor, policy, requests, deadline) when is_list(requests),
     do: Enum.map(requests, &authorize(supervisor, policy, &1, deadline))
+
+  defp authorize(_supervisor, :anonymous, request, _deadline),
+    do: Auth.run(nil, :anonymous, request, :local)
 
   defp authorize(supervisor, policy, request, deadline) do
     remaining = deadline - now()

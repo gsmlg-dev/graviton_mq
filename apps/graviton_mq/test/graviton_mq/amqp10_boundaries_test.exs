@@ -114,7 +114,7 @@ defmodule GravitonMQ.AMQP10.RuntimeBoundariesTest do
     eventually!(fn -> Enum.all?(senders, credited) end)
 
     # Pin the progress deadline so the test observes the credit window
-    # independently of filesystem sync and the 100 ms idle fallback.
+    # independently of filesystem sync and the durable idle fallback.
     :sys.replace_state(manager, fn shell ->
       data = :ets.lookup_element(shell.table, :state, 2)
 
@@ -136,6 +136,39 @@ defmodule GravitonMQ.AMQP10.RuntimeBoundariesTest do
     eventually!(fn -> credited.(extra) end)
     assert %{messages: 1} = Queue.status(queue)
   end
+
+  @tag :tmp_dir
+  test "durable traffic reports bounded stage measurements through settlement", %{tmp_dir: root} do
+    id = make_ref()
+
+    :ok =
+      :telemetry.attach(id, [:graviton_mq, :amqp10, :stage], &__MODULE__.record_stage/4, self())
+
+    on_exit(fn -> :telemetry.detach(id) end)
+    instance = broker!(persistence: [directory: root, stream_id: "stage-metrics"])
+    publisher = client!(instance)
+    sender = attach!(publisher, "sender", :sender)
+    subscriber = client!(instance)
+    receiver = attach!(subscriber, "reader", :receiver)
+    assert {:ok, 1} = operation(Client.request(subscriber, 0, receiver, 1, 1_048_576), subscriber)
+    raw = message("opaque")
+
+    assert {:ok, %Outcome.Accepted{}} =
+             operation(Client.send_message(publisher, 0, sender, raw), publisher)
+
+    assert_receive {:graviton_mq, ^subscriber, {:delivery, ref, 0, ^receiver, ^raw, _}}, 3_000
+    assert {:ok, _} = operation(Client.settle(subscriber, ref, %Outcome.Accepted{}), subscriber)
+
+    for op <- [:credit, :group_commit, :enqueue, :claim, :transfer, :settle] do
+      assert_receive {:stage, %{operation: ^op} = metadata, measurements}, 3_000
+      assert map_size(metadata) == 1
+      assert %{duration: elapsed, count: 1} = measurements
+      assert map_size(measurements) == 2 and is_integer(elapsed) and elapsed >= 0
+    end
+  end
+
+  def record_stage(_, measurements, metadata, observer),
+    do: send(observer, {:stage, metadata, measurements})
 
   test "a small configured queue grants publication credit without a one-MiB reservation" do
     instance = broker!(queue_options: [max_bytes: 4096, max_message_bytes: 1024])

@@ -6,8 +6,18 @@ defmodule GravitonMQ.Runtime.MQTT.ConfigTest do
   test "an enabled broker requires an explicit policy and accepts no implicit listener" do
     assert {:error, :invalid_mqtt_options} = Config.build([])
 
-    assert {:ok, %{auth: :anonymous, listeners: [], host_principal: nil}} =
+    assert {:ok, %{auth: :anonymous, auth_mode: :local, listeners: [], host_principal: nil}} =
              Config.build(auth: :anonymous)
+  end
+
+  defmodule Policy do
+    def authenticate(_, _), do: {:ok, :anonymous}
+    def authorize(_, _, _, _), do: :ok
+  end
+
+  test "a callback returning an anonymous principal cannot opt out of its deadline" do
+    assert {:ok, %{auth_mode: :callback}} = Config.build(auth: {Policy, []})
+    assert {:error, :invalid_mqtt_options} = Config.build(auth: {Policy, []}, auth_mode: :local)
   end
 
   test "normalizes explicit loopback ephemeral listeners and bounds" do

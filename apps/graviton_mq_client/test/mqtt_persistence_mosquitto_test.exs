@@ -252,6 +252,53 @@ defmodule GravitonMQ.MQTTClient.PersistenceMosquittoTest do
     assert :ok = Client.disconnect(second)
   end
 
+  test "host ACK before Mosquitto replay completes a single QoS 2 handshake", context do
+    broker = Peer.broker!(context.executables, context.tmp_dir, max_qos: 2)
+    first = client!(options(context, broker.port))
+    assert_receive {:graviton_mq, ^first, {:connected, _}}, 5_000
+    {:ok, ref} = Client.subscribe(first, "gate", qos: 2)
+    assert_receive {:graviton_mq, ^first, {:operation, ^ref, {:ok, [2]}}}, 5_000
+    :ok = Client.request(first, 1)
+    Peer.publish!(context.executables, broker, "gate", "once", 2)
+    assert_receive {:graviton_mq, ^first, {:delivery, _, %{packet_id: id}}}, 5_000
+    kill_owner!(first)
+
+    # Manually gate exactly the retransmission. The actual publisher on this
+    # connection is Mosquitto. Keep the bytes independent of the client codec.
+    local = {127, 0, 0, 1}
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, ip: local, active: false])
+    {:ok, port} = :inet.port(listener)
+    second = client!(options(context, port))
+    {:ok, downstream} = :gen_tcp.accept(listener, 5_000)
+    :ok = :gen_tcp.close(listener)
+    {:ok, upstream} = :gen_tcp.connect(local, broker.port, [:binary, active: false], 5_000)
+
+    <<0x10, _::binary>> = relay_frame(downstream, upstream)
+    <<0x20, _, 1, 0, _::binary>> = relay_frame(upstream, downstream)
+    assert_receive {:graviton_mq, ^second, {:recovered_delivery, handle, _, :await_host}}, 5_000
+    assert_receive {:graviton_mq, ^second, {:connected, _}}, 5_000
+    assert :ok = Client.ack(second, handle)
+
+    <<0x3C, _, 4::16, "gate", ^id::16, 0, "once">> = relay_frame(upstream, downstream)
+    <<0x50, _, ^id::16, _::binary>> = relay_frame(downstream, upstream)
+    <<0x62, _, ^id::16, _::binary>> = relay_frame(upstream, downstream)
+    <<0x70, _, ^id::16, _::binary>> = relay_frame(downstream, upstream)
+    assert %{phase: :connected, deliveries: 0} = Client.status(second)
+    :ok = Client.disconnect(second)
+    :gen_tcp.close(downstream)
+    :gen_tcp.close(upstream)
+  end
+
+  # This fixture uses packets with one-byte Remaining Length, all nonempty.
+  defp relay_frame(source, target) do
+    {:ok, <<header, size>>} = :gen_tcp.recv(source, 2, 5_000)
+    assert size in 1..127
+    {:ok, body} = :gen_tcp.recv(source, size, 5_000)
+    frame = <<header, size, body::binary>>
+    :ok = :gen_tcp.send(target, frame)
+    frame
+  end
+
   test "incoming PUBREC ownership survives process death while awaiting PUBREL", context do
     broker = Peer.broker!(context.executables, context.tmp_dir, max_qos: 2)
 

@@ -91,6 +91,45 @@ defmodule GravitonMQ.AMQP10Client.ArtemisReconnectTest do
     assert drained(context, address) <= 1
   end
 
+  test "client process restart reauthenticates and retains an unknown publication without replay",
+       context do
+    proxy =
+      start_supervised!({AMQPCutProxy, upstream: {context.host, context.port}, observer: self()})
+
+    options = [
+      container_id: address("persistent"),
+      host: "127.0.0.1",
+      port: AMQPCutProxy.port(proxy),
+      sasl: {:plain, @user, @password},
+      allow_insecure_plain: true,
+      persistence: [directory: Path.join(context.tmp_dir, "client")]
+    ]
+
+    first = start_supervised!({Client, options}, id: make_ref(), restart: :temporary)
+    assert_receive {:graviton_mq, ^first, {:connected, _}}, 10_000
+    session!(first)
+    address = "anycast://" <> address("restart")
+    sender = attach!(first, "persisted", :sender, address)
+    :ok = AMQPCutProxy.cut_on_disposition(proxy)
+    {:ok, raw} = Message.encode_sections([{:data, Value.binary("lost-during-restart")}])
+    assert {:ok, sending} = Client.send_message(first, 1, sender, raw, recovery_id: "operation-1")
+    assert_receive {:proxy_cut, 1, :disposition}, 10_000
+    assert_receive {:graviton_mq, ^first, {:operation, ^sending, {:unknown, _}}}, 5_000
+    :ok = GenServer.stop(first)
+    bytes = File.read!(Path.join(options[:persistence][:directory], "checkpoint"))
+    refute String.contains?(bytes, [@user, @password, "lost-during-restart"])
+
+    second = start_supervised!({Client, options}, id: make_ref(), restart: :temporary)
+
+    assert_receive {:graviton_mq, ^second, {:recovered_publication, "operation-1", :unknown}},
+                   5_000
+
+    restored!(second, [{:session, 1}, {:link, 1, sender}])
+    refute_receive {:proxy_transfer, 2}, 500
+    assert drained(context, address) == 1
+    assert :ok = Client.ack_publication(second, "operation-1")
+  end
+
   test "R4: refused attempts back off by the formula until the peer is reachable", context do
     {proxy, client} =
       connected!(context, reconnect: [max_attempts: 5, delay: 100, max_delay: 400])

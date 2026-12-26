@@ -1,5 +1,19 @@
 # Capability and qualification matrix
 
+## [0.5.0 GitHub source release](releases/0.5.0.md)
+
+See [Phase 4 qualification](qualification/2026-12-26-phase4.md) for tests,
+performance samples and open issues. These entries supersede the 0.4.0 rows
+below. Review the new MQTT recovery phase before deploying.
+
+| Area | Available | Boundary |
+| --- | --- | --- |
+| [AMQP client](AMQP10_CLIENT.md) | Persistent declarations, up to 16 unsettled receiver tags per recoverable Link, optional publication outcome records | Resume with new credit and complete maps. Partial deliveries restart from byte zero. Uncertain sends need reconciliation |
+| [MQTT client](MQTT_CLIENT.md) | Recovered host decisions wait for a matching QoS 2 retransmission. A second crash exposes `:ack_pending` | Requires retained Session and host handling of the new phase |
+| [MQTT broker](MQTT_BROKER.md) | Built-in anonymous decisions wait in FIFO order without a callback deadline | External callbacks retain their deadline. Connection and storage timeouts still apply |
+| [AMQP broker](AMQP10_BROKER.md) | Queue-wide pacing of overdue grants under durable consumer pressure | Soft admission control. No per-publisher service bound |
+| [Measurements](TELEMETRY.md) | AMQP stages, WAL sync components and a multi-receiver benchmark | Shared-host samples only. See the qualification record for earlier failures and retests |
+
 ## [0.4.0 GitHub source release](releases/0.4.0.md)
 
 These changes build on `6e935b85`. The following rows
@@ -12,7 +26,7 @@ for test conditions, gaps and deployment cautions.
 | Area | Available | Boundary |
 | --- | --- | --- |
 | MQTT QoS 2 | Recovery before and after PUBREC, matching retransmission phase | Requires the peer to retain the Session |
-| Local storage | WAL group commit, AMQP queue enqueue groups, recovery capacity checks and snapshot replacement | [Native Linux flock](qualification/2026-12-26-linux-locks.md) verified on ext4. Dual-mode success and hardware power loss still need qualification here |
+| Local storage | WAL group commit, AMQP queue enqueue groups, recovery capacity checks and snapshot replacement | [Native Linux flock](qualification/2026-12-26-linux-locks.md) verified on ext4. GitHub CI passed dual mode. Hardware power loss remains untested |
 | Scheduling | Bounded ACK processing and receiver rotation, [measurements](qualification/2026-12-26-consumer-fairness.md) | Short runs on a shared host |
 | Observability | [Client, runtime and WAL events](TELEMETRY.md) | Synchronous handlers |
 | AMQP 1.0 | TTL and absolute expiry, same-Session reattachment, reconnect credit and [receiver recovery](AMQP10_CLIENT.md#receiver-link-recovery) | Up to 16 tags on a static Source, optional broker WAL recovery, live client process, complete maps only |

@@ -166,8 +166,14 @@ no socket or timer while `status/1` keeps working (`mqtt_client_test.exs`).
 Only a live local session plus a successful CONNACK Session Present permits
 inflight QoS1/2 PUBLISH retransmission, with the original Packet ID and DUP.
 For inbound QoS2 an acknowledged delivery survives reconnect without an
-unsolicited PUBREC. A duplicate PUBLISH repeats PUBREC without another
-host delivery. PUBREL proceeds directly to PUBCOMP. For outbound QoS2,
+unsolicited PUBREC. If the host acknowledges a recovered `:await_host`
+delivery after CONNACK and before the broker's retransmission arrives, the
+client records the host decision and waits for PUBLISH on this connection
+before sending PUBREC. Until the first PUBREC the client requires DUP
+and matching message content after alias resolution, allowing the remaining
+expiry interval to change. Later duplicate PUBLISH packets repeat PUBREC
+without another host delivery. PUBREL proceeds directly to PUBCOMP.
+For outbound QoS2,
 after positive PUBREC the client resumes PUBREL with that ID, without replaying
 PUBLISH. Send/receive quotas reset at each connection; PUBREC does not free
 PUBLISH quota, while PUBCOMP or negative PUBREC does. Retries
@@ -242,9 +248,14 @@ Persistent admission sends the caller
 `{:recovered_operation_result, stable_id, result}` events. Previously delivered
 incoming ownership uses
 `{:recovered_delivery, {new_client_pid, delivery_id}, packet, qos2_phase}`;
-it is not silently repeated as an ordinary delivery. Hosts acknowledge the
-new ownership reference and deduplicate recovery events by stable identity.
-Another crash can repeat an outbox event; this is no business exactly-once claim.
+it is not silently repeated as an ordinary delivery. For QoS2, acknowledge
+the new reference only at `:await_host`. The additional recovery phase
+`:ack_pending` means the host decision is already durable and the client
+is waiting for the matching PUBLISH or an earlier host ACK before sending
+PUBREC. It is derived from the existing checkpoint fields. Do not process
+the payload again or acknowledge it at `:ack_pending`, `:await_pubrel` or
+`:completing`. Another crash can repeat an outbox event. Deduplicate
+recovery events by stable identity.
 
 A terminal unknown host result does not retire MQTT protocol responsibility.
 Unacknowledged QoS1/2 PUBLISH/PUBREL and their Packet Identifiers remain saved
@@ -265,6 +276,35 @@ determines whether inflight PUBLISH/PUBREL can resume; local disk state cannot
 fabricate a remote session. The qualified cases include real Mosquitto 2.1.2
 QoS2 ownership, process kill, SIGKILL followed by a fresh BEAM, phase-specific
 replay, expiry, partial writes and sync/rename/directory-sync faults.
+
+### Simultaneous client and broker restart
+
+The [dual restart test](../apps/graviton_mq/test/graviton_mq/mqtt_double_restart_test.exs)
+runs the client and broker in separate BEAM processes on Linux. A TCP
+relay withholds one MQTT 5 packet, keeps both sockets open and sends SIGKILL
+to both processes. Fresh processes reopen the same client checkpoint and
+broker WAL. Both require a retained Session. The cases cover process crashes
+on one host and do not simulate host power loss.
+
+| Withheld before the peer receives it | First replay by the sender | Expected completion |
+| --- | --- | --- |
+| PUBLISH or PUBREC | DUP PUBLISH with the original ID | PUBREC, PUBREL, PUBCOMP |
+| PUBREL | PUBREL with the original ID | PUBCOMP |
+| PUBCOMP after confirmed local retirement | PUBREL with the original ID | PUBCOMP with reason 0x92 (Packet Identifier not found) |
+
+Each row runs in both directions. In the last row a publishing client
+reports `{:error, {:pubcomp, 0x92}}` under the original stable operation
+identity. The publication may already have reached a subscriber. Do not
+treat this as proof of nondelivery. An offline subscription checks for
+duplicate routing. A ninth case kills both processes after an incoming host
+delivery but before the host ACK, then acknowledges the recovered reference
+before DUP PUBLISH. A tenth case kills both processes again after that
+host ACK but before DUP. Recovery reports `:ack_pending` and completes
+without another host ACK. Every case checks a subsequent exchange with a
+single inflight slot. The
+[separate Mosquitto test](../apps/graviton_mq_client/test/mqtt_persistence_mosquitto_test.exs)
+delays the replay from Mosquitto 2.1.2 after client restart and checks
+the single PUBREC and PUBCOMP directly on the wire.
 
 ## Qualification
 

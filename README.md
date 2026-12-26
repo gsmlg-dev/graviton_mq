@@ -46,9 +46,12 @@ Proton qualification and remaining limits are recorded in the matrix.
 AMQP supports opt-in client reconnect, TTL and absolute expiry in broker
 queues, and reattachment of quiescent Links on their original Session.
 An opt-in [receiver recovery profile](docs/AMQP10_CLIENT.md#receiver-link-recovery)
-resumes up to 16 unsettled deliveries across Connections. A live client can
-also recover after a broker restart with an opt-in
-[durable Source](docs/AMQP10_BROKER.md#recoverable-links). Review
+resumes up to 16 unsettled deliveries across Connections. Combine a
+[durable Source](docs/AMQP10_BROKER.md#recoverable-links) with a client
+checkpoint to resume across restarts of both owners. The checkpoint also
+supports application-assigned publication IDs for reconciling uncertain sends.
+See the [0.5.0 recovery checks](docs/qualification/2026-12-26-phase4.md)
+for limits and evidence. Review
 [Linux locking and migration](docs/qualification/2026-12-26-linux-locks.md)
 before upgrading durable deployments.
 The opt-in broker
@@ -405,7 +408,7 @@ CI runs the same substantive checks with Elixir 1.18.4 and OTP 28.5.0.1.
 
 ## Releases and Hex packages
 
-[0.4.0](docs/releases/0.4.0.md) is a GitHub source release. Read the TLS,
+[0.5.0](docs/releases/0.5.0.md) is a GitHub source release. Read the TLS,
 Linux lock and on-disk migration notes before upgrading. The separate Hex
 publication workflow described below was not used for this release.
 

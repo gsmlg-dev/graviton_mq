@@ -2408,6 +2408,28 @@ defmodule GravitonMQ.AMQP10.SessionEngineTest do
     assert [{:delivery, _, _, "body", %{resumed: true, delivery_tag: ^a}}] = deliveries(received)
   end
 
+  test "a fragmented recoverable delivery records one tag and an abort retracts it" do
+    {client, receiver, _, _} = resume_pair([], [], durable_terminus: true)
+
+    {client, _} =
+      SessionEngine.step(client, {:command, :demand, {:demand, receiver, 1, 1_048_576}}, ctx())
+
+    tag = Value.binary("p")
+    first = transfer(0, 6, "p", true)
+    {client, events} = SessionEngine.step(client, {:peer, first, "start"}, ctx())
+    assert {:link_event, {:partial_started, receiver, tag}} in events
+    assert deliveries(events) == []
+    continuation = %Transfer{handle: Value.uint(0), more: Value.boolean(true)}
+    {client, events} = SessionEngine.step(client, {:peer, continuation, "unused"}, ctx())
+    refute {:link_event, {:partial_started, receiver, tag}} in events
+    abort = %Transfer{handle: Value.uint(0), aborted: Value.boolean(true)}
+    {client, events} = SessionEngine.step(client, {:peer, abort, <<>>}, ctx())
+    assert {:link_event, {:partial_aborted, receiver, tag}} in events
+    assert deliveries(events) == []
+    assert client.incoming_reserved_slots == 0
+    assert client.incoming_bytes == 0
+  end
+
   test "aborting an in-progress resume forgets exactly its tag" do
     [a, b] = tags = Enum.map(~w(a b), &Value.binary/1)
     {client, receiver, _, _} = resume_pair(tags, tags)

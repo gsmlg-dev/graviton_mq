@@ -26,13 +26,17 @@ defmodule GravitonMQ.Client.AMQP10.Config do
           :allow_insecure_plain,
           :sasl_timeout,
           :reconnect,
-          :reconnect_credit
+          :reconnect_credit,
+          :persistence
         ] ++ @endpoint_keys
 
   def build(options) when is_list(options) do
-    if Keyword.keyword?(options) and Enum.all?(Keyword.keys(options), &(&1 in @keys)),
-      do: assemble(options),
-      else: {:error, :invalid_options}
+    # Keyword lookup and the Endpoint's map conversion resolve duplicates
+    # differently. The connection and its saved binding must agree.
+    if Keyword.keyword?(options) and map_size(Map.new(options)) == length(options) and
+         Enum.all?(Keyword.keys(options), &(&1 in @keys)),
+       do: assemble(options),
+       else: {:error, :invalid_options}
   end
 
   def build(_options), do: {:error, :invalid_options}
@@ -55,6 +59,7 @@ defmodule GravitonMQ.Client.AMQP10.Config do
       max_input_frames_per_turn: Keyword.get(options, :max_input_frames_per_turn, 32),
       allow_insecure_plain: Keyword.get(options, :allow_insecure_plain, false),
       sasl_timeout: Keyword.get(options, :sasl_timeout, 5_000),
+      persistence: Keyword.get(options, :persistence),
       reconnect_credit: Keyword.get(options, :reconnect_credit)
     }
 
@@ -83,7 +88,8 @@ defmodule GravitonMQ.Client.AMQP10.Config do
         is_integer(config.sasl_timeout) and config.sasl_timeout in 1..10_000 and
         sasl != :invalid and plain_transport?(sasl, transport, config.allow_insecure_plain) and
         encodable?(sasl, Keyword.get(options, :hostname), config.sasl_timeout) and
-        reconnect != :invalid and valid_credit?(config.reconnect_credit)
+        reconnect != :invalid and valid_persistence?(config.persistence) and
+        valid_credit?(config.reconnect_credit)
 
     if valid do
       endpoint =
@@ -136,6 +142,25 @@ defmodule GravitonMQ.Client.AMQP10.Config do
   end
 
   defp sasl(_sasl), do: :invalid
+
+  defp valid_persistence?(nil), do: true
+
+  defp valid_persistence?(options) do
+    with true <- Keyword.keyword?(options),
+         true <- Enum.all?(Keyword.keys(options), &(&1 in [:directory, :max_bytes, :io])),
+         dir when is_binary(dir) <- options[:directory],
+         true <- Path.type(dir) == :absolute,
+         true <- Keyword.get(options, :max_bytes, 8_388_608) in 256..67_108_864,
+         io when is_atom(io) <- Keyword.get(options, :io, GravitonMQ.Client.CheckpointStore.IO),
+         true <- Code.ensure_loaded?(io) do
+      Enum.all?(
+        [open: 1, write: 2, sync: 1, close: 1, rename: 2, sync_directory: 1],
+        fn {f, arity} -> function_exported?(io, f, arity) end
+      )
+    else
+      _ -> false
+    end
+  end
 
   # Mirrors the MQTT client's reconnect policy (owner Q3): 0..100 attempts
   # (0 = one connection, the historical behaviour), exponential delay from

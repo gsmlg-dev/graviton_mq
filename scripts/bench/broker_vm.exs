@@ -2,10 +2,21 @@
 #   elixir -pa <ebin>... scripts/bench/broker_vm.exs <mqtt|amqp> <memory|durable> <directory> <address>
 # Prints "READY <os_pid> <mqtt_port> <amqp_port>" (0 = protocol not enabled),
 # answers each "STATUS" stdin line with "STATUS <json>", and stops on stdin EOF.
-[protocol, storage, directory, address] = System.argv()
+[protocol, storage, directory, address | options] = System.argv()
 true = protocol in ["mqtt", "amqp"] and storage in ["memory", "durable"]
 {:ok, _} = Application.ensure_all_started(:graviton_mq_runtime)
 :ok = Logger.configure(level: :warning)
+
+observations =
+  case options do
+    ["fairness"] ->
+      Code.require_file("observation.exs", __DIR__)
+      GravitonMQBench.Observation.start()
+
+    [] ->
+      nil
+  end
+
 listeners = [[transport: :tcp, ip: {127, 0, 0, 1}, port: 0]]
 
 mqtt =
@@ -79,6 +90,11 @@ IO.puts("READY #{System.pid()} #{mqtt_port} #{amqp_port}")
 
 Stream.repeatedly(fn -> IO.gets("") end)
 |> Enum.reduce_while(:running, fn
+  "METRICS\n", state when observations != nil ->
+    metrics = GravitonMQBench.Observation.snapshot(observations)
+    IO.puts("STATUS " <> IO.iodata_to_binary(:json.encode(metrics)))
+    {:cont, state}
+
   "STATUS\n", state ->
     IO.puts("STATUS " <> IO.iodata_to_binary(:json.encode(status.())))
     {:cont, state}

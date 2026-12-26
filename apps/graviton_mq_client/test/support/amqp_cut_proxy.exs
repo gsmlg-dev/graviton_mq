@@ -4,7 +4,7 @@ defmodule GravitonMQ.Client.Test.AMQPCutProxy do
   # Every accepted client socket gets its own upstream socket. `cut/1`,
   # `blackhole/1` and `cut_on_disposition/1` act on the current pairs;
   # `refuse/2` acts on later accepts (accept, then close at once).
-  # With `parse: true` (no-SASL plain TCP only) frame envelopes and
+  # With `parse: true` (plain TCP, optionally after SASL) frame envelopes and
   # descriptors are parsed independently of the Graviton codec; TLS is relayed
   # opaquely. The observer receives `{:proxy_connection, n, monotonic_ms}` for
   # every accept, `{:proxy_cut, n, :disposition}`, `{:proxy_transfer, n}` for
@@ -178,6 +178,10 @@ defmodule GravitonMQ.Client.Test.AMQPCutProxy do
   defp envelope(input, true) when byte_size(input) < 8, do: :more
   defp envelope(<<wire::binary-size(8), rest::binary>>, true), do: {:ok, wire, <<>>, rest}
   defp envelope(input, false) when byte_size(input) < 8, do: :more
+
+  # SASL outcome and the next protocol header may arrive in one read.
+  defp envelope(<<"AMQP", 0, 1, 0, 0, rest::binary>>, false),
+    do: {:ok, <<"AMQP", 0, 1, 0, 0>>, <<>>, rest}
 
   defp envelope(<<size::32, offset, _::binary>> = input, false) do
     if size < 8 or offset < 2 or offset * 4 > size or size > 1_048_576,

@@ -118,7 +118,8 @@ static termini and no filters. Only a receiving Link can request a durable Sourc
 Unsupported negotiation is rejected explicitly. Reconnect is opt-in (below).
 On the original Session, only quiescent Links support suspend and reattach.
 [Receiver Link recovery](#receiver-link-recovery) can preserve up to 16 unsettled
-tags across Connections. It requires the original client process to survive.
+tags across Connections. For [client process restart](#client-process-restart),
+enable the optional local checkpoint.
 Broker queue persistence is a separate responsibility. General homogeneous arrays and all scalar wire
 families are available; application properties still require simple scalar/null
 values. Exact flow/sequence/failure evidence and its limits are recorded in
@@ -185,7 +186,11 @@ host, credential, address or payload.
   reconnecting, every command returns `{:error, :disconnected}` at once;
   nothing is queued.
 - While restoring, a command on a Session or Link still waiting for
-  restoration returns `{:error, :restoring}`; restored items work normally.
+  restoration returns `{:error, :restoring}`. With persistence enabled,
+  `open_session/3`, `attach/5` and `recover_link/4` also return that error
+  for new identities until `{:restore_complete, _}`. This reserves capacity
+  for saved declarations waiting in later batches. Already restored Links
+  can send, request credit and settle deliveries during restoration.
 - `close/1` in any phase cancels the retry timer and stops the owner. While
   offline or reconnecting it replies `{:ok, ref}` and sends
   `{:operation, ref, {:ok, :closed}}` at once. A `close/1` issued while the
@@ -232,8 +237,8 @@ For example, with a 64 KiB message cap, 16 slots reserve 1 MiB. Large names
 or long tags can prevent a complete Attach fitting a 512-byte frame.
 An oversized map fails as a whole. No tags are silently dropped.
 
-The client keeps only copied tags and the broker container identity in its
-live process. A changed container produces `{:error, :remote_container_changed}`
+By default the client keeps copied tags and broker identity only in memory.
+A changed container produces `{:error, :remote_container_changed}`
 before tags leave the client. A reconnect Attach includes a complete map of
 binary tags with null state, including an explicit empty map when applicable.
 Only common tags resume. Each needs new credit. A full replay has
@@ -243,20 +248,91 @@ references are invalid. No implicit retry occurs for interrupted publications.
 
 Inspect each `{:restored, ...}` result. An expired or unavailable Source,
 revoked permission or changed principal can require a new declaration.
-The broker's durable lease cannot restore a dead client process. Partial
-offsets, incomplete maps and sender-initiated recovery remain outside this
-profile.
+The broker's durable lease alone cannot restore a dead client process.
+Nonzero replay offsets, incomplete maps and sender-initiated recovery remain
+outside this profile.
+
+### Client process restart
+
+For an independently supervised Linux client, set
+`persistence: [directory: "/var/lib/orders/reader"]`. The parent directory
+must exist. Use a private directory for one owner on local storage. See
+[Linux lock modes](qualification/2026-12-26-linux-locks.md). The default
+is no checkpoint. The default checkpoint limit is 8 MiB and `:max_bytes`
+accepts 256–67,108,864 bytes. Budget for every declared Session and Link,
+the maximum 16 tags per resumable receiver and unacknowledged publication
+reports. Synchronous file and directory flushes add latency. A full store
+stops the client just like another failed write.
+
+Top-level client options must have unique keys. Duplicate keys fail with
+`{:error, :invalid_options}` before dialing or opening a checkpoint.
+The versioned checkpoint contains a digest of the client container, exact
+configured host, port, AMQP hostname, transport, SASL mechanism and, for
+PLAIN, user and authorization identity. Restart with the same values.
+The observer, keys, trust roots and credentials come from the new owner.
+Passwords can rotate. Use verified TLS to authenticate the broker.
+A changed binding fails startup before dialing. With stored declarations
+the new Open must present the saved broker container. A mismatch disconnects
+with `:remote_container_changed` before any Begin or Attach. The original
+record remains available. Persistent mode requires a nonempty UTF-8 peer
+container of up to 255 bytes.
+
+The file also contains successful Session and Link declarations, queue
+addresses and copied unsettled tags. It never contains credentials, payloads,
+old credit, channels, handles, delivery IDs or process references.
+Each change is synchronized before its success, delivery or restoration
+notification. Detach and End remove declarations before sending the command.
+Stopping the process or closing the Connection preserves declarations. To
+retire them explicitly, detach or end the Session first. Reopen the directory
+only after the old process has exited. A stopped but inspectable process
+still owns its lock.
+
+A restarted client with saved declarations restores them after its first
+successful Open, with fresh SASL and TLS as configured. It uses the same
+restoration events and fresh-credit rules as a reconnect. A previously
+issued reference is invalid. Interrupted receiver settlements reconcile
+with the broker using the remaining tags. For simultaneous broker restart
+also enable a durable Source on a persistent broker. For a partially received
+Transfer only the initial tag survives. The sender must restart at byte zero.
+An abort removes the tag without delivering partial bytes. Delivery remains
+at least once.
+
+For optional publication tracking, pass a unique non-secret binary
+`recovery_id` of 1–64 bytes to `send_message/5`. It is local to this client.
+The ID is synchronized before the first write. A terminal outcome class
+is synchronized before ordinary completion. On every process restart the
+observer gets `{:recovered_publication, id, result}` before dialing. The
+result is `:accepted`, `:released`, `:rejected`, `:modified`, `:failed`
+(before emission), `{:outcome_known, class}` (settlement interrupted) or
+`:unknown`. A crash with a pending record is always unknown. No publication
+is retransmitted, including an unknown send. Reconcile such results with
+the application before deciding whether to retry. Details such as peer
+annotations and error text remain live-only. Without a recovery ID there
+is no persistent publication report.
+
+Call `ack_publication/2` after the application durably handles the original
+completion or a recovered report. This synchronously removes the record.
+Duplicate IDs, acknowledgement of an in-progress operation and more than
+`max_operations` retained records are refused. Use a new ID for each
+operation. Reusing an acknowledged ID does not provide deduplication.
+
+Corruption, over-limit or incompatible state fails startup. An unsuccessful
+checkpoint write emits `{:storage_error, reason}`, suppresses success,
+closes the transport and ends the owner normally. A rename or directory
+sync failure may leave the new state present on restart. Inspect the
+directory and restart after correcting the failure. Use a backup taken
+with the client stopped. The checksum detects accidental corruption only.
 
 ### Restoration
 
-The owner keeps a bounded in-memory **intent**: a Session's identity and
+The owner's bounded **intent** includes each Session's identity and
 `open_session` options, and a Link's `{name, role}` identity and `attach/5`
 options. An entry is added only when the host's `open_session/3` or
 `attach/5` completes `{:ok, _}`, and removed when the host admits
 `end_session/2`, `detach/3` or `suspend/3` or the peer ends or detaches that item (with or
 without an error). An operation in flight at the loss gets its own
 `{:unknown | :error, _}` result and is not restored. The intent stores no message bytes, credit or credentials.
-Recoverable receivers add the peer identity and at most one delivery tag.
+Recoverable receivers add the peer identity and up to 16 delivery tags.
 The number of entries is bounded by `max_sessions` × `max_links`.
 
 After each successful Open of a reconnect, Sessions are reopened in ascending
@@ -279,8 +355,8 @@ The observer receives:
 `result` is `{:ok, _}`, `{:error, reason}` or `{:unknown, reason}`. A failed
 Session or Link is dropped from intent. The Links of a Session that failed to restore are
 reported `{:error, :session_not_restored}` and dropped. `{:restore_complete,
-_}` follows every reconnect, also with empty intent, and never the first
-successful connection. If no `{:reconnecting, _}` follows a
+_}` follows every reconnect, even with empty intent. The first successful
+connection emits it only when restoring persisted declarations. If no `{:reconnecting, _}` follows a
 `{:disconnected, _}`, the owner has stopped.
 
 A restoration interrupted by another transport loss is not reported; its
@@ -296,8 +372,8 @@ Link report. To grant fresh credit automatically, set the top-level client
 option `reconnect_credit: {slots, bytes}`, for example `{2, 2_097_152}`.
 Both budgets are integers in `1..2_147_483_647`. The default is `nil`.
 This submits one demand per successfully restored receiver on reconnection,
-regardless of old outstanding credit. The first connection and a same-Session
-reattachment always require manual demand. The receiver remains in restoration
+regardless of old outstanding credit. New declarations and same-Session
+reattachments require manual demand. The receiver remains in restoration
 until its separate credit report. Wait for that report before requesting more.
 
 Each grant counts separately in `restore_complete`. A successful report

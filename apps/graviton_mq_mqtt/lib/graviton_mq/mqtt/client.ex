@@ -986,20 +986,30 @@ defmodule GravitonMQ.MQTT.Client do
           entry.packet.qos != qos ->
             terminal(state, :packet_identifier_in_use, 0x82)
 
-          qos == 1 and not (packet.dup and same_publication?(entry.packet, packet)) ->
+          # Before the first PUBREC the pending host decision belongs only
+          # to this publication. Topic Alias is already resolved. After PUBREC,
+          # MQTT-4.3.3-10 requires repeating PUBREC by Packet Identifier.
+          (qos == 1 or entry.qos2_phase == :await_host) and
+              not (packet.dup and same_publication?(entry.packet, packet)) ->
             terminal(state, :packet_identifier_in_use, 0x82)
 
           true ->
             case reserve_received(state, id) do
               {:ok, state} ->
-                if qos == 2 and entry.qos2_phase == :await_pubrel,
-                  do:
+                cond do
+                  qos == 2 and entry.qos2_phase == :await_pubrel ->
                     qos2_response(
                       state,
                       %Pubrec{packet_id: packet.packet_id},
                       {:qos2_pubrec, packet.packet_id, id}
-                    ),
-                  else: {state, []}
+                    )
+
+                  qos == 2 and entry.ack_pending ->
+                    flush_acknowledgements(state, 2)
+
+                  true ->
+                    {state, []}
+                end
 
               :full ->
                 terminal(state, :receive_maximum_exceeded, 0x93)
@@ -1140,6 +1150,12 @@ defmodule GravitonMQ.MQTT.Client do
 
         entry.ack_sent ->
           {:cont, {state, effects}}
+
+        # After CONNACK a recovered host may ack before the sender's DUP
+        # arrives. Retain that decision but wait for PUBLISH on this
+        # connection, or one replay would trigger two PUBREC exchanges.
+        qos == 2 and not MapSet.member?(state.received_inflight, id) ->
+          {:halt, {state, effects}}
 
         true ->
           {packet, token} =

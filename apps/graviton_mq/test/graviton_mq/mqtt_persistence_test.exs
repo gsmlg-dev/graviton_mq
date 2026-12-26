@@ -73,7 +73,7 @@ defmodule GravitonMQ.MQTTBroker.PersistenceTest do
       Keyword.merge(
         [
           auth: :anonymous,
-          # CONNECT's authentication deadline includes its durable preparation.
+          # Allow real callbacks enough time for durable preparation.
           auth_timeout: 3_000,
           host_principal: :host,
           tick_interval: 25,
@@ -193,6 +193,37 @@ defmodule GravitonMQ.MQTTBroker.PersistenceTest do
     assert_receive {:group, ^owner, 2,
                     %{operation: :auth_result, storage: :durable, status: :ok}},
                    2_000
+  end
+
+  # Occupy the owner after it issues a decision request but before it
+  # can consume the result. No delay in the authentication policy itself.
+  def hold_owner(_event, _measurements, %{operation: op}, {owner, observer})
+      when self() == owner and op in [:control, :publish1] do
+    send(observer, {:holding, op})
+    Process.sleep(25)
+  end
+
+  def hold_owner(_, _, _, _), do: :ok
+
+  test "owner backlog cannot turn an anonymous decision into a callback timeout", context do
+    {instance, _} = broker(context, auth_timeout: 5)
+    %{owner: owner, listeners: [listener]} = status(instance)
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:graviton_mq, :mqtt, :transition],
+        &__MODULE__.hold_owner/4,
+        {owner, self()}
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    writer = connected(listener.port, "anonymous")
+    assert_receive {:holding, :control}
+    send_packet(writer, %Publish{topic: "a", payload: "accepted", qos: 1, packet_id: 2})
+    assert %Puback{packet_id: 2} = receive_packet(writer)
+    assert_receive {:holding, :publish1}
   end
 
   test "anonymous dispatch and publisher ack both wait for durable publication", context do

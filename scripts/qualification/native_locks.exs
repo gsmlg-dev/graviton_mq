@@ -1,6 +1,8 @@
 # mix run --no-start scripts/qualification/native_locks.exs
 # Linux only. Set TMPDIR to an existing directory on the filesystem under test.
 defmodule GravitonMQ.Qualification.NativeLocks do
+  alias GravitonMQ.AMQP10.Endpoint
+  alias GravitonMQ.Client.AMQP10.{Checkpoint, Config, Intent}
   alias GravitonMQ.Client.MQTT.Store
   alias GravitonMQ.Storage.WAL
 
@@ -26,7 +28,7 @@ defmodule GravitonMQ.Qualification.NativeLocks do
       external_holder(root)
       IO.puts("PASS independent kernel lock checks")
 
-      for role <- ["wal", "client"] do
+      for role <- ["wal", "client", "amqp"] do
         directory = Path.join(root, role)
         link = directory <> "-alias"
         File.mkdir!(directory)
@@ -106,6 +108,7 @@ defmodule GravitonMQ.Qualification.NativeLocks do
     legacy_probe(directory, :ok, fn ->
       {:error, :already_open} = wal(directory)
       {:error, :locked} = Store.open(directory: directory)
+      {:error, :locked} = amqp(directory)
       {"", 0} = System.cmd("flock", ["-n", "--", directory, System.find_executable("true")])
       [] = File.ls!(directory)
     end)
@@ -119,6 +122,7 @@ defmodule GravitonMQ.Qualification.NativeLocks do
         System.put_env("GRAVITON_MQ_LINUX_LOCK", mode)
         {:error, :already_open} = wal(path)
         {:error, :locked} = Store.open(directory: path)
+        {:error, :locked} = amqp(path)
       end
     after
       if original,
@@ -129,9 +133,12 @@ defmodule GravitonMQ.Qualification.NativeLocks do
 
   defp check_owner(role, directory, link) do
     paths =
-      Enum.flat_map([:graviton_mq_core, :graviton_mq_storage, :graviton_mq_client], fn app ->
-        ["-pa", Path.join(List.to_string(:code.lib_dir(app)), "ebin")]
-      end)
+      Enum.flat_map(
+        [:graviton_mq_core, :graviton_mq_storage, :graviton_mq_client, :graviton_mq_amqp10],
+        fn app ->
+          ["-pa", Path.join(List.to_string(:code.lib_dir(app)), "ebin")]
+        end
+      )
 
     port =
       Port.open({:spawn_executable, System.find_executable("elixir")}, [
@@ -173,6 +180,32 @@ defmodule GravitonMQ.Qualification.NativeLocks do
 
   defp wal(path), do: WAL.start_link(path: path, stream_id: "native-lock", mode: :opaque)
 
+  # Exercise the AMQP checkpoint encoder and identity validation without
+  # dialing a peer. The in-progress publication must recover as unknown.
+  defp amqp(path) do
+    {:ok, config} =
+      Config.build(container_id: "probe", observer: self(), persistence: [directory: path])
+
+    {:ok, endpoint} = Endpoint.new(config.endpoint_options)
+
+    Checkpoint.open(%{
+      config: config,
+      endpoint: endpoint,
+      store: nil,
+      binding: nil,
+      intent: Intent.new(),
+      publications: %{},
+      saved: nil,
+      connected_once: false
+    })
+  end
+
+  defp recover("amqp", path) do
+    {:ok, %{store: %{sequence: 1}, publications: reports} = state} = amqp(path)
+    true = reports == %{"confirmed" => :accepted, "pending" => :unknown}
+    :ok = Checkpoint.close(state)
+  end
+
   defp recover("wal", path) do
     {:ok, wal} = wal(path)
     {:ok, %{position: 1} = ref} = WAL.durable_through(wal)
@@ -204,6 +237,15 @@ defmodule GravitonMQ.Qualification.NativeLocks do
           {:ok, %{position: 1}} = WAL.commit_records(wal, [{"probe", "confirmed"}])
           wal
 
+        "amqp" ->
+          {:ok, state} = amqp(path)
+          reports = %{"confirmed" => :accepted, "pending" => :in_progress}
+
+          {:ok, %{store: %{sequence: 1}} = saved} =
+            Checkpoint.commit(%{state | publications: reports})
+
+          saved
+
         "client" ->
           {:ok, store, nil} = Store.open(directory: path)
           {:ok, %{sequence: 1} = saved} = Store.commit(store, "confirmed")
@@ -220,7 +262,12 @@ defmodule GravitonMQ.Qualification.NativeLocks do
     end
 
     # Keep the store reference live and release it on EOF or handshake failure.
-    if role == "client", do: Store.close(owner), else: WAL.close(owner)
+    case role do
+      "wal" -> WAL.close(owner)
+      "client" -> Store.close(owner)
+      "amqp" -> Checkpoint.close(owner)
+    end
+
     System.halt(1)
   end
 end

@@ -4,14 +4,14 @@
 # Drives our own MQTT 5.0 and AMQP 1.0 clients against a broker in a second,
 # Mix-free VM (scripts/bench/broker_vm.exs). The figures are not
 # interoperability evidence, and no threshold is asserted.
-Code.require_file("stats.exs", __DIR__)
+Code.require_file("fairness.exs", __DIR__)
 
 defmodule GravitonMQBench.Run do
   alias GravitonMQ.AMQP10.{Outcome, Value}
   alias GravitonMQ.AMQP10.Codec.Message
   alias GravitonMQ.AMQP10Client, as: AMQP
   alias GravitonMQ.MQTTClient, as: MQTT
-  alias GravitonMQBench.Stats
+  alias GravitonMQBench.{Fairness, Histogram, Stats}
 
   @broker_script Path.join(__DIR__, "broker_vm.exs")
   @broker_apps [
@@ -28,7 +28,8 @@ defmodule GravitonMQBench.Run do
   @profiles %{
     "full" => %{warmup_ms: 5_000, measure_ms: 20_000, ns: [1, 8, 64]},
     "smoke" => %{warmup_ms: 1_000, measure_ms: 3_000, ns: [1, 8]},
-    "fanin" => %{warmup_ms: 1_000, measure_ms: 15_000, ns: [64]}
+    "fanin" => %{warmup_ms: 1_000, measure_ms: 15_000, ns: [64]},
+    "fairness" => %{warmup_ms: 1_000, measure_ms: 15_000, ns: [64]}
   }
   @scenarios [
     %{id: "mqtt_qos0_mem", protocol: :mqtt, storage: "memory", qos: 0},
@@ -64,7 +65,11 @@ defmodule GravitonMQBench.Run do
 
     document = %{
       accounting_version: 2,
-      spec: "docs/superpowers/specs/2026-11-13-s5a-performance-baseline-design.md",
+      spec:
+        if(config.profile_name == "fairness",
+          do: "scripts/bench/README.md",
+          else: "docs/superpowers/specs/2026-11-13-s5a-performance-baseline-design.md"
+        ),
       profile: config.profile_name,
       environment: environment,
       results: results
@@ -87,7 +92,11 @@ defmodule GravitonMQBench.Run do
           out: :string,
           payload_bytes: :integer,
           data_dir: :string,
-          memory_only: :boolean
+          memory_only: :boolean,
+          consumers: :integer,
+          slow_ms: :integer,
+          credit: :integer,
+          duration: :integer
         ]
       )
 
@@ -95,7 +104,16 @@ defmodule GravitonMQBench.Run do
       do: raise("unknown arguments: #{inspect({rest, invalid})}")
 
     name = Keyword.get(options, :profile, "full")
-    profile = Map.get(@profiles, name) || raise("--profile must be full, smoke or fanin")
+
+    profile =
+      Map.get(@profiles, name) || raise("--profile must be full, smoke, fanin or fairness")
+
+    if name != "fairness" and
+         Keyword.take(options, [:consumers, :slow_ms, :credit, :duration]) != [],
+       do: raise("--consumers, --slow-ms, --credit and --duration require --profile fairness")
+
+    profile =
+      if name == "fairness", do: Map.merge(profile, Fairness.options(options)), else: profile
 
     if name == "fanin" and options[:memory_only] == true,
       do: raise("--profile fanin runs the two durable scenarios")
@@ -108,9 +126,18 @@ defmodule GravitonMQBench.Run do
     %{
       scenarios:
         cond do
-          name == "fanin" -> Enum.filter(@scenarios, &(&1.storage == "durable"))
-          options[:memory_only] -> Enum.filter(@scenarios, &(&1.storage == "memory"))
-          true -> @scenarios
+          name == "fairness" ->
+            durable = Enum.find(@scenarios, &(&1.id == "amqp_durable"))
+            [Map.merge(durable, %{id: "amqp_fairness", fairness: profile})]
+
+          name == "fanin" ->
+            Enum.filter(@scenarios, &(&1.storage == "durable"))
+
+          options[:memory_only] ->
+            Enum.filter(@scenarios, &(&1.storage == "memory"))
+
+          true ->
+            @scenarios
         end,
       profile_name: name,
       profile: profile,
@@ -121,10 +148,10 @@ defmodule GravitonMQBench.Run do
   end
 
   defp scenario(config, scenario, n) do
-    unique = System.unique_integer([:positive])
+    unique = Base.encode16(:crypto.strong_rand_bytes(8))
     name = "#{scenario.id}-#{n}-#{unique}"
     directory = Path.join(config.data_root, "graviton-s5a-" <> name)
-    File.mkdir_p!(directory)
+    File.mkdir!(directory)
     Process.put(:bench_workers, [])
     Process.put(:bench_log, [])
     Process.put(:bench_broker, nil)
@@ -186,7 +213,7 @@ defmodule GravitonMQBench.Run do
               scenario.storage,
               directory,
               address
-            ]
+            ] ++ if(Map.has_key?(scenario, :fairness), do: ["fairness"], else: [])
       ])
 
     {:os_pid, wrapper} = Port.info(port, :os_pid)
@@ -234,12 +261,21 @@ defmodule GravitonMQBench.Run do
     parent = self()
     window = %{warmup_ms: config.profile.warmup_ms, measure_ms: config.profile.measure_ms}
 
-    subscriber =
-      spawn_worker(:subscriber, fn ->
-        subscriber(parent, scenario, broker, address, config.payload_bytes)
-      end)
+    consumers = get_in(scenario, [:fairness, :consumers]) || 1
 
-    with :ok <- await_ready_workers(broker, [subscriber], now_ms() + @connect_all_ms),
+    collector =
+      if Map.has_key?(scenario, :fairness),
+        do: spawn_worker(:ledger, fn -> Fairness.collect(parent, n, consumers) end)
+
+    subscribers =
+      for index <- 0..(consumers - 1) do
+        spawn_worker({:subscriber, index}, fn ->
+          receiver = Map.merge(scenario, %{index: index, collector: collector})
+          subscriber(parent, receiver, broker, address, config.payload_bytes)
+        end)
+      end
+
+    with :ok <- await_ready_workers(broker, subscribers, now_ms() + @connect_all_ms),
          publishers =
            for(
              index <- 0..(n - 1),
@@ -252,7 +288,10 @@ defmodule GravitonMQBench.Run do
       start = now_us()
       window_start = start + window.warmup_ms * 1000
       window_end = window_start + window.measure_ms * 1000
-      send(subscriber, {:go, window_start, window_end, List.to_tuple(publishers)})
+
+      for pid <- subscribers,
+          do: send(pid, {:go, window_start, window_end, List.to_tuple(publishers)})
+
       for pid <- publishers, do: send(pid, {:go, window_start, window_end})
 
       deadline = div(window_end, 1000) + @operation_ms + 5_000
@@ -260,15 +299,11 @@ defmodule GravitonMQBench.Run do
       with {:ok, published} <-
              collect_published(broker, Map.new(publishers, &{&1, nil}), deadline),
            counts = Map.new(published, fn {_pid, result} -> {result.index, result.count} end),
-           expected = counts |> Map.values() |> Enum.sum(),
-           _ = send(subscriber, {:finish, expected}),
-           {:ok, consumed} <- await_consumed(broker, subscriber),
-           accounting = Stats.accounting(counts, consumed.seen),
-           :ok <- verify_accounting(broker, counts, consumed, accounting),
-           :ok <- await_drained(broker, scenario, now_ms() + @drain_ms) do
+           {:ok, consumed, details} <-
+             finish(scenario, broker, subscribers, collector, counts, Map.values(published)) do
+        expected = counts |> Map.values() |> Enum.sum()
         offered = published |> Map.values() |> Enum.map(& &1.offered) |> Enum.sum()
         measured = published |> Map.values() |> Enum.map(& &1.measured) |> Enum.sum()
-        accept = published |> Map.values() |> Enum.flat_map(& &1.samples)
 
         throughput =
           if Map.get(scenario, :qos) == 0,
@@ -276,22 +311,68 @@ defmodule GravitonMQBench.Run do
             else: Stats.rate(measured, window.measure_ms)
 
         {:ok,
-         %{
+         Map.merge(details, %{
            throughput: throughput,
            offered_rate: Stats.rate(offered, window.measure_ms),
            accepted_rate: if(Map.get(scenario, :qos) != 0, do: throughput),
            delivered_rate: Stats.rate(consumed.unique_in_window, window.measure_ms),
            subscriber_completion_rate: Stats.rate(consumed.completed, window.measure_ms),
            outstanding_at_window_end: expected - consumed.unique_before_end,
-           drain_us: max(0, now_us() - window_end),
+           drain_us: max(0, Map.get(consumed, :drained_at, now_us()) - window_end),
            consume_rate: Stats.rate(consumed.in_window, window.measure_ms),
-           accept_latency_us: Stats.latency_summary(accept),
-           e2e_latency_us: Stats.latency_summary(consumed.e2e),
-           duplicates: accounting.duplicates,
-           published: expected,
-           delivered: accounting.delivered
-         }}
+           published: expected
+         })}
       end
+    end
+  end
+
+  defp finish(scenario, broker, [subscriber], nil, counts, published) do
+    send(subscriber, {:finish, Enum.sum(Map.values(counts))})
+
+    with {:ok, consumed} <- await_consumed(broker, subscriber),
+         accounting = Stats.accounting(counts, consumed.seen),
+         :ok <- verify_accounting(broker, counts, consumed, accounting),
+         :ok <- await_drained(broker, scenario, now_ms() + @drain_ms) do
+      {:ok, consumed,
+       %{
+         delivered: accounting.delivered,
+         duplicates: accounting.duplicates,
+         accept_latency_us: Stats.latency_summary(Enum.flat_map(published, & &1.samples)),
+         e2e_latency_us: Stats.latency_summary(consumed.e2e)
+       }}
+    end
+  end
+
+  defp finish(%{fairness: opts} = scenario, broker, subscribers, collector, counts, published) do
+    # Stop the receivers only when all confirmed enqueues have been settled.
+    # The slow receiver can still have an entire window of work at cutoff.
+    deadline = now_ms() + @drain_ms + opts.slow_ms * opts.credit
+
+    with :ok <- await_drained(broker, scenario, deadline),
+         drained_at = now_us(),
+         _ = Enum.each(subscribers, &send(&1, {:finish, :drained})),
+         {:ok, {ledger, rows}} <- await_consumed(broker, collector),
+         :ok <- Fairness.verify(counts, ledger),
+         {:ok, metrics} <- broker_status(broker, "METRICS") do
+      arrivals = Enum.sum_by(rows, & &1.in_window)
+
+      consumed = %{
+        in_window: arrivals,
+        unique_in_window: arrivals,
+        completed: Enum.sum_by(rows, & &1.completed),
+        unique_before_end: Enum.sum_by(rows, & &1.unique_before_end),
+        drained_at: drained_at
+      }
+
+      details = Fairness.summary(rows, published, opts.measure_ms)
+
+      {:ok, consumed,
+       Map.merge(details, %{
+         delivered: Enum.sum_by(rows, & &1.total),
+         duplicates: 0,
+         broker: metrics,
+         credit: opts.credit
+       })}
     end
   end
 
@@ -368,7 +449,7 @@ defmodule GravitonMQBench.Run do
     end
   end
 
-  defp await_consumed(broker, subscriber) do
+  defp await_consumed(broker, subscriber, deadline \\ now_ms() + @consume_idle_ms + @drain_ms) do
     port = broker.port
 
     receive do
@@ -386,7 +467,9 @@ defmodule GravitonMQBench.Run do
 
       {^port, {:data, {_, line}}} ->
         log(line)
-        await_consumed(broker, subscriber)
+        await_consumed(broker, subscriber, deadline)
+    after
+      max(deadline - now_ms(), 0) -> {:error, "receivers did not report totals"}
     end
   end
 
@@ -423,14 +506,20 @@ defmodule GravitonMQBench.Run do
   defp drained?(%{protocol: :amqp}, status),
     do: match?(%{"messages" => 0, "inflight" => 0}, status["queue"])
 
-  defp broker_status(broker) do
+  defp broker_status(broker, command \\ "STATUS") do
     port = broker.port
-    true = Port.command(port, "STATUS\n")
+    true = Port.command(port, command <> "\n")
     await_status(port, now_ms() + @operation_ms)
   end
 
   defp await_status(port, deadline) do
     receive do
+      {:failed, _pid, role, reason} ->
+        {:error, "#{inspect(role)} failed: #{reason}"}
+
+      {:DOWN, _, :process, _, reason} when reason != :normal ->
+        {:error, "worker exited: #{inspect(reason)}"}
+
       {^port, {:data, {:eol, "STATUS " <> json}}} ->
         {:ok, :json.decode(json)}
 
@@ -493,12 +582,12 @@ defmodule GravitonMQBench.Run do
       {:ok, %Outcome.Accepted{}} = operation(client, AMQP.send_message(client, 1, sender, raw))
     end
 
-    run_publisher(parent, index, bytes, true, publish)
+    run_publisher(parent, index, bytes, true, publish, Map.has_key?(scenario, :fairness))
     {:ok, :closed} = operation(client, AMQP.close(client))
     stop_client(client)
   end
 
-  defp run_publisher(parent, index, bytes, record_accept?, publish) do
+  defp run_publisher(parent, index, bytes, record_accept?, publish, histogram? \\ false) do
     send(parent, {:ready, self()})
 
     receive do
@@ -513,7 +602,7 @@ defmodule GravitonMQBench.Run do
           count: 0,
           measured: 0,
           offered: 0,
-          samples: []
+          samples: if(histogram?, do: %{}, else: [])
         }
 
         result = publish_loop(state)
@@ -547,12 +636,15 @@ defmodule GravitonMQBench.Run do
           measured: state.measured + if(measured?, do: 1, else: 0),
           samples:
             if(offered? and state.record_accept?,
-              do: [finished - started | state.samples],
+              do: sample(state.samples, finished - started),
               else: state.samples
             )
       })
     end
   end
+
+  defp sample(samples, n) when is_map(samples), do: Histogram.add(samples, n)
+  defp sample(samples, n), do: [n | samples]
 
   # Subscriber/receiver: one connection, consumes everything.
   defp subscriber(parent, %{protocol: :mqtt} = scenario, broker, address, _bytes) do
@@ -600,33 +692,37 @@ defmodule GravitonMQBench.Run do
     stop_client(client)
   end
 
-  defp subscriber(parent, %{protocol: :amqp}, broker, address, bytes) do
+  defp subscriber(parent, %{protocol: :amqp} = scenario, broker, address, bytes) do
     link_bytes = bytes + 1_024
-    client = amqp_connect(broker, "#{address}-receiver", max_operations: 512)
+    name = if scenario.collector, do: "receiver-#{scenario.index}", else: "receiver"
+    credit = get_in(scenario, [:fairness, :credit]) || @credit
+    delay = if scenario.index == 0, do: get_in(scenario, [:fairness, :slow_ms]) || 0, else: 0
+    client = amqp_connect(broker, "#{address}-#{name}", max_operations: 512)
 
     {:ok, receiver} =
       operation(
         client,
-        AMQP.attach(client, 1, "receiver", :receiver,
+        AMQP.attach(client, 1, name, :receiver,
           address: Value.string(address),
           max_message_bytes: link_bytes
         )
       )
 
-    {:ok, @credit} =
-      operation(client, AMQP.request(client, 1, receiver, @credit, @credit * link_bytes))
+    {:ok, ^credit} =
+      operation(client, AMQP.request(client, 1, receiver, credit, credit * link_bytes))
 
     take = fn freed, state ->
       receive do
         {:graviton_mq, ^client, {:delivery, delivery, 1, ^receiver, raw, %{message_format: 0}}} ->
           state = received(state, binary_part(raw, byte_size(raw) - bytes, bytes))
+          if delay > 0, do: Process.sleep(delay)
           {:ok, _settle} = AMQP.settle(client, delivery, %Outcome.Accepted{})
           {freed, state}
 
         {:graviton_mq, ^client, {:operation, _settle, {:ok, %Outcome.Accepted{}}}} ->
           state = completed(state)
 
-          if freed + 1 >= 16 do
+          if freed + 1 >= min(16, credit) do
             {:ok, _request} =
               AMQP.request(client, 1, receiver, freed + 1, (freed + 1) * link_bytes)
 
@@ -649,12 +745,12 @@ defmodule GravitonMQBench.Run do
       end
     end
 
-    run_subscriber(parent, false, take)
+    run_subscriber(parent, false, take, scenario.collector, scenario.index, delay)
     {:ok, :closed} = operation(client, AMQP.close(client))
     stop_client(client)
   end
 
-  defp run_subscriber(parent, notify?, take) do
+  defp run_subscriber(parent, notify?, take, collector \\ nil, index \\ 0, delay \\ 0) do
     send(parent, {:ready, self()})
 
     receive do
@@ -665,7 +761,13 @@ defmodule GravitonMQBench.Run do
           window_start: window_start,
           window_end: window_end,
           seen: %{},
-          e2e: [],
+          e2e: if(collector, do: %{}, else: []),
+          parent: collector,
+          index: index,
+          slow_ms: delay,
+          total: 0,
+          max_gap: 0,
+          last: window_start,
           in_window: 0,
           unique_in_window: 0,
           unique_before_end: 0,
@@ -676,18 +778,22 @@ defmodule GravitonMQBench.Run do
 
         state = consume(take, 0, state)
 
-        send(
-          parent,
-          {:consumed, self(),
-           Map.take(state, [
-             :seen,
-             :e2e,
-             :in_window,
-             :unique_in_window,
-             :unique_before_end,
-             :completed
-           ])}
-        )
+        if collector do
+          send(collector, {:report, Fairness.report(state)})
+        else
+          send(
+            parent,
+            {:consumed, self(),
+             Map.take(state, [
+               :seen,
+               :e2e,
+               :in_window,
+               :unique_in_window,
+               :unique_before_end,
+               :completed
+             ])}
+          )
+        end
 
         receive do
           :stop -> :ok
@@ -710,6 +816,9 @@ defmodule GravitonMQBench.Run do
       end
 
     cond do
+      state.expected == :drained ->
+        state
+
       state.expected != nil and map_size(state.seen) >= state.expected ->
         state
 
@@ -740,6 +849,10 @@ defmodule GravitonMQBench.Run do
         {:error, "#{reason}, sample #{inspect(sample)}, status #{inspect(broker_status(broker))}"}
     end
   end
+
+  defp received(%{parent: pid} = state, <<publisher::16, seq::32, sent::signed-64, _::binary>>)
+       when is_pid(pid),
+       do: Fairness.arrived(state, {publisher, seq}, sent, now_us())
 
   defp received(state, <<publisher::16, sequence::32, sent_at::signed-64, _::binary>>) do
     at = now_us()

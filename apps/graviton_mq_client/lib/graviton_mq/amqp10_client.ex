@@ -45,7 +45,13 @@ defmodule GravitonMQ.AMQP10Client do
   attached. Initial attachments and same-Session reattachments after
   `suspend/3` always require manual credit. Unused credit never carries
   over to a new Connection. Receiver delivery recovery is opt-in via
-  `attach/5` and requires a running client process with reconnect enabled.
+  `attach/5`. For process restart set `persistence: [directory: absolute_path]`
+  on Linux. While restoring a checkpoint, `open_session/3`, `attach/5` and
+  `recover_link/4` return `{:error, :restoring}` until `:restore_complete`.
+  Successful Session and Link declarations and resumable receiver
+  tags are synchronized before host notification. Use a private directory and
+  keep both containers, address, port, transport and SASL identity stable.
+  Neither credentials nor payloads are persisted.
 
   Commands return local admission `{:ok, reference}`. The caller then receives
   `{:graviton_mq, client, {:operation, reference, result}}`. Publication completes
@@ -101,9 +107,8 @@ defmodule GravitonMQ.AMQP10Client do
   fit the peer's maximum frame size or restoration fails.
 
   On reconnect the client sends a complete unsettled map to the original
-  remote container only. The client retains tags in memory until settlement,
-  abort or reconciliation, so even a durable Source requires the original
-  client process to remain alive. Each resumed delivery has a fresh delivery
+  remote container only. Tags survive settlement interruptions, aborts
+  remove them and an optional client checkpoint preserves them across restarts. Each resumed delivery has a fresh delivery
   reference and `metadata.resumed == true`. Settle it explicitly.
   A changed container fails restoration with `:remote_container_changed`.
   A peer that cannot recover the Link must be handled by the caller.
@@ -127,9 +132,24 @@ defmodule GravitonMQ.AMQP10Client do
 
   def recover_link(_client, _session, _name, _role), do: {:error, :invalid_link_identity}
 
-  @doc "Send authoritative, already encoded format-zero message bytes."
+  @doc """
+  Send authoritative, already encoded format-zero message bytes.
+
+  A persistent client accepts an optional `:recovery_id` of 1–64 bytes.
+  It records the ID before transmission and the outcome class before reporting
+  completion. After process restart the observer receives
+  `{:recovered_publication, id, result}` until `ack_publication/2`.
+  An interrupted send may be `:unknown`. No publication is automatically retried.
+  """
   def send_message(client, session, link_identity, encoded_message, options \\ []),
     do: command(client, {:session, session, {:send, link_identity, encoded_message, options}})
+
+  @doc """
+  Forget a completed persistent publication by its host-supplied recovery ID.
+  An in-progress publication cannot be acknowledged.
+  """
+  def ack_publication(client, recovery_id),
+    do: GenServer.call(client, {:ack_publication, recovery_id})
 
   def request(client, session, link_identity, slots, bytes),
     do: command(client, {:session, session, {:demand, link_identity, slots, bytes}})

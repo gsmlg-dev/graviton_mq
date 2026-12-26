@@ -347,12 +347,22 @@ before synchronization. An uncertain write freezes that queue and closes the
 publishing Connection without sending an outcome. Group commit changes the
 sync boundary and does not promise atomic application of a batch on replay.
 
-While a durable consumer makes progress, the Manager also limits new
-publication credit when eight grants per registered consumer are already in
-flight. It counts demand through settlement using one counter per queue and
-releases the slot on abort or teardown. The existing progress timeout and
-one-second per-publisher deferral limit still apply. This soft window never
-revokes credit or imposes a hard queue capacity limit.
+While consumers make progress, the Manager defers new publisher credit at
+two ready messages per registered consumer. A durable queue also defers at
+eight grants in flight per consumer. The count spans demand through settlement
+and releases a slot on abort or teardown. The first durable claim request
+starts a 500 ms grace period. A successful claim or retirement renews it.
+Empty retries cannot extend it, even if all claim slots are full. A memory
+queue uses 100 ms following retirement.
+
+A deferred publisher becomes eligible for a probe after one second. Under
+sustained pressure a durable queue allows one such grant per 100 ms across
+all publishers, considering older deadlines first. A one-second wait therefore
+does not guarantee a grant. This prevents a burst when many deadlines expire
+together. Memory queues keep the per-publisher fallback. Normal grants resume
+when pressure eases, progress expires or the last consumer leaves. Existing
+credit and hard queue capacity checks still apply. See the
+[short-run comparison](qualification/2026-12-26-phase4.md).
 
 Startup streams and validates history, reconstructs bounded queue state and
 releases volatile and expired leases through synchronized events before serving

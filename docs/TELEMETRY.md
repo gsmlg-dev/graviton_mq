@@ -17,6 +17,7 @@ client IDs, topics, reason strings, payloads or raw exception details.
 | `[:mqtt, :transition]` | duration, count, connections, sessions, prepared, writes | operation, storage, status |
 | `[:mqtt, :status]` | connections, sessions, retained, pending_deliveries, prepared | empty |
 | `[:amqp10, :transition]` | duration, count | operation, phase |
+| `[:amqp10, :stage]` | duration, count | operation |
 | `[:amqp10, :queue]` | duration, messages, ready, inflight, bytes | status |
 | `[:mqtt, :auth]` and `[:amqp10, :auth]` | duration | kind, status |
 | `[:mqtt, :client]` and `[:amqp10, :client]` | count | event |
@@ -44,6 +45,31 @@ up to 16 enqueues. Compare `records` with `requests` on an append and
 correlate with queue results. An append alone is insufficient to count
 successfully synchronized publications. A large AMQP recovery can append multiple chunks before
 one final sync. No event replaces an acknowledgement or a durable CommitRef.
+
+## Durable queue and storage timing
+
+The AMQP stage event measures elapsed time at the owner boundary. Its only
+metadata is the operation. Count is one except for a group.
+
+| Operation | Start and end |
+| --- | --- |
+| `:credit` | Publisher demand command to its completion |
+| `:transfer` | Send command to its resolution, potentially including remote settlement |
+| `:claim`, `:enqueue`, `:settle` | Queue request to the Manager receiving an on-time reply, including queue wait and storage work |
+| `:group_commit` | First staged enqueue to commit result before releasing replies, with the number of enqueues in the group |
+
+These intervals overlap. Do not add them to estimate end-to-end latency or
+interpret a completed interval as success. Timed out or abandoned queue
+requests can lack samples. Transfer duration is not a socket write timer.
+
+A grouped WAL sync can add `queue_duration` from submission of the first
+commit request to receipt by the WAL owner. Successful file synchronization
+adds `wal_sync_duration`, `checkpoint_sync_duration` and
+`directory_sync_duration` for the individual operations including any
+injected delay and directory open. The outer sync also covers work such
+as writing and renaming the checkpoint. Missing fields mean no sample.
+The [benchmark](../scripts/bench/README.md) exports bounded histograms in
+microseconds for the fairness profile.
 
 ## Benchmark accounting
 

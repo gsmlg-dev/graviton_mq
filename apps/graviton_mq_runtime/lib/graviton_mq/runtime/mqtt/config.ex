@@ -31,6 +31,7 @@ defmodule GravitonMQ.Runtime.MQTT.Config do
       config = %{
         versions: versions,
         auth: Keyword.fetch!(options, :auth),
+        auth_mode: if(Keyword.fetch!(options, :auth) == :anonymous, do: :local, else: :callback),
         host_principal: Keyword.get(options, :host_principal),
         persistence: persistence,
         listeners: listeners,

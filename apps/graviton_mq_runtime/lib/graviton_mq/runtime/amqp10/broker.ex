@@ -7,21 +7,16 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   alias GravitonMQ.AMQP10.Error, as: ProtocolError
   alias GravitonMQ.Core.Message, as: CoreMessage
   alias GravitonMQ.Core.Outcome, as: CoreOutcome
-  alias GravitonMQ.Runtime.AMQP10.{Connection, Queue, QueueRequests, Terminus}
+  alias GravitonMQ.Runtime.AMQP10.{Connection, PublicationCredit, Queue, QueueRequests, Terminus}
+  alias GravitonMQ.Runtime.Telemetry
 
   # A busy Connection may miss one capacity query; its routes are retried after
   # this delay instead of closing the Connection or spinning the pump.
   @capacity_timeout 25
   @capacity_retry 50
   # Soft queue pressure. Never revoke credit. Bound both the time since
-  # consumer progress and each individual publisher's deferral.
-  @consumer_grace 100
-  @durable_claim_grace 500
+  # consumer progress and the interval between pressure relief probes.
   @publisher_grace 1_000
-  @ready_per_consumer 2
-  # A single queue status can wake hundreds of publishers. Under durable
-  # consumer pressure count credits in transit as well as ready messages.
-  @publication_window 8
   # A fenced queue is probed outside this process until it answers again.
   @probe_delay 1_000
   # The Manager never waits for a queue. A request missing this deadline (the
@@ -131,6 +126,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
          pump_again: false,
          pump_busy: MapSet.new(),
          consumer_progress: %{},
+         next_grant: %{},
          publications: %{},
          last_consumer: %{},
          consumer_waiters: %{},
@@ -674,9 +670,17 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
         state = %{state | operations: operations}
 
         if elem(operation.key, 0) == connection and
-             route_matches?(state, operation.key, operation.token),
-           do: complete(state, operation, result),
-           else: state
+             route_matches?(state, operation.key, operation.token) do
+          case operation.kind do
+            :demand -> Telemetry.stage(:credit, operation.started)
+            :send -> Telemetry.stage(:transfer, operation.started)
+            _ -> :ok
+          end
+
+          complete(state, operation, result)
+        else
+          state
+        end
     end
   end
 
@@ -1393,10 +1397,13 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     # Only a retirement frees space. Never renew a publisher's own
     # deferral deadline on Released / Modified.
     state =
-      case entry.data do
-        %{result: {:ok, %outcome{}}} when outcome in [Outcome.Accepted, Outcome.Rejected] ->
-          progress = Map.put(state.consumer_progress, entry.queue, now() + @consumer_grace)
-          %{state | consumer_progress: progress}
+      case entry do
+        %{kind: :claim} ->
+          PublicationCredit.progress(state, entry.queue, :claim, now())
+
+        %{data: %{result: {:ok, %outcome{}}}}
+        when outcome in [Outcome.Accepted, Outcome.Rejected] ->
+          PublicationCredit.progress(state, entry.queue, :retire, now())
 
         _ ->
           state
@@ -1425,7 +1432,16 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
         {route.queue, route.generation <= cursor, route.generation}
       end)
 
-    ordered ++ others
+    # Oldest blocked publisher first. A newly attached or just replenished
+    # Link cannot repeatedly take the next free slot from an older waiter.
+    publishers =
+      if state.config.profile == :local_durable do
+        Enum.sort_by(others, fn key -> get_in(state.routes, [key, :credit_due]) end)
+      else
+        others
+      end
+
+    ordered ++ publishers
   end
 
   # A shared status reply may wake more Links than the pump budget. Keep one
@@ -1503,12 +1519,17 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
             # the peer disappears, or it stops settling entirely.
             now = now()
 
-            if consumer_turn?(state, route, status, now) do
-              route = %{route | credit_due: route.credit_due || now + @publisher_grace}
-              {state |> put_route(key, route) |> retry_pump(), false}
-            else
-              state = put_route(state, key, %{route | credit_due: nil})
-              {issue(state, key, :demand, {:demand, elem(key, 2), 1, maximum}), true}
+            case PublicationCredit.decide(state, route, status, now) do
+              :defer ->
+                route = %{route | credit_due: route.credit_due || now + @publisher_grace}
+                {state |> put_route(key, route) |> retry_pump(), false}
+
+              :grant ->
+                grant(state, key, route, maximum)
+
+              {:probe, next} ->
+                next_grant = Map.put(state.next_grant, route.queue, next)
+                grant(%{state | next_grant: next_grant}, key, route, maximum)
             end
 
           _ ->
@@ -1547,19 +1568,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     end
   end
 
-  defp consumer_turn?(state, route, status, now) do
-    case Map.fetch(state.consumer_progress, route.queue) do
-      {:ok, deadline} ->
-        busy =
-          state.config.profile == :local_durable and
-            Map.get(state.publications, route.queue, 0) >= @publication_window * status.consumers
-
-        status.consumers > 0 and (busy or status.ready >= @ready_per_consumer * status.consumers) and
-          now < deadline and (route.credit_due == nil or now < route.credit_due)
-
-      :error ->
-        false
-    end
+  defp grant(state, key, route, maximum) do
+    state = put_route(state, key, %{route | credit_due: nil})
+    {issue(state, key, :demand, {:demand, elem(key, 2), 1, maximum}), true}
   end
 
   defp pending_delivery(_key, delivery, bytes, nil), do: {delivery, bytes, nil, nil}
@@ -1658,15 +1669,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     message = {:claim, route.consumer, route.generation, 1, charge_limit}
 
     case queue_request(state, route.queue, :claim, message, key, %{capacity: capacity}) do
-      {:ok, state} when state.config.profile == :local_durable ->
-        # A claim can be queued behind a wave of synchronized enqueues.
-        # Give the credited receiver time for that first settlement. The
-        # per-publisher deadline still bounds repeated unsuccessful claims.
-        progress = Map.put(state.consumer_progress, route.queue, now() + @durable_claim_grace)
-        {%{state | consumer_progress: progress}, true}
-
       {:ok, state} ->
-        {state, true}
+        {PublicationCredit.progress(state, route.queue, :request, now()), true}
 
       {:error, :full, state} ->
         {state, false}
@@ -1729,7 +1733,14 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   defp issue(state, key, kind, command) do
     route = Map.fetch!(state.routes, key)
     reference = make_ref()
-    operation = %{key: key, token: route.token, kind: kind, delivery: nil}
+
+    operation = %{
+      key: key,
+      token: route.token,
+      kind: kind,
+      delivery: nil,
+      started: System.monotonic_time()
+    }
 
     operation =
       case kind do
@@ -1782,9 +1793,11 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
       {:error, :full, %{state | deferred: true}}
     else
       route = if key, do: Map.get(state.routes, key)
+      started = System.monotonic_time()
       {request, token} = Queue.send_request(queue, Map.fetch!(state.exchanges, queue), message)
 
       fields = %{
+        started: started,
         token: token,
         kind: kind,
         key: key,
@@ -1811,6 +1824,10 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     case QueueRequests.resolve(state.requests, queue, id) do
       {:pending, entry, requests} ->
         state = arm_requests(%{state | requests: requests}, queue)
+
+        if entry.kind in [:claim, :settle, :enqueue],
+          do: Telemetry.stage(entry.kind, entry.started)
+
         outcome = Queue.response(Map.fetch!(state.exchanges, queue), entry.token, response)
         state |> answered(entry, outcome) |> resume_deferred()
 
@@ -1996,6 +2013,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
             consumer_waiters: Map.delete(state.consumer_waiters, queue),
             last_consumer: Map.delete(state.last_consumer, queue),
             consumer_progress: Map.delete(state.consumer_progress, queue),
+            next_grant: Map.delete(state.next_grant, queue),
             status_waiters: Map.delete(state.status_waiters, queue),
             status_batches: Map.delete(state.status_batches, queue)
         }

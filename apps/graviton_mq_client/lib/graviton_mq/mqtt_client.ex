@@ -50,7 +50,10 @@ defmodule GravitonMQ.MQTTClient do
   `{:recovered_operation, stable_id, kind}`, terminal
   `{:recovered_operation_result, stable_id, result}`, and previously owned
   `{:recovered_delivery, {new_client_pid, delivery_id}, packet, qos2_phase}`
-  events. Ordinary delivery events are not repeated for previously delivered
+  events. For recovered QoS2 only `:await_host` still needs a host ACK.
+  `:ack_pending` means the host already acknowledged the message and PUBREC
+  is waiting for retransmission or an earlier ACK.
+  Ordinary delivery events are not repeated for previously delivered
   ownership. These explicit recovery events can repeat after another crash;
   they do not promise business exactly-once processing. Credentials and caller
   PIDs/references are supplied afresh and never enter checkpoints. Elapsed

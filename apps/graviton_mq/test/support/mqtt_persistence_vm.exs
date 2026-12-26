@@ -10,6 +10,7 @@
     mqtt: [
       auth: :anonymous,
       host_principal: :host,
+      auth_timeout: 3_000,
       persistence: [directory: directory, stream_id: "mqtt-vm"],
       listeners: [[transport: :tcp, ip: {127, 0, 0, 1}, port: 0]]
     ]
@@ -22,6 +23,11 @@ Stream.repeatedly(fn -> IO.gets("") end)
 |> Enum.reduce_while(nil, fn
   :eof, _ ->
     {:halt, nil}
+
+  "EMPTY\n", _ ->
+    {:ok, %{pending_deliveries: 0, prepared: 0, storage: :ready}} = GravitonMQ.status(instance)
+    IO.puts("EMPTY")
+    {:cont, nil}
 
   "PUBLISH " <> command, _ ->
     [qos, topic, payload] = String.split(String.trim(command), " ")

@@ -8,7 +8,7 @@ defmodule GravitonMQ.Client.AMQP10 do
   alias GravitonMQ.AMQP10.Codec.{Error, Performative, Stream}
   alias GravitonMQ.AMQP10.Codec.Frame, as: FrameCodec
   alias GravitonMQ.AMQP10.SASL.{Machine, Plain}
-  alias GravitonMQ.Client.AMQP10.{Config, Intent, Reconnect}
+  alias GravitonMQ.Client.AMQP10.{Checkpoint, Config, Intent, Reconnect}
   alias GravitonMQ.Client.Transport
 
   def start_link(options) do
@@ -30,35 +30,49 @@ defmodule GravitonMQ.Client.AMQP10 do
     Process.flag(:trap_exit, true)
     Process.flag(:sensitive, true)
 
-    {:ok,
-     %{
-       config: config,
-       endpoint: endpoint,
-       stream: stream,
-       sasl: nil,
-       socket: nil,
-       input: <<>>,
-       drain_pending: false,
-       operations: %{},
-       link_locks: %{},
-       timers: %{},
-       owner: :connecting,
-       attempt: 0,
-       retry: nil,
-       close_cause: nil,
-       host_closes: [],
-       lost: nil,
-       intent: Intent.new(),
-       restore_pending: false,
-       connected_once: false,
-       observer_monitor: Process.monitor(config.observer)
-     }, {:continue, :connect}}
+    state = %{
+      store: nil,
+      binding: nil,
+      saved: nil,
+      publications: %{},
+      config: config,
+      endpoint: endpoint,
+      stream: stream,
+      sasl: nil,
+      socket: nil,
+      input: <<>>,
+      drain_pending: false,
+      operations: %{},
+      link_locks: %{},
+      timers: %{},
+      owner: :connecting,
+      attempt: 0,
+      retry: nil,
+      close_cause: nil,
+      host_closes: [],
+      lost: nil,
+      intent: Intent.new(),
+      restore_pending: false,
+      connected_once: false,
+      observer_monitor: Process.monitor(config.observer)
+    }
+
+    case Checkpoint.open(state) do
+      {:ok, state} -> {:ok, state, {:continue, :connect}}
+      {:error, reason} -> {:stop, {:persistence, reason}}
+    end
   end
 
   @impl true
   def handle_continue(event, state), do: protect(fn -> continued(event, state) end)
 
-  defp continued(:connect, state), do: {:noreply, connect(state)}
+  defp continued(:connect, state) do
+    Enum.each(state.publications, fn {id, result} ->
+      notify(state, {:recovered_publication, id, result})
+    end)
+
+    {:noreply, connect(state)}
+  end
 
   defp connect(state) do
     case Transport.connect(state.config) do
@@ -68,7 +82,7 @@ defmodule GravitonMQ.Client.AMQP10 do
   end
 
   @impl true
-  def handle_call(request, from, state), do: protect(fn -> call(request, from, state) end)
+  def handle_call(request, from, state), do: protect(fn -> call(request, from, state) end, :call)
 
   defp call(:status, _from, state) do
     {:reply,
@@ -85,6 +99,20 @@ defmodule GravitonMQ.Client.AMQP10 do
        intent: Intent.counts(state.intent),
        restoring: restoring(state)
      }, state}
+  end
+
+  defp call({:ack_publication, id}, _from, state) do
+    case Map.fetch(state.publications, id) do
+      {:ok, :in_progress} ->
+        {:reply, {:error, :publication_in_progress}, state}
+
+      {:ok, _} ->
+        state = persist(%{state | publications: Map.delete(state.publications, id)})
+        {:reply, :ok, state}
+
+      :error ->
+        {:reply, {:error, :unknown_publication}, state}
+    end
   end
 
   defp call({:settle_delivery, {owner, session, token}, outcome}, from, state)
@@ -126,14 +154,49 @@ defmodule GravitonMQ.Client.AMQP10 do
         {:reply, {:error, :restoring}, state}
 
       true ->
-        case admit(state, command, %{caller: caller, declare: declaration(state, command)}) do
-          {:ok, reference, state} -> {:reply, {:ok, reference}, retract(state, command)}
-          {:error, reason, state} -> {:reply, {:error, reason}, state}
+        with {:ok, command, id} <- publication(state, command) do
+          operation = %{caller: caller, declare: declaration(state, command), recovery_id: id}
+
+          case admit(state, command, operation) do
+            {:ok, reference, state} -> {:reply, {:ok, reference}, state}
+            {:error, reason, state} -> {:reply, {:error, reason}, state}
+          end
+        else
+          {:error, reason} -> {:reply, {:error, reason}, state}
         end
     end
   end
 
   defp call(_request, _from, state), do: {:reply, {:error, :unsupported_command}, state}
+
+  # A host correlation ID is local only. It cannot become a protocol tag.
+  defp publication(state, {:session, sid, {:send, link, raw, options}} = command) do
+    if Keyword.keyword?(options) and Keyword.has_key?(options, :recovery_id) do
+      id = options[:recovery_id]
+
+      cond do
+        not Checkpoint.valid_id?(id) ->
+          {:error, :invalid_recovery_id}
+
+        is_nil(state.store) ->
+          {:error, :persistence_required}
+
+        Map.has_key?(state.publications, id) ->
+          {:error, :duplicate_recovery_id}
+
+        map_size(state.publications) >= state.config.max_operations ->
+          {:error, :publication_limit}
+
+        true ->
+          opts = Keyword.delete(options, :recovery_id)
+          {:ok, {:session, sid, {:send, link, raw, opts}}, :binary.copy(id)}
+      end
+    else
+      {:ok, command, nil}
+    end
+  end
+
+  defp publication(_state, command), do: {:ok, command, nil}
 
   # Between connections nothing is queued and nothing claims success (D3).
   defp offline?(%{owner: :offline}), do: true
@@ -162,6 +225,17 @@ defmodule GravitonMQ.Client.AMQP10 do
     do: if(restoring(state) > 0, do: :restoring, else: :active)
 
   defp owner(state), do: state.owner
+
+  # A later restoration batch already owns slots in the durable intent.
+  # The live Endpoint cannot see those reservations until it admits the
+  # batch. Keep new declarations out until both views agree.
+  defp restoring_target?(%{store: store, intent: %{active: true}}, {:open_session, _, _})
+       when not is_nil(store),
+       do: true
+
+  defp restoring_target?(%{store: store, intent: %{active: true}}, {:session, _, command})
+       when not is_nil(store) and elem(command, 0) in [:attach, :recover_link],
+       do: true
 
   # A command on a Session or Link still waiting for restoration (spec §3.4).
   defp restoring_target?(%{intent: %{active: true} = intent}, command) do
@@ -245,9 +319,27 @@ defmodule GravitonMQ.Client.AMQP10 do
       if rejected do
         {:error, rejected, execute(state, effects)}
       else
+        # Make a retraction or publication marker durable before the first
+        # corresponding frame can leave the process.
+        state = prepare(state, command, owner)
         state = %{state | operations: Map.put(state.operations, reference, owner)}
         {:ok, reference, execute(state, effects)}
       end
+    end
+  end
+
+  defp prepare(state, _command, %{recovery_id: id}) when is_binary(id),
+    do: persist(%{state | publications: Map.put(state.publications, id, :in_progress)})
+
+  defp prepare(state, command, _owner), do: save_changes(state, retract(state, command))
+
+  defp save_changes(state, state), do: state
+  defp save_changes(_previous, state), do: persist(state)
+
+  defp persist(state) do
+    case Checkpoint.commit(state) do
+      {:ok, state} -> state
+      {:error, reason} -> throw({:persistence, reason, state})
     end
   end
 
@@ -482,7 +574,15 @@ defmodule GravitonMQ.Client.AMQP10 do
     before = state.endpoint.phase
     {endpoint, effects, link_locks} = transition(state, event)
     state = track_close(%{state | endpoint: endpoint, link_locks: link_locks}, before, event)
-    execute(state, effects)
+
+    if endpoint.phase == :active and before != :active and
+         not Checkpoint.peer_matches?(state, endpoint.connection.remote_container_id.value) do
+      # Never disclose a stored address, Link name or delivery tag to a
+      # different container. Leave the original checkpoint available.
+      step(%{state | close_cause: :protocol}, {:transport_down, :remote_container_changed})
+    else
+      execute(state, effects)
+    end
   end
 
   # D1: remember why this Endpoint began a local Close.
@@ -593,17 +693,22 @@ defmodule GravitonMQ.Client.AMQP10 do
           else: restored(state, key, result)
 
       {%{caller: caller} = owner, operations} ->
-        send(caller, {:graviton_mq, self(), {:operation, reference, result}})
+        next =
+          state
+          |> declare(owner.declare, result)
+          |> complete_publication(owner.recovery_id, result)
 
-        %{state | operations: operations}
-        |> declare(Map.get(owner, :declare), result)
-        |> schedule_restore()
+        state = save_changes(state, next)
+        send(caller, {:graviton_mq, self(), {:operation, reference, result}})
+        schedule_restore(%{state | operations: operations})
     end
   end
 
   defp effect({:delivery, session, link, token, raw, metadata}, state) do
+    intent = Intent.put_tag(state.intent, session, link, metadata.delivery_tag)
+    state = save_changes(state, %{state | intent: intent})
     notify(state, {:delivery, {self(), session, token}, session, link, raw, metadata})
-    %{state | intent: Intent.put_tag(state.intent, session, link, metadata.delivery_tag)}
+    state
   end
 
   defp effect({:event, {:connected, _container} = event}, state) do
@@ -616,14 +721,20 @@ defmodule GravitonMQ.Client.AMQP10 do
     %{state | lost: reason, intent: Intent.stop(state.intent), restore_pending: false}
   end
 
-  # The ordinary :aborted event still reaches the observer. Only a resumed
-  # transfer can retire a remembered tag before delivery to the host.
-  defp effect({:event, {:session, sid, {:resume_aborted, identity, tag}}}, state),
-    do: %{state | intent: Intent.drop_tag(state.intent, sid, identity, tag)}
+  # Full replay starts at byte zero even if the original transfer was
+  # interrupted after its first fragment. No partial payload is stored.
+  defp effect({:event, {:session, sid, {:partial_started, identity, tag}}}, state),
+    do: save_changes(state, %{state | intent: Intent.put_tag(state.intent, sid, identity, tag)})
+
+  defp effect({:event, {:session, sid, {kind, identity, tag}}}, state)
+       when kind in [:resume_aborted, :partial_aborted],
+       do:
+         save_changes(state, %{state | intent: Intent.drop_tag(state.intent, sid, identity, tag)})
 
   defp effect({:event, event}, state) do
+    state = save_changes(state, observe(state, event))
     notify(state, event)
-    observe(state, event)
+    state
   end
 
   defp effect({:wake_at, generation, key, token, at}, state) do
@@ -802,8 +913,9 @@ defmodule GravitonMQ.Client.AMQP10 do
       end
 
     {intent, reports} = Intent.complete(state.intent, key, result, state.config.reconnect_credit)
+    state = persist(%{state | intent: intent})
     Enum.each(reports, fn {key, result} -> notify(state, {:restored, key, result}) end)
-    %{state | intent: intent} |> schedule_restore() |> finish_restore()
+    state |> schedule_restore() |> finish_restore()
   end
 
   defp finish_restore(state) do
@@ -816,8 +928,17 @@ defmodule GravitonMQ.Client.AMQP10 do
     end
   end
 
-  defp declare(state, {:session, sid, options}, {:ok, _}),
-    do: %{state | intent: Intent.put_session(state.intent, sid, options)}
+  defp complete_publication(state, nil, _result), do: state
+
+  defp complete_publication(state, id, result),
+    do: %{state | publications: Map.put(state.publications, id, Checkpoint.result(result))}
+
+  defp declare(state, {:session, sid, options}, {:ok, _}) do
+    # SessionEngine resolves duplicate options through Map.new/1. Keep
+    # only the validated values, never shadowed arbitrary terms.
+    options = if state.store, do: options |> Map.new() |> Map.to_list(), else: options
+    %{state | intent: Intent.put_session(state.intent, sid, options)}
+  end
 
   defp declare(state, {:link, sid, identity, options}, {:ok, _}) do
     peer = state.endpoint.connection.remote_container_id
@@ -915,6 +1036,8 @@ defmodule GravitonMQ.Client.AMQP10 do
   end
 
   @impl true
+  def terminate(_reason, %{storage_failed: true} = state), do: Checkpoint.close(state)
+
   def terminate(_reason, state) do
     protect(fn ->
       state = cancel_retry(state)
@@ -927,6 +1050,8 @@ defmodule GravitonMQ.Client.AMQP10 do
       state |> step({:transport_down, :owner_stopped}) |> close_socket()
       :ok
     end)
+  after
+    Checkpoint.close(state)
   end
 
   @impl true
@@ -938,7 +1063,7 @@ defmodule GravitonMQ.Client.AMQP10 do
   defp transport_reason({:encode, class, reason}), do: {:encode, class, reason}
   defp transport_reason(_reason), do: :transport_error
 
-  defp protect(callback) do
+  defp protect(callback, context \\ :other) do
     try do
       callback.()
     rescue
@@ -949,6 +1074,18 @@ defmodule GravitonMQ.Client.AMQP10 do
           private_stacktrace(__STACKTRACE__)
         )
     catch
+      {:persistence, reason, state} ->
+        state = state |> cancel_retry() |> close_socket() |> Map.put(:storage_failed, true)
+        notify(state, {:storage_error, reason})
+
+        for {ref, %{caller: caller}} <- state.operations, is_pid(caller) do
+          send(caller, {:graviton_mq, self(), {:operation, ref, {:unknown, :storage_error}}})
+        end
+
+        if context == :call,
+          do: {:stop, :normal, {:error, {:persistence, reason}}, state},
+          else: {:stop, :normal, state}
+
       kind, _reason ->
         :erlang.raise(
           kind,

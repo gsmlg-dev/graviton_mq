@@ -226,7 +226,10 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
           {%{data | storage_failure: reason}, {:error, reason}}
       end
 
-    for {waiter, started} <- Enum.reverse(group.waiters) do
+    [{_, first} | _] = waiters = Enum.reverse(group.waiters)
+    GravitonMQ.Runtime.Telemetry.stage(:group_commit, first, length(events))
+
+    for {waiter, started} <- waiters do
       GravitonMQ.Runtime.Telemetry.queue(next.machine, started, result)
       reply(waiter, result)
     end
