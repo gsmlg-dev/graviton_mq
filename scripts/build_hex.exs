@@ -62,6 +62,13 @@ config :graviton_mq, :default_instance,
 run!.(["deps.get"], consumer)
 run!.(["compile", "--warnings-as-errors"], consumer)
 
+if :os.type() == {:unix, :linux} do
+  run!.(
+    ["run", "--no-start", "--no-compile", Path.expand("qualification/native_locks.exs", __DIR__)],
+    consumer
+  )
+end
+
 version = Path.expand("../VERSION", __DIR__) |> File.read!() |> String.trim()
 
 tls_directory = Path.join(staging, "tls")

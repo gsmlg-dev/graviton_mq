@@ -201,7 +201,11 @@ defmodule GravitonMQ.MQTT.Client do
   end
 
   def transition(state, {:protocol_error, generation, reason, _now}) do
-    code = if reason == {:decode, :limit_exceeded, :packet_too_large}, do: 0x95, else: 0x81
+    code =
+      case reason do
+        {:decode, class, detail} -> GravitonMQ.MQTT.Codec.Error.disconnect_code({class, detail})
+        _ -> 0x81
+      end
 
     if current?(state, generation) and state.phase not in [:stopped, :offline, :idle],
       do: terminal(state, {:protocol_error, reason}, code),
@@ -646,7 +650,18 @@ defmodule GravitonMQ.MQTT.Client do
         end
       end)
 
-    deliveries = Map.new(state.deliveries, fn {id, entry} -> {id, %{entry | ack_sent: false}} end)
+    # MQTT 5 §4.4. The sender resumes with DUP PUBLISH or PUBREL. Sending an
+    # unsolicited PUBREC as well would start a second PUBREL/PUBCOMP exchange.
+    # Keep the session handshake even if the previous write receipt was lost.
+    deliveries =
+      Map.new(state.deliveries, fn
+        {id, %{qos2_phase: phase} = entry} when phase in [:await_pubrel, :completing] ->
+          {id, entry}
+
+        {id, entry} ->
+          {id, %{entry | ack_sent: false}}
+      end)
+
     {state, sends} = send_resumptions(%{state | outbound: outbound, deliveries: deliveries}, now)
     {state, ack_effects} = flush_acknowledgements(state)
     {state, effects ++ sends ++ ack_effects}

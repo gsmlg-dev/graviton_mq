@@ -114,10 +114,12 @@ the connection lifetime; an evaluated provider result does not outlive
 sasl-init. EXTERNAL, SCRAM and the TLS-upgrade header are not implemented.
 
 The current profile also uses format-zero messages, nontransactional unsettled sender/receiver-first settlement,
-volatile non-dynamic Source/Target, no filters, and no Link/session resume.
-Unsupported negotiation is rejected explicitly. Reconnect is opt-in (below);
-Link/delivery resumption and client process/VM recovery remain unimplemented;
-broker queue persistence is a separate responsibility. General homogeneous arrays and all scalar wire
+static termini and no filters. Only a receiving Link can request a durable Source.
+Unsupported negotiation is rejected explicitly. Reconnect is opt-in (below).
+On the original Session, only quiescent Links support suspend and reattach.
+[Receiver Link recovery](#receiver-link-recovery) can preserve up to 16 unsettled
+tags across Connections. It requires the original client process to survive.
+Broker queue persistence is a separate responsibility. General homogeneous arrays and all scalar wire
 families are available; application properties still require simple scalar/null
 values. Exact flow/sequence/failure evidence and its limits are recorded in
 the [clause inventory](qualification/2026-10-30-amqp10-requirement-inventory.md).
@@ -127,10 +129,10 @@ This bounded profile does not claim every AMQP 1.0 feature.
 
 A reconnect is a **new AMQP Connection**: new socket, a full TLS handshake,
 a new SASL exchange, a new protocol header and Open. The Sessions and Links on
-it are new endpoints. There is no Link or delivery resumption (Part 2
-§2.6.13): termini are volatile, so the peer discards link state when the
-Connection is lost. GravitonMQ claims at-least-once delivery, never
-exactly-once.
+it have fresh handles and delivery IDs. By default the peer discards Link
+state on disconnect. A receiver can explicitly negotiate the bounded
+recovery profile below. Delivery remains at least once. Deduplicate by an
+application identity when processing has external effects.
 
 ```elixir
 {GravitonMQ.AMQP10Client,
@@ -194,17 +196,68 @@ host, credential, address or payload.
   from an earlier Connection returns `{:error, :stale_delivery}` immediately
   and writes nothing.
 
+### Same-Session Link reattachment
+
+Use `suspend/3` for a quiescent Link with no pending deliveries, partial
+transfer or drain. A local receiver must also have exhausted its credit.
+Wait for `{:operation, reference, {:ok, link_identity}}` and the observer
+event `{:session, sid, {:suspended, link_identity, :link_suspended}}`.
+Call `attach/5` again on that Session with the same name, role and address.
+This rebinds handles, preserves sender delivery count and requires fresh
+receiver demand. A busy Link returns `{:error, :suspend_not_admitted}`.
+The peer can decline suspension by closing the Link. This operation is
+available only on the default profile and ends with the Session.
+
+Alternatively, call `recover_link(client, sid, name, role)` for a suspended
+Link when the host only has its identity and direction. Following AMQP
+Transport §2.6.3 Figure 2.36, the client sends Attach without a Target for
+a sender or without a Source for a receiver. The peer must supply that
+terminus for the same address. An unknown local identity returns
+`{:error, :recovery_not_admitted}`. A missing or conflicting peer terminus
+completes with `{:error, :unsupported_link}`. After success, grant fresh
+receiver credit. A later connection loss restores the addressed declaration
+through an ordinary Attach.
+
+### Receiver Link recovery
+
+Use a stable and unique client `container_id` with reconnect enabled. Set
+`resume_timeout` on a receiving `attach/5` to 1–300 seconds. The broker
+must enable [recoverable Links](AMQP10_BROKER.md#recoverable-links).
+The Source requests `link-detach` expiry. Add `durable_terminus: true`
+to request `durable=2`. The default is volatile. A memory-only broker
+refuses a durable Source. The client refuses a downgrade or missing map.
+Each opted-in Link can hold up to 16 unsettled tags, subject to the Session's
+reserved incoming bytes, available credit and the negotiated frame size.
+For example, with a 64 KiB message cap, 16 slots reserve 1 MiB. Large names
+or long tags can prevent a complete Attach fitting a 512-byte frame.
+An oversized map fails as a whole. No tags are silently dropped.
+
+The client keeps only copied tags and the broker container identity in its
+live process. A changed container produces `{:error, :remote_container_changed}`
+before tags leave the client. A reconnect Attach includes a complete map of
+binary tags with null state, including an explicit empty map when applicable.
+Only common tags resume. Each needs new credit. A full replay has
+`metadata.resumed == true`, its original `metadata.delivery_tag` and a fresh
+settlement reference. Settle each independently using `settle/3`. Old
+references are invalid. No implicit retry occurs for interrupted publications.
+
+Inspect each `{:restored, ...}` result. An expired or unavailable Source,
+revoked permission or changed principal can require a new declaration.
+The broker's durable lease cannot restore a dead client process. Partial
+offsets, incomplete maps and sender-initiated recovery remain outside this
+profile.
+
 ### Restoration
 
 The owner keeps a bounded in-memory **intent**: a Session's identity and
 `open_session` options, and a Link's `{name, role}` identity and `attach/5`
 options. An entry is added only when the host's `open_session/3` or
 `attach/5` completes `{:ok, _}`, and removed when the host admits
-`end_session/2` or `detach/3` or the peer ends or detaches that item (with or
+`end_session/2`, `detach/3` or `suspend/3` or the peer ends or detaches that item (with or
 without an error). An operation in flight at the loss gets its own
-`{:unknown | :error, _}` result and is not restored. No message bytes, credit,
-delivery or credential is stored; size is bounded by `max_sessions` ×
-`max_links`.
+`{:unknown | :error, _}` result and is not restored. The intent stores no message bytes, credit or credentials.
+Recoverable receivers add the peer identity and at most one delivery tag.
+The number of entries is bounded by `max_sessions` × `max_links`.
 
 After each successful Open of a reconnect, Sessions are reopened in ascending
 identity order, and each Session's Links re-attached in their completion
@@ -218,12 +271,13 @@ The observer receives:
 {:graviton_mq, client, {:connected, remote_container_id}}
 {:graviton_mq, client, {:restored, {:session, sid}, result}}
 {:graviton_mq, client, {:restored, {:link, sid, link_identity}, result}}
+{:graviton_mq, client, {:restored, {:credit, sid, link_identity}, result}} # opt-in
 {:graviton_mq, client, {:restore_complete, %{restored: n, failed: m}}}
 {:graviton_mq, client, {:reconnect_exhausted, attempts}}  # only with max_attempts > 0
 ```
 
 `result` is `{:ok, _}`, `{:error, reason}` or `{:unknown, reason}`. A failed
-item is dropped from intent. The Links of a Session that failed to restore are
+Session or Link is dropped from intent. The Links of a Session that failed to restore are
 reported `{:error, :session_not_restored}` and dropped. `{:restore_complete,
 _}` follows every reconnect, also with empty intent, and never the first
 successful connection. If no `{:reconnecting, _}` follows a
@@ -236,13 +290,24 @@ already closing (for example after a receive idle timeout): it counts as an
 interruption, not as the peer's decision, and the declaration is kept
 (`f96595c`).
 
-Restored automatically: Connection, SASL, TLS, Sessions and Links. **Credit is
-not restored**: call `request/5` again after `{:restored, {:link, …}, {:ok,
-_}}`. The host also resends any `{:unknown, _}` publication if it wants to
-(the client never replays one; a resend may duplicate the message, which
-at-least-once allows; use a stable application identity such as Properties
-`message-id` to deduplicate), settles redelivered messages through their new
-references, and re-declares failed restorations.
+Restoration establishes a fresh Connection, SASL and TLS as configured,
+Sessions and Links. By default, call `request/5` after a receiver's successful
+Link report. To grant fresh credit automatically, set the top-level client
+option `reconnect_credit: {slots, bytes}`, for example `{2, 2_097_152}`.
+Both budgets are integers in `1..2_147_483_647`. The default is `nil`.
+This submits one demand per successfully restored receiver on reconnection,
+regardless of old outstanding credit. The first connection and a same-Session
+reattachment always require manual demand. The receiver remains in restoration
+until its separate credit report. Wait for that report before requesting more.
+
+Each grant counts separately in `restore_complete`. A successful report
+contains `{:ok, actual_slots}` according to the normal message-size and
+Session limits. A failed grant reports `{:error, :demand_not_admitted}`
+and leaves the receiver attached for a manual request with a smaller budget.
+The client never replays publications. Retrying an `{:unknown, _}` send can
+duplicate it. Use a stable application identity such as Properties
+`message-id` for deduplication, settle redeliveries through their new
+references and re-declare failed Sessions and Links.
 
 Each attempt builds a new SASL exchange: a password provider runs once per
 attempt, so it may return a rotated secret. Each TLS attempt performs a full,

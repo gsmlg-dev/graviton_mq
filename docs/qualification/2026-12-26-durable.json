@@ -1,0 +1,165 @@
+{
+  "additional_proton_three_kill_passes": 3,
+  "checked": "2026-12-26",
+  "base": "6e935b85dd1e33169d911ea4586a6f395565c9f1",
+  "release": false,
+  "working_tree": "uncommitted",
+  "locks": {
+    "mode": "flock",
+    "implementation": "production directory flock NIF",
+    "cross_vm": "pass",
+    "cross_role": "pass",
+    "alias": "pass",
+    "sigkill_readback": "pass",
+    "dual_success": "unverified, AF_UNIX EPERM",
+    "physical_power_cut": "unverified"
+  },
+  "verification": {
+    "environment": {
+      "artemis": "2.41.0",
+      "mosquitto": "2.1.2",
+      "paho": "2.1.0",
+      "proton": "0.40.0",
+      "amqp_tls_verified": true,
+      "peers_stopped": true,
+      "instance_removed": true
+    },
+    "command": [
+      "mix",
+      "test",
+      "--no-compile",
+      "--seed",
+      "713419"
+    ],
+    "apps": {
+      "graviton_mq_core": {
+        "tests": 45,
+        "failures": 0
+      },
+      "graviton_mq_mqtt": {
+        "tests": 385,
+        "failures": 0
+      },
+      "graviton_mq_storage": {
+        "tests": 86,
+        "failures": 0
+      },
+      "graviton_mq_amqp10": {
+        "tests": 561,
+        "failures": 0
+      },
+      "graviton_mq_client": {
+        "tests": 196,
+        "failures": 0
+      },
+      "graviton_mq_runtime": {
+        "tests": 193,
+        "failures": 0
+      },
+      "graviton_mq": {
+        "tests": 303,
+        "failures": 0
+      }
+    },
+    "tests": 1769,
+    "failures": 0,
+    "architecture_references": 8637,
+    "cycles": 0,
+    "prior_attempts": [
+      "First joint run had 21 Artemis connection failures, one concurrent rebuild removed a beam during broker restart, and one queue fence assertion timed out.",
+      "Client-only run against a new Artemis had one Mosquitto restart failure."
+    ]
+  },
+  "first_fanin": {
+    "status": "failed",
+    "mqtt_qos1_durable": "unknown_outcome",
+    "amqp_durable_ready_at_deadline": 143
+  },
+  "separate_fanin": {
+    "accounting_version": 2,
+    "environment": {
+      "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+      "elixir": "1.18.4",
+      "filesystem": "ext4",
+      "logical_cores": 9,
+      "measure_ms": 15000,
+      "memory_bytes": 10451402752,
+      "otp": "28.5.0.1",
+      "payload_bytes": 256,
+      "schedulers_online": 4,
+      "warmup_ms": 1000
+    },
+    "profile": "fanin",
+    "results": [
+      {
+        "accept_latency_us": {
+          "count": 1985,
+          "max": 1129168,
+          "p50": 405816,
+          "p95": 873138,
+          "p99": 1072776,
+          "p999": 1116452
+        },
+        "accepted_rate": 132.3,
+        "consume_rate": 132.3,
+        "delivered": 2180,
+        "delivered_rate": 132.3,
+        "drain_us": 866991,
+        "duplicates": 0,
+        "e2e_latency_us": {
+          "count": 1985,
+          "max": 1130068,
+          "p50": 406720,
+          "p95": 875048,
+          "p99": 1073711,
+          "p999": 1117506
+        },
+        "id": "mqtt_qos1_durable",
+        "n": 64,
+        "offered_rate": 132.3,
+        "outstanding_at_window_end": 64,
+        "payload_bytes": 256,
+        "published": 2180,
+        "reason": null,
+        "status": "passed",
+        "subscriber_completion_rate": 132.3,
+        "throughput": 132.3
+      },
+      {
+        "accept_latency_us": {
+          "count": 890,
+          "max": 1778707,
+          "p50": 1084657,
+          "p95": 1721525,
+          "p99": 1766204,
+          "p999": 1778707
+        },
+        "accepted_rate": 59.3,
+        "consume_rate": 52.1,
+        "delivered": 1034,
+        "delivered_rate": 52.1,
+        "drain_us": 5223414,
+        "duplicates": 0,
+        "e2e_latency_us": {
+          "count": 890,
+          "max": 6139797,
+          "p50": 2738594,
+          "p95": 5329452,
+          "p99": 5927200,
+          "p999": 6139797
+        },
+        "id": "amqp_durable",
+        "n": 64,
+        "offered_rate": 59.3,
+        "outstanding_at_window_end": 177,
+        "payload_bytes": 256,
+        "published": 1034,
+        "reason": null,
+        "status": "passed",
+        "subscriber_completion_rate": 52.1,
+        "throughput": 59.3
+      }
+    ],
+    "spec": "docs/superpowers/specs/2026-11-13-s5a-performance-baseline-design.md"
+  }
+}

@@ -20,6 +20,199 @@ defmodule GravitonMQ.AMQP10.SessionEngineTest do
     :ok
   end
 
+  test "suspension unmaps handles while retaining a bounded identity and sender sequence" do
+    {state, id} = attached(:sender, max_links: 1)
+    {state, _} = live_delivery(state, id, :sender)
+
+    assert {^state, [{:complete, :hold, {:error, :suspend_not_admitted}}]} =
+             SessionEngine.step(state, {:command, :hold, {:suspend, id}}, ctx())
+
+    {state, _} =
+      SessionEngine.step(state, {:peer, disposition(0, %Outcome.Accepted{}, true), <<>>}, ctx())
+
+    {state, effects} = SessionEngine.step(state, {:command, :hold, {:suspend, id}}, ctx())
+    assert [{_, %Detach{closed: %Value{value: false}}, <<>>}] = emits(effects)
+    state = acknowledge_all(state, effects)
+
+    {state, effects} =
+      SessionEngine.step(state, {:peer, %Detach{handle: Value.uint(9)}, <<>>}, ctx())
+
+    assert {:complete, :hold, {:ok, id}} in effects
+    assert {:link_event, {:suspended, id, :link_suspended}} in effects
+    assert state.links_by_identity[id].phase == :suspended
+    assert state.remote_handle_to_link == %{} and state.local_handle_to_link == %{}
+    assert state.links_by_identity[id].credit == 0
+    assert state.links_by_identity[id].delivery_count == 1
+    assert state.deadlines == %{}
+
+    assert {^state, [{:complete, :bad, {:error, :attach_not_admitted}}]} =
+             SessionEngine.step(
+               state,
+               {:command, :bad, {:attach, id, [address: Value.string("other")]}},
+               ctx()
+             )
+
+    {state, effects} =
+      SessionEngine.step(
+        state,
+        {:command, :back, {:attach, id, [address: Value.string("q")]}},
+        ctx()
+      )
+
+    assert [{_, %Attach{initial_delivery_count: %Value{value: 1}, unsettled: nil}, <<>>}] =
+             emits(effects)
+
+    {state, effects} = SessionEngine.step(state, {:peer, peer_attach(id, 3), <<>>}, ctx())
+    assert {:complete, :back, {:ok, id}} in effects
+    assert state.remote_handle_to_link == %{3 => id}
+    assert state.links_by_identity[id].delivery_count == 1
+
+    flow = %{peer_flow(3, 2, 100) | delivery_count: nil}
+    {state, _} = SessionEngine.step(state, {:peer, flow, <<>>}, ctx())
+    assert state.links_by_identity[id].credit == 2
+  end
+
+  test "an unsent reattachment timeout preserves suspended state and leaves a free handle" do
+    {state, id} = attached(:sender, operation_timeout: 10, max_links: 1)
+
+    {state, effects} =
+      SessionEngine.step(state, {:peer, %Detach{handle: Value.uint(9)}, <<>>}, ctx())
+
+    state = acknowledge_all(state, effects)
+    attach = {:attach, id, [address: Value.string("q")]}
+
+    {state, [{:deadline, key, token, 10}]} =
+      SessionEngine.step(state, {:command, :retry, attach}, ctx(control_frames: 0))
+
+    {state, effects} = SessionEngine.step(state, {:timeout, key, token}, ctx(now_ms: 10))
+    assert {:complete, :retry, {:error, :timeout}} in effects
+    assert emits(effects) == []
+    assert state.links_by_identity[id].phase == :suspended
+    assert state.local_handle_to_link == %{}
+    {_, effects} = SessionEngine.step(state, {:command, :again, attach}, ctx(now_ms: 11))
+    assert [{_, %Attach{unsettled: nil}, <<>>}] = emits(effects)
+  end
+
+  test "recovering by name and direction omits only the peer terminus and requires its return" do
+    for role <- [:sender, :receiver] do
+      {state, id} = attached(role)
+
+      {state, effects} =
+        SessionEngine.step(state, {:peer, %Detach{handle: Value.uint(9)}, <<>>}, ctx())
+
+      state = acknowledge_all(state, effects)
+      previous = state.links_by_identity[id]
+
+      {pending, effects} =
+        SessionEngine.step(state, {:command, :recover, {:recover_link, id}}, ctx())
+
+      assert [{_, %Attach{unsettled: nil} = request, <<>>}] = emits(effects)
+      remote = if role == :sender, do: :target, else: :source
+      local = if role == :sender, do: :source, else: :target
+      assert Map.fetch!(request, remote) == nil
+      assert Map.fetch!(request, local).address == Map.fetch!(previous, local).address
+      reply = peer_attach(id, 7)
+
+      for refused <- [
+            Map.put(reply, remote, nil),
+            Map.update!(reply, remote, &%{&1 | address: Value.string("wrong")})
+          ] do
+        {_, effects} = SessionEngine.step(pending, {:peer, refused, <<>>}, ctx())
+        assert {:complete, :recover, {:error, :unsupported_link}} in effects
+      end
+
+      {attached, effects} = SessionEngine.step(pending, {:peer, reply, <<>>}, ctx())
+      assert {:complete, :recover, {:ok, id}} in effects
+      assert attached.links_by_identity[id].remote_handle == 7
+      assert attached.links_by_identity[id].credit == 0
+    end
+  end
+
+  test "only a suspended matching identity can supply its authoritative missing terminus" do
+    for role <- [:sender, :receiver] do
+      {state, id} = attached(role)
+
+      {state, effects} =
+        SessionEngine.step(state, {:peer, %Detach{handle: Value.uint(9)}, <<>>}, ctx())
+
+      state = acknowledge_all(state, effects)
+      local = if role == :sender, do: :source, else: :target
+      remote = if role == :sender, do: :target, else: :source
+      request = Map.put(peer_attach(id, 5), local, nil)
+
+      for invalid <- [
+            %{request | name: Value.string("unknown")},
+            Map.put(request, remote, nil),
+            Map.put(peer_attach(id, 5), remote, nil)
+          ] do
+        {_, effects} = SessionEngine.step(state, {:peer, invalid, <<>>}, ctx())
+        assert [{_, %Attach{source: nil, target: nil}, _}, {_, %Detach{}, _}] = emits(effects)
+      end
+
+      {next, effects} = SessionEngine.step(state, {:peer, request, <<>>}, ctx())
+      assert [{_, %Attach{} = reply, <<>>}] = emits(effects)
+      assert Map.fetch!(reply, local).address == Value.string("q")
+      assert next.links_by_identity[id].phase == :attached
+      assert {:link_event, {:attached, id}} in effects
+    end
+  end
+
+  test "peer suspension clears receive reservations and rebinds only matching termini" do
+    {state, id} = attached(:receiver)
+
+    {state, _} =
+      SessionEngine.step(state, {:command, :demand, {:demand, id, 1, 1_048_576}}, ctx())
+
+    assert {^state, [{:complete, :hold, {:error, :suspend_not_admitted}}]} =
+             SessionEngine.step(state, {:command, :hold, {:suspend, id}}, ctx())
+
+    {state, effects} =
+      SessionEngine.step(state, {:peer, %Detach{handle: Value.uint(9)}, <<>>}, ctx())
+
+    assert [{_, %Detach{closed: %Value{value: false}}, _}] = emits(effects)
+    assert state.incoming_reserved_slots == 0 and state.incoming_reserved_bytes == 0
+    assert state.links_by_identity[id].phase == :suspended
+    attach = peer_attach(id, 5)
+    bad = %{attach | source: %{attach.source | address: Value.string("elsewhere")}}
+
+    for pdu <- [
+          bad,
+          %{attach | unsettled: Value.map([])},
+          %{attach | incomplete_unsettled: Value.boolean(true)}
+        ] do
+      {_, effects} = SessionEngine.step(state, {:peer, pdu, <<>>}, ctx())
+      assert {:link_event, {:refused, id, :unsupported_link}} in effects
+    end
+
+    {state, effects} = SessionEngine.step(state, {:peer, attach, <<>>}, ctx())
+    assert {:link_event, {:attached, id}} in effects
+    assert state.links_by_identity[id].credit == 0
+    assert state.remote_handle_to_link == %{5 => id}
+  end
+
+  test "suspension cannot convert a peer close or outstanding delivery into success" do
+    {state, id} = attached(:receiver)
+    {pending, _} = SessionEngine.step(state, {:command, :hold, {:suspend, id}}, ctx())
+
+    {closed, effects} =
+      SessionEngine.step(
+        pending,
+        {:peer, %Detach{handle: Value.uint(9), closed: Value.boolean(true)}, <<>>},
+        ctx()
+      )
+
+    assert {:complete, :hold, {:error, :peer_closed_link}} in effects
+    refute Map.has_key?(closed.links_by_identity, id)
+    {busy, _} = live_delivery(state, id, :receiver)
+
+    {closed, effects} =
+      SessionEngine.step(busy, {:peer, %Detach{handle: Value.uint(9)}, <<>>}, ctx())
+
+    assert [{_, %Detach{closed: %Value{value: true}}, _}] = emits(effects)
+    assert {:link_event, {:detached, id, :link_detached}} in effects
+    refute Map.has_key?(closed.links_by_identity, id)
+  end
+
   test "new validates finite options and keeps caller identities and indexes" do
     assert {:ok, state} = SessionEngine.new(4, 2, incoming_window: 3, max_handle: 17)
     assert state.id == 4
@@ -1735,6 +1928,543 @@ defmodule GravitonMQ.AMQP10.SessionEngineTest do
         state
       end)
     end
+  end
+
+  test "receiver recovery requires a bounded timeout and up to 16 distinct binary tags" do
+    {state, _} = active()
+    tag = Value.binary("t")
+
+    for {role, opts} <- [
+          {:sender, [resume_timeout: 20]},
+          {:receiver, [resume_timeout: 0]},
+          {:receiver, [resume_timeout: 301]},
+          {:receiver, [resume_timeout: 1.0]},
+          {:receiver, [resume_tags: []]},
+          {:receiver, [durable_terminus: true]},
+          {:receiver, [resume_timeout: 1, durable_terminus: 2]},
+          {:sender, [resume_timeout: 1, durable_terminus: true]},
+          {:receiver, [resume_timeout: 1, resume_tags: for(n <- 1..17, do: Value.binary(<<n>>))]},
+          {:receiver, [resume_timeout: 1, resume_tags: [tag, tag]]},
+          {:receiver, [resume_timeout: 1, resume_tags: [Value.string("t")]]},
+          {:receiver, [resume_timeout: 1, resume_tags: [Value.binary(:binary.copy("a", 33))]]}
+        ] do
+      command = {:attach, identity("recover", role), [address: Value.string("q")] ++ opts}
+
+      assert {^state, [{:complete, :bad, {:error, :attach_not_admitted}}]} =
+               SessionEngine.step(state, {:command, :bad, command}, ctx())
+    end
+  end
+
+  test "recovery admission is deferred and requires complete matching null-state maps" do
+    tag = Value.binary("t")
+    {client, receiver, request} = resume_request([tag])
+    assert request.source.expiry_policy == Value.symbol("link-detach")
+    assert request.source.timeout == Value.uint(30)
+    assert request.source.durable == Value.uint(0)
+    assert request.unsettled == Value.map([{tag, Value.null()}])
+
+    {auto, _} = active()
+    {_, effects} = SessionEngine.step(auto, {:peer, request, <<>>}, ctx())
+    assert [{_, %Attach{source: nil}, _}, {_, %Detach{}, _}] = emits(effects)
+
+    {broker, _} = active(peer_attach_policy: :defer)
+
+    {:ok, accepted} =
+      GravitonMQ.AMQP10.Codec.DeliveryState.encode_value(
+        %Outcome.Accepted{},
+        :value_encode,
+        :invalid_value
+      )
+
+    for bad <- [
+          %{request | incomplete_unsettled: Value.boolean(true)},
+          %{request | unsettled: Value.map([{tag, accepted}])},
+          %{request | unsettled: Value.map([{tag, Value.null()}, {tag, Value.null()}])},
+          %{
+            request
+            | unsettled: Value.map(for n <- 1..17, do: {Value.binary(<<n>>), Value.null()})
+          },
+          %{request | source: %{request.source | timeout: Value.uint(301)}},
+          %{request | source: %{request.source | durable: Value.uint(1)}},
+          %{request | role: Value.boolean(false), initial_delivery_count: Value.uint(0)}
+        ] do
+      {_, effects} = SessionEngine.step(broker, {:peer, bad, <<>>}, ctx())
+      assert [{_, %Attach{source: nil}, _}, {_, %Detach{}, _}] = emits(effects)
+    end
+
+    {broker, events} = SessionEngine.step(broker, {:peer, request, <<>>}, ctx())
+    assert [{:link_event, {:attach_requested, sender, token, ^request}} | _] = events
+
+    for command <- [
+          {:accept_link, sender, token},
+          {:accept_link, sender, token, [Value.binary("x")]},
+          {:accept_link, sender, token, [tag, tag]}
+        ] do
+      assert {^broker, [{:complete, :bad, {:error, :link_not_admitted}}]} =
+               SessionEngine.step(broker, {:command, :bad, command}, ctx())
+    end
+
+    reply = %{peer_attach(receiver, 9) | source: request.source, unsettled: request.unsettled}
+
+    for bad <- [
+          %{reply | source: %{request.source | durable: Value.uint(2)}},
+          %{reply | source: %{request.source | timeout: Value.uint(29)}},
+          %{reply | source: %{request.source | address: Value.string("other")}},
+          %{reply | source: %Source{address: Value.string("q")}},
+          %{reply | unsettled: nil},
+          %{reply | incomplete_unsettled: Value.boolean(true)},
+          %{reply | unsettled: Value.map([{Value.binary("x"), Value.null()}])},
+          %{reply | unsettled: Value.map([{tag, accepted}])}
+        ] do
+      {_, effects} = SessionEngine.step(client, {:peer, bad, <<>>}, ctx())
+      assert {:complete, :attach, {:error, :unsupported_link}} in effects
+    end
+  end
+
+  test "initial, empty and receiver-only maps do not mark fresh deliveries resumed" do
+    for {ours, theirs} <- [{nil, nil}, {[], []}, {[Value.binary("old")], []}] do
+      {client, receiver, broker, sender} = resume_pair(ours, theirs)
+      assert client.links_by_identity[receiver].resume_tags == []
+      assert broker.links_by_identity[sender].resume_tags == []
+
+      assert client.links_by_identity[receiver].remote_unsettled ==
+               if(is_nil(theirs), do: nil, else: Value.map([]))
+
+      assert {^client, [{:complete, :hold, {:error, :suspend_not_admitted}}]} =
+               SessionEngine.step(client, {:command, :hold, {:suspend, receiver}}, ctx())
+
+      {client, _} =
+        SessionEngine.step(client, {:command, :demand, {:demand, receiver, 2, 2_097_152}}, ctx())
+
+      first = transfer(0, 17, "fresh", false)
+
+      {_, invalid} =
+        SessionEngine.step(client, {:peer, %{first | resume: Value.boolean(true)}, "raw"}, ctx())
+
+      assert {:link_event, {:refused, receiver, :unsupported_transfer}} in invalid
+      {client, result} = SessionEngine.step(client, {:peer, first, "raw"}, ctx())
+      assert [{:delivery, ^receiver, _, "raw", metadata}] = deliveries(result)
+      refute Map.has_key?(metadata, :resumed)
+
+      {_, next} =
+        SessionEngine.step(client, {:peer, transfer(0, 18, "second", false), "next"}, ctx())
+
+      assert [{:delivery, ^receiver, _, "next", metadata}] = deliveries(next)
+      refute Map.has_key?(metadata, :resumed)
+    end
+  end
+
+  test "a shared tag requires the first whole delivery to resume exactly once, even when fragmented" do
+    tag = Value.binary("old")
+    {client, receiver, broker, sender} = resume_pair([tag], [tag])
+    assert client.links_by_identity[receiver].resume_tags == [tag]
+    assert broker.links_by_identity[sender].resume_tags == [tag]
+
+    {client, _} =
+      SessionEngine.step(client, {:command, :demand, {:demand, receiver, 2, 2_097_152}}, ctx())
+
+    {broker, _} = SessionEngine.step(broker, {:peer, peer_flow(0, 2, 100), <<>>}, ctx())
+
+    for bad <- [
+          transfer(0, 7, "old", false),
+          %{transfer(0, 7, "wrong", false) | resume: Value.boolean(true)}
+        ] do
+      {_, effects} = SessionEngine.step(client, {:peer, bad, "bad"}, ctx())
+      assert {:link_event, {:refused, receiver, :unsupported_transfer}} in effects
+      assert deliveries(effects) == []
+    end
+
+    other = {:command, :other, {:send, sender, "new", [delivery_tag: Value.binary("new")]}}
+
+    assert {^broker, [{:complete, :other, {:error, :send_not_admitted}}]} =
+             SessionEngine.step(broker, other, ctx())
+
+    body = :binary.copy("m", 1200)
+
+    {broker, sent} =
+      SessionEngine.step(
+        broker,
+        {:command, :send, {:send, sender, body, [delivery_tag: tag]}},
+        ctx()
+      )
+
+    assert [{_, first, part}, {_, last, rest}] = data_emits(sent)
+    assert first.delivery_id == Value.uint(0)
+    assert first.delivery_tag == tag and first.resume == Value.boolean(true)
+    assert is_nil(last.resume) and is_nil(last.delivery_id)
+
+    assert broker.links_by_identity[sender].resume_tags == []
+    assert %{messages: 1} = SessionEngine.send_capacity(broker, sender, ctx())
+
+    {client, result} = SessionEngine.step(client, {:peer, wire_pdu(first), part}, ctx())
+    assert deliveries(result) == []
+    {client, result} = SessionEngine.step(client, {:peer, wire_pdu(last), rest}, ctx())
+
+    assert [
+             {:delivery, ^receiver, token, ^body,
+              %{delivery_tag: ^tag, delivery_id: 0, resumed: true}}
+           ] = deliveries(result)
+
+    {client, result} =
+      SessionEngine.step(client, {:command, :done, {:settle, token, %Outcome.Accepted{}}}, ctx())
+
+    [{_, disposition, _}] = emits(result)
+    client = acknowledge_all(client, result)
+
+    {broker, _} =
+      SessionEngine.step(acknowledge_all(broker, sent), {:peer, disposition, <<>>}, ctx())
+
+    {_, sent} = SessionEngine.step(broker, other, ctx())
+    assert [{_, fresh, "new"}] = data_emits(sent)
+    assert fresh.delivery_id == Value.uint(1)
+    assert is_nil(fresh.resume)
+    {_, result} = SessionEngine.step(client, {:peer, wire_pdu(fresh), "new"}, ctx())
+    assert [{:delivery, ^receiver, _, "new", metadata}] = deliveries(result)
+    refute Map.has_key?(metadata, :resumed)
+  end
+
+  test "sender capacity accounts for full initial and resumed tags at the frame limit" do
+    tag = Value.binary(<<0::128>>)
+    context = ctx(max_frame_size: 512, max_data_frame_bytes: 512)
+
+    limits =
+      for tags <- [nil, [tag]] do
+        {_, _, broker, sender} = resume_pair(tags, tags)
+        {broker, _} = SessionEngine.step(broker, {:peer, peer_flow(0, 1, 100), <<>>}, context)
+
+        broker = %{
+          broker
+          | options: %{broker.options | max_fragments: 1},
+            next_delivery_id: 0xFFFF_FFFF
+        }
+
+        %{messages: 1, bytes: bytes} = SessionEngine.send_capacity(broker, sender, context)
+        body = :binary.copy("a", bytes)
+        send = {:send, sender, body, [delivery_tag: tag]}
+        {_, effects} = SessionEngine.step(broker, {:command, :send, send}, context)
+        assert [{_, pdu, ^body}] = data_emits(effects)
+        assert pdu.delivery_id == Value.uint(0xFFFF_FFFF)
+        assert {:ok, encoded} = Performative.encode(%{pdu | more: Value.boolean(true)})
+        assert byte_size(encoded) + bytes + 8 == 512
+        bytes
+      end
+
+    [fresh, resumed] = limits
+    assert resumed < fresh
+  end
+
+  test "a queued send timing out before credit does not consume the resume tag" do
+    tag = Value.binary("old")
+    {_, _, broker, sender} = resume_pair([tag], [tag])
+    command = {:send, sender, "payload", [delivery_tag: tag, timeout: 10]}
+
+    {broker, [{:deadline, key, token, 10}]} =
+      SessionEngine.step(broker, {:command, :send, command}, ctx())
+
+    {broker, events} = SessionEngine.step(broker, {:timeout, key, token}, ctx(now_ms: 10))
+    assert {:complete, :send, {:error, :timeout}} in events
+    assert broker.links_by_identity[sender].resume_tags == [tag]
+    {broker, _} = SessionEngine.step(broker, {:peer, peer_flow(0, 1, 100), <<>>}, ctx(now_ms: 10))
+    {_, sent} = SessionEngine.step(broker, {:command, :retry, command}, ctx(now_ms: 11))
+
+    assert [{_, %Transfer{resume: %Value{value: true}, delivery_tag: ^tag}, "payload"}] =
+             data_emits(sent)
+  end
+
+  test "durable Sources reject same-session suspension even with an empty map" do
+    {client, receiver, broker, sender} = resume_pair([], [], durable_terminus: true)
+
+    for {session, identity} <- [{client, receiver}, {broker, sender}] do
+      assert {^session, [{:complete, :hold, {:error, :suspend_not_admitted}}]} =
+               SessionEngine.step(session, {:command, :hold, {:suspend, identity}}, ctx())
+
+      peer = %Detach{handle: Value.uint(0), closed: Value.boolean(false)}
+      {session, effects} = SessionEngine.step(session, {:peer, peer, <<>>}, ctx())
+      assert [{_, %Detach{closed: %Value{value: true}}, <<>>}] = emits(effects)
+      assert {:link_event, {:detached, identity, :link_detached}} in effects
+      refute Map.has_key?(session.links_by_identity, identity)
+
+      assert {^session, [{:complete, :back, {:error, :recovery_not_admitted}}]} =
+               SessionEngine.step(session, {:command, :back, {:recover_link, identity}}, ctx())
+    end
+  end
+
+  test "a recovered receiver initializes credit from the new sender's delivery count" do
+    tag = Value.binary("old")
+    {client, receiver, request} = resume_request([tag], durable_terminus: true)
+
+    reply = %{
+      peer_attach(receiver, 9)
+      | source: request.source,
+        unsettled: request.unsettled,
+        initial_delivery_count: Value.uint(0xFFFF_FFFF)
+    }
+
+    {client, _} = SessionEngine.step(client, {:peer, wire_pdu(reply), <<>>}, ctx())
+
+    {client, events} =
+      SessionEngine.step(client, {:command, :demand, {:demand, receiver, 2, 2_097_152}}, ctx())
+
+    assert [{_, %Flow{delivery_count: %Value{value: 0xFFFF_FFFF}}, <<>>}] = emits(events)
+    first = %{transfer(9, 55, "old", false) | resume: Value.boolean(true)}
+    {client, events} = SessionEngine.step(client, {:peer, first, "payload"}, ctx())
+    assert [{:delivery, _, _, _, %{delivery_id: 55, resumed: true}}] = deliveries(events)
+    assert client.links_by_identity[receiver].delivery_count == 0
+    assert client.links_by_identity[receiver].credit == 1
+  end
+
+  test "durable Source requires exact negotiation, including on an initial Attach" do
+    {client, receiver, request} = resume_request(nil, durable_terminus: true)
+    assert request.source.durable == Value.uint(2)
+    assert is_nil(request.unsettled)
+
+    for durable <- [nil, Value.uint(0), Value.uint(1)] do
+      reply = %{peer_attach(receiver, 9) | source: %{request.source | durable: durable}}
+      {_, events} = SessionEngine.step(client, {:peer, wire_pdu(reply), <<>>}, ctx())
+      assert {:complete, :attach, {:error, :unsupported_link}} in events
+    end
+
+    {client, receiver, broker, sender} = resume_pair(nil, nil, durable_terminus: true)
+    assert client.links_by_identity[receiver].source.durable == Value.uint(2)
+    assert broker.links_by_identity[sender].source.durable == Value.uint(2)
+  end
+
+  test "resumes the shared tags by identity, then permits a fresh transfer before settlement" do
+    [a, b, c, lost] = Enum.map(~w(a b c lost), &Value.binary/1)
+
+    {client, receiver, broker, sender} =
+      resume_pair([a, lost, b, c], [b, c, a], durable_terminus: true)
+
+    assert client.links_by_identity[receiver].resume_tags == [a, b, c]
+    assert broker.links_by_identity[sender].resume_tags == [b, c, a]
+
+    {client, _} =
+      SessionEngine.step(client, {:command, :demand, {:demand, receiver, 4, 4_194_304}}, ctx())
+
+    {broker, _} = SessionEngine.step(broker, {:peer, peer_flow(0, 4, 100), <<>>}, ctx())
+    broker = %{broker | next_delivery_id: 0xFFFF_FFFE}
+    fresh = {:command, :fresh, {:send, sender, "fresh", [delivery_tag: Value.binary("fresh")]}}
+
+    {client, broker} =
+      Enum.reduce([{c, 0xFFFF_FFFE}, {b, 0xFFFF_FFFF}, {a, 0}], {client, broker}, fn {tag, id},
+                                                                                     {client,
+                                                                                      broker} ->
+        assert {^broker, [{:complete, :fresh, {:error, :send_not_admitted}}]} =
+                 SessionEngine.step(broker, fresh, ctx())
+
+        {_, error} =
+          SessionEngine.step(client, {:peer, transfer(0, id, "fresh", false), "new"}, ctx())
+
+        assert {:link_event, {:refused, receiver, :unsupported_transfer}} in error
+
+        assert %{messages: 1} = SessionEngine.send_capacity(broker, sender, ctx())
+
+        {broker, sent} =
+          SessionEngine.step(
+            broker,
+            {:command, id, {:send, sender, "old", [delivery_tag: tag]}},
+            ctx()
+          )
+
+        assert [{_, pdu, "old"}] = data_emits(sent)
+        assert pdu.delivery_id == Value.uint(id)
+        assert pdu.delivery_tag == tag
+        assert pdu.resume == Value.boolean(true)
+
+        {client, received} = SessionEngine.step(client, {:peer, wire_pdu(pdu), "old"}, ctx())
+
+        assert [
+                 {:delivery, ^receiver, _, "old",
+                  %{delivery_id: ^id, delivery_tag: ^tag, resumed: true}}
+               ] = deliveries(received)
+
+        {client, acknowledge_all(broker, sent)}
+      end)
+
+    assert client.links_by_identity[receiver].resume_tags == []
+    assert broker.links_by_identity[sender].resume_tags == []
+    {broker, sent} = SessionEngine.step(broker, fresh, ctx())
+    assert [{_, pdu, "fresh"}] = data_emits(sent)
+    assert pdu.delivery_id == Value.uint(1)
+    assert is_nil(pdu.resume)
+    assert map_size(broker.outgoing_by_id) == 4
+    {_, received} = SessionEngine.step(client, {:peer, wire_pdu(pdu), "fresh"}, ctx())
+    assert [{:delivery, ^receiver, _, "fresh", metadata}] = deliveries(received)
+    refute Map.has_key?(metadata, :resumed)
+  end
+
+  test "16 whole tags fit a minimum frame and cap credit and capacity until settlement" do
+    tags = for i <- 1..16, do: Value.binary(<<i::128>>)
+    options = [durable_terminus: true, max_message_bytes: 64]
+    context = ctx(max_frame_size: 512, max_data_frame_bytes: 512)
+    {client, receiver, broker, sender} = resume_pair(tags, tags, options, context)
+    demand = {:command, :demand, {:demand, receiver, 17, 17 * 64}}
+    {client, events} = SessionEngine.step(client, demand, context)
+    assert {:complete, :demand, {:ok, 16}} in events
+    assert client.incoming_reserved_slots == 16
+    assert client.incoming_reserved_bytes == 16 * 64
+
+    assert {^client, [{:complete, :demand, {:error, :demand_not_admitted}}]} =
+             SessionEngine.step(client, demand, context)
+
+    {broker, _} = SessionEngine.step(broker, {:peer, peer_flow(0, 17, 100), <<>>}, context)
+
+    {client, broker, token} =
+      Enum.reduce(tags, {client, broker, nil}, fn tag, {client, broker, _} ->
+        assert %{messages: 1} = SessionEngine.send_capacity(broker, sender, context)
+        send = {:send, sender, "body", [delivery_tag: tag]}
+        {broker, events} = SessionEngine.step(broker, {:command, tag, send}, context)
+        assert [{_, pdu, "body"}] = data_emits(events)
+        {client, result} = SessionEngine.step(client, {:peer, wire_pdu(pdu), "body"}, context)
+        assert [{:delivery, ^receiver, token, "body", %{resumed: true}}] = deliveries(result)
+        {client, acknowledge_all(broker, events), token}
+      end)
+
+    assert broker.links_by_identity[sender].credit == 1
+    assert %{messages: 0} = SessionEngine.send_capacity(broker, sender, context)
+
+    assert {^broker, [{:complete, :extra, {:error, :send_not_admitted}}]} =
+             SessionEngine.step(broker, {:command, :extra, {:send, sender, "extra", []}}, context)
+
+    assert {^client, [{:complete, :demand, {:error, :demand_not_admitted}}]} =
+             SessionEngine.step(client, demand, context)
+
+    {client, sent} =
+      SessionEngine.step(
+        client,
+        {:command, :done, {:settle, token, %Outcome.Accepted{}}},
+        context
+      )
+
+    [{_, disposition, _}] = emits(sent)
+    {broker, _} = SessionEngine.step(broker, {:peer, disposition, <<>>}, context)
+    assert %{messages: 1} = SessionEngine.send_capacity(broker, sender, context)
+    {_, events} = SessionEngine.step(acknowledge_all(client, sent), demand, context)
+    assert {:complete, :demand, {:ok, 1}} in events
+  end
+
+  test "an oversized resume map fails local admission without emitting a partial map" do
+    {client, _} = active()
+    tags = for i <- 1..16, do: Value.binary(<<i::256>>)
+    options = [address: Value.string("q"), resume_timeout: 30, resume_tags: tags]
+    command = {:attach, identity("recover", :receiver), options}
+
+    assert {^client, [{:complete, :attach, {:error, :attach_not_admitted}}]} =
+             SessionEngine.step(client, {:command, :attach, command}, ctx(max_frame_size: 512))
+  end
+
+  test "an expired shared tag resumes as one aborted transfer when credit arrives" do
+    [a, b] = tags = Enum.map(~w(a b), &Value.binary/1)
+    {client, receiver, broker, sender} = resume_pair(tags, tags, durable_terminus: true)
+    abort = {:abort_resume, sender, b}
+    unknown = {:abort_resume, sender, Value.binary("unknown")}
+
+    assert {^broker, [{:complete, :bad, {:error, :abort_not_admitted}}]} =
+             SessionEngine.step(broker, {:command, :bad, unknown}, ctx())
+
+    {waiting, events} = SessionEngine.step(broker, {:command, :expire, abort}, ctx())
+    assert emits(events) == []
+    assert waiting.links_by_identity[sender].resume_tags == tags
+
+    assert {^waiting, [{:complete, :duplicate, {:error, :abort_not_admitted}}]} =
+             SessionEngine.step(waiting, {:command, :duplicate, abort}, ctx())
+
+    {broker, events} = SessionEngine.step(waiting, {:peer, peer_flow(0, 2, 100), <<>>}, ctx())
+    assert [{_, pdu, <<>>}] = data_emits(events)
+    assert {:complete, :expire, {:ok, :aborted}} in events
+    assert pdu.delivery_tag == b and pdu.delivery_id == Value.uint(0)
+    assert pdu.aborted == Value.boolean(true) and pdu.resume == Value.boolean(true)
+    assert pdu.more == Value.boolean(false)
+    assert broker.links_by_identity[sender].credit == 1
+    assert broker.links_by_identity[sender].resume_tags == [a]
+    assert broker.outgoing_by_id == %{}
+    assert broker.operations == %{}
+    assert broker.outgoing_bytes == 0
+
+    assert {^broker, [{:complete, :stale, {:error, :abort_not_admitted}}]} =
+             SessionEngine.step(broker, {:command, :stale, abort}, ctx())
+
+    {client, _} =
+      SessionEngine.step(client, {:command, :demand, {:demand, receiver, 2, 2_097_152}}, ctx())
+
+    {client, effects} = SessionEngine.step(client, {:peer, wire_pdu(pdu), <<>>}, ctx())
+    assert {:link_event, {:resume_aborted, receiver, b}} in effects
+    assert deliveries(effects) == []
+    assert client.incoming_reserved_slots == 1
+    assert client.links_by_identity[receiver].resume_tags == [a]
+
+    {broker, sent} =
+      SessionEngine.step(
+        broker,
+        {:command, :old, {:send, sender, "body", [delivery_tag: a]}},
+        ctx()
+      )
+
+    assert [{_, pdu, "body"}] = data_emits(sent)
+    assert pdu.delivery_id == Value.uint(1)
+    assert pdu.resume == Value.boolean(true)
+    assert broker.links_by_identity[sender].resume_tags == []
+    {_, received} = SessionEngine.step(client, {:peer, wire_pdu(pdu), "body"}, ctx())
+    assert [{:delivery, _, _, "body", %{resumed: true, delivery_tag: ^a}}] = deliveries(received)
+  end
+
+  test "aborting an in-progress resume forgets exactly its tag" do
+    [a, b] = tags = Enum.map(~w(a b), &Value.binary/1)
+    {client, receiver, _, _} = resume_pair(tags, tags)
+
+    {client, _} =
+      SessionEngine.step(client, {:command, :demand, {:demand, receiver, 2, 2_097_152}}, ctx())
+
+    first = %{transfer(0, 6, "b", true) | resume: Value.boolean(true)}
+    {client, _} = SessionEngine.step(client, {:peer, first, "partial"}, ctx())
+    abort = %Transfer{handle: Value.uint(0), aborted: Value.boolean(true)}
+    {client, events} = SessionEngine.step(client, {:peer, abort, <<>>}, ctx())
+
+    assert [
+             {:link_event, {:resume_aborted, ^receiver, ^b}},
+             {:link_event, {:aborted, ^receiver, 6}} | _
+           ] = events
+
+    assert client.links_by_identity[receiver].resume_tags == [a]
+    assert client.incoming_reserved_slots == 1
+    assert client.incoming_bytes == 0
+  end
+
+  defp wire_pdu(pdu) do
+    {:ok, wire} = Performative.encode(pdu)
+    {:ok, decoded, <<>>} = Performative.decode(wire)
+    decoded
+  end
+
+  defp resume_request(tags, options \\ [], context \\ ctx()) do
+    {client, _} = active()
+    receiver = identity("recover", :receiver)
+    opts = [address: Value.string("q"), resume_timeout: 30, resume_tags: tags] ++ options
+
+    {client, result} =
+      SessionEngine.step(client, {:command, :attach, {:attach, receiver, opts}}, context)
+
+    [{_, request, _}] = emits(result)
+    {acknowledge_all(client, result), receiver, wire_pdu(request)}
+  end
+
+  defp resume_pair(ours, theirs, options \\ [], context \\ ctx()) do
+    {client, receiver, request} = resume_request(ours, options, context)
+    {broker, _} = active(peer_attach_policy: :defer)
+
+    {broker, [{:link_event, {:attach_requested, sender, token, _}} | _]} =
+      SessionEngine.step(broker, {:peer, request, <<>>}, context)
+
+    accept =
+      if is_nil(theirs),
+        do: {:accept_link, sender, token},
+        else: {:accept_link, sender, token, theirs}
+
+    {broker, result} = SessionEngine.step(broker, {:command, :accept, accept}, context)
+    [{_, reply, _}] = emits(result)
+    {client, effects} = SessionEngine.step(client, {:peer, wire_pdu(reply), <<>>}, context)
+    assert {:complete, :attach, {:ok, receiver}} in effects
+    {client, receiver, acknowledge_all(broker, result), sender}
   end
 
   defp acknowledge_all(state, effects),

@@ -380,6 +380,7 @@ defmodule GravitonMQ.MQTTClient.PersistenceMosquittoTest do
 
     File.write!(script, """
     alias GravitonMQ.MQTTClient, as: Client
+    {:ok, _} = Application.ensure_all_started(:telemetry)
     IO.puts("OS_PID=" <> System.pid())
     {:ok, client} = Client.start_link(host: "127.0.0.1", port: #{Proxy.port(proxy)},
       observer: self(), client_id: "independent-vm", tick_interval: 60_000,
@@ -474,7 +475,7 @@ defmodule GravitonMQ.MQTTClient.PersistenceMosquittoTest do
 
   defp beam!(script, arguments \\ []) do
     paths =
-      [GravitonMQ.Core, GravitonMQ.MQTT, GravitonMQ.MQTTClient, GravitonMQ.AMQP10]
+      [GravitonMQ.Core, GravitonMQ.MQTT, GravitonMQ.MQTTClient, GravitonMQ.AMQP10, :telemetry]
       |> Enum.flat_map(fn module ->
         ["-pa", Path.dirname(:code.which(module) |> List.to_string())]
       end)

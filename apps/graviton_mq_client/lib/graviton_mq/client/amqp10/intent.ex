@@ -3,8 +3,9 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
 
   # Pure, bounded record of the Sessions and Links the host successfully
   # declared (S3 owner Q1), and of the progress restoring them on a new
-  # Connection. No process and no clock. It stores identities and declaration
-  # options only: never message bytes, credit, deliveries or credentials.
+  # Connection. No process and no clock. An opt-in receiver additionally
+  # remembers its peer container and up to 16 copied delivery tags.
+  # No message bytes, delivery references, credit or credentials survive.
   # An entry is added only for a declaration the live Endpoint completed with
   # {:ok, _}, so it is bounded by the Endpoint's max_sessions x max_links.
 
@@ -13,13 +14,21 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
   def new, do: %__MODULE__{}
 
   def put_session(intent, sid, options),
-    do: put(intent, sid, %{options: options, status: :live, links: []})
+    do: put(intent, sid, %{options: options, status: :live, links: [], resume: %{}})
 
-  def put_link(intent, sid, identity, options) do
+  def put_link(intent, sid, identity, options, peer \\ nil) do
     case Map.fetch(intent.sessions, sid) do
       {:ok, session} ->
         links = List.keystore(session.links, identity, 0, {identity, options, :live})
-        put(intent, sid, %{session | links: links})
+
+        resume =
+          if Keyword.get(options, :resume_timeout) do
+            Map.put(session.resume, identity, %{peer: peer, tags: []})
+          else
+            Map.delete(session.resume, identity)
+          end
+
+        put(intent, sid, %{session | links: links, resume: resume})
 
       :error ->
         intent
@@ -31,10 +40,45 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
   def drop_link(intent, sid, identity) do
     case Map.fetch(intent.sessions, sid) do
       {:ok, session} ->
-        put(intent, sid, %{session | links: List.keydelete(session.links, identity, 0)})
+        put(intent, sid, %{
+          session
+          | links: List.keydelete(session.links, identity, 0),
+            resume: Map.delete(session.resume, identity)
+        })
 
       :error ->
         intent
+    end
+  end
+
+  def same_peer?(intent, {:link, sid, identity}, peer) do
+    case get_in(intent.sessions, [sid, :resume, identity]) do
+      nil -> true
+      %{peer: expected} -> expected != nil and peer == expected
+    end
+  end
+
+  def same_peer?(_intent, _key, _peer), do: true
+
+  # SessionEngine bounds each receiver's unsettled set. Replays retain
+  # their original position. Never keep a slice of a larger Transfer frame.
+  def put_tag(intent, sid, identity, tag) do
+    update_tags(intent, sid, identity, fn tags ->
+      if tag in tags, do: tags, else: tags ++ [%{tag | value: :binary.copy(tag.value)}]
+    end)
+  end
+
+  def drop_tag(intent, sid, identity, tag),
+    do: update_tags(intent, sid, identity, &List.delete(&1, tag))
+
+  def retain_tags(intent, sid, identity, overlap) do
+    update_tags(intent, sid, identity, fn tags -> Enum.filter(tags, &(&1 in overlap)) end)
+  end
+
+  defp update_tags(intent, sid, identity, fun) do
+    case get_in(intent.sessions, [sid, :resume, identity]) do
+      nil -> intent
+      %{tags: tags} -> put_in(intent.sessions[sid].resume[identity].tags, fun.(tags))
     end
   end
 
@@ -48,7 +92,7 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
   def restoring(intent) do
     Enum.reduce(intent.sessions, 0, fn {_sid, session}, total ->
       total + if(session.status == :pending, do: 1, else: 0) +
-        Enum.count(session.links, &match?({_, _, :pending}, &1))
+        Enum.count(session.links, &match?({_, _, status} when status != :live, &1))
     end)
   end
 
@@ -84,7 +128,8 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
         true
 
       {:ok, session} ->
-        identity != nil and match?({_, _, :pending}, List.keyfind(session.links, identity, 0))
+        identity != nil and
+          match?({_, _, status} when status != :live, List.keyfind(session.links, identity, 0))
 
       :error ->
         false
@@ -108,7 +153,7 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
   def interrupt(intent), do: %{intent | outstanding: max(intent.outstanding - 1, 0)}
 
   # Returns the reports `{key, result}` the shell sends as `{:restored, key, result}`.
-  def complete(intent, key, result) do
+  def complete(intent, key, result, credit \\ nil) do
     intent = interrupt(intent)
 
     case {key, result} do
@@ -144,18 +189,14 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
 
       {{:link, sid, identity}, {:ok, _}} ->
         intent =
-          case Map.fetch(intent.sessions, sid) do
-            {:ok, session} ->
-              links =
-                Enum.map(session.links, fn
-                  {^identity, options, _} -> {identity, options, :live}
-                  link -> link
-                end)
+          case {identity, credit} do
+            {{_, :receiver}, {_, _}} ->
+              mark_link(intent, sid, identity, :credit_pending, [
+                {{:credit, sid, identity}, credit}
+              ])
 
-              put(intent, sid, %{session | links: links})
-
-            :error ->
-              intent
+            _ ->
+              mark_link(intent, sid, identity, :live, [])
           end
 
         {%{intent | restored: intent.restored + 1}, [{key, result}]}
@@ -163,6 +204,23 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
       {{:link, sid, identity}, _failure} ->
         intent = drop_link(intent, sid, identity)
         {%{intent | failed: intent.failed + 1}, [{key, result}]}
+
+      {{:credit, sid, identity}, _} ->
+        # A failed grant leaves a valid attached receiver available for
+        # manual demand without silently retrying or duplicating its credit.
+        intent = mark_link(intent, sid, identity, :live, [])
+        counter = if match?({:ok, _}, result), do: :restored, else: :failed
+        {Map.update!(intent, counter, &(&1 + 1)), [{key, result}]}
+    end
+  end
+
+  defp mark_link(intent, sid, identity, status, work) do
+    with {:ok, session} <- Map.fetch(intent.sessions, sid),
+         {^identity, options, _} <- List.keyfind(session.links, identity, 0) do
+      links = List.keyreplace(session.links, identity, 0, {identity, options, status})
+      put(%{intent | queue: work ++ intent.queue}, sid, %{session | links: links})
+    else
+      _ -> intent
     end
   end
 
@@ -176,7 +234,22 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
   defp command(intent, {:link, sid, identity} = key) do
     with {:ok, session} <- Map.fetch(intent.sessions, sid),
          {^identity, options, :pending} <- List.keyfind(session.links, identity, 0) do
+      options =
+        case Map.fetch(session.resume, identity) do
+          {:ok, %{tags: tags}} -> Keyword.put(options, :resume_tags, tags)
+          :error -> options
+        end
+
       [{key, {:session, sid, {:attach, identity, options}}}]
+    else
+      _ -> []
+    end
+  end
+
+  defp command(intent, {{:credit, sid, identity} = key, {slots, bytes}}) do
+    with {:ok, session} <- Map.fetch(intent.sessions, sid),
+         {^identity, _, :credit_pending} <- List.keyfind(session.links, identity, 0) do
+      [{key, {:session, sid, {:demand, identity, slots, bytes}}}]
     else
       _ -> []
     end

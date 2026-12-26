@@ -15,8 +15,8 @@ defmodule GravitonMQ.AMQP10Client do
   AMQP. Failures disconnect with `{:sasl, :auth | :sys | :sys_perm | :sys_temp
   | {:unknown, code}}`, `:sasl_not_offered`, `:sasl_mechanism_not_offered`,
   `:sasl_protocol_error`, `:sasl_timeout` or `:invalid_sasl_credentials`.
-  The profile uses non-dynamic volatile termini,
-  format-zero messages, unsettled senders and receiver-first settlement.
+  The profile uses non-dynamic termini (volatile by default), format-zero
+  messages, unsettled senders and receiver-first settlement.
   TCP and verified TLS are available.
 
   `reconnect: [max_attempts: 0..100 (default 0), delay: 1..60_000 (250),
@@ -33,12 +33,19 @@ defmodule GravitonMQ.AMQP10Client do
   Session/Link the host had successfully declared, then
   `{:restore_complete, %{restored: n, failed: m}}`. Between connections
   commands return `{:error, :disconnected}`; commands on an item still being
-  restored return `{:error, :restoring}`. Nothing is resumed: in-flight
-  operations already completed with `{:unknown, _}` or `{:error, _}` at loss
-  and are never replayed; old delivery references return
-  `{:error, :stale_delivery}`; receiver credit must be granted again with
-  `request/5`. Resending an `{:unknown, _}` publication may duplicate it
-  (at-least-once).
+  restored return `{:error, :restoring}`. In-flight operations complete
+  with `{:unknown, _}` or `{:error, _}` at loss and are never replayed.
+  Old delivery references return `{:error, :stale_delivery}`. Resending
+  an `{:unknown, _}` publication may duplicate it (at-least-once).
+
+  After reconnect use `request/5` for fresh credit by default. The optional
+  `reconnect_credit: {slots, bytes}` submits one request for each successfully
+  restored receiver. Its separate `{:restored, {:credit, sid, link}, result}`
+  counts in the restoration totals. A refused grant leaves the receiver
+  attached. Initial attachments and same-Session reattachments after
+  `suspend/3` always require manual credit. Unused credit never carries
+  over to a new Connection. Receiver delivery recovery is opt-in via
+  `attach/5` and requires a running client process with reconnect enabled.
 
   Commands return local admission `{:ok, reference}`. The caller then receives
   `{:graviton_mq, client, {:operation, reference, result}}`. Publication completes
@@ -49,8 +56,8 @@ defmodule GravitonMQ.AMQP10Client do
 
   The observer receives connection/session/link events and
   `{:delivery, reference, session_id, link_identity, encoded_message, metadata}`
-  in the same `{:graviton_mq, client, event}` envelope. Credit is granted only
-  by `request/5`, bounded by both slots and worst-case message bytes. Settle
+  in the same `{:graviton_mq, client, event}` envelope. Credit is bounded
+  by both slots and worst-case message bytes. Settle
   each delivery explicitly. The observer's death closes the owned transport.
   Installing or starting this library does not start a broker.
   """
@@ -83,6 +90,24 @@ defmodule GravitonMQ.AMQP10Client do
   def open_session(client, identity, options \\ []),
     do: command(client, {:open_session, identity, options})
 
+  @doc """
+  Attach a named Link. Set `:address` to the AMQP string for the node.
+
+  A receiver may set `:resume_timeout` to 1..300 seconds to request a
+  resumable Source with expiry policy `link-detach`. Add `durable_terminus: true`
+  to request `unsettled-state` durability on that Source. A resumable Link
+  allows up to 16 unsettled deliveries subject to Session credit and byte
+  limits. It does not support `suspend/3`. The complete recovery Attach must
+  fit the peer's maximum frame size or restoration fails.
+
+  On reconnect the client sends a complete unsettled map to the original
+  remote container only. The client retains tags in memory until settlement,
+  abort or reconciliation, so even a durable Source requires the original
+  client process to remain alive. Each resumed delivery has a fresh delivery
+  reference and `metadata.resumed == true`. Settle it explicitly.
+  A changed container fails restoration with `:remote_container_changed`.
+  A peer that cannot recover the Link must be handled by the caller.
+  """
   def attach(client, session, name, role, options \\ [])
 
   def attach(client, session, name, role, options)
@@ -90,6 +115,17 @@ defmodule GravitonMQ.AMQP10Client do
       do: command(client, {:session, session, {:attach, {Value.string(name), role}, options}})
 
   def attach(_client, _session, _name, _role, _options), do: {:error, :invalid_link_identity}
+
+  @doc """
+  Recover a suspended Link by name and direction on the same Session.
+  The partner must supply the missing terminus for the original address.
+  A recovered receiver needs fresh credit.
+  """
+  def recover_link(client, session, name, role)
+      when is_binary(name) and role in [:sender, :receiver],
+      do: command(client, {:session, session, {:recover_link, {Value.string(name), role}}})
+
+  def recover_link(_client, _session, _name, _role), do: {:error, :invalid_link_identity}
 
   @doc "Send authoritative, already encoded format-zero message bytes."
   def send_message(client, session, link_identity, encoded_message, options \\ []),
@@ -100,6 +136,10 @@ defmodule GravitonMQ.AMQP10Client do
 
   def settle(client, reference, outcome),
     do: GenServer.call(client, {:settle_delivery, reference, outcome})
+
+  @doc "Suspend a quiescent Link on this Session. Reattach it with attach/5 before granting fresh credit."
+  def suspend(client, session, link_identity),
+    do: command(client, {:session, session, {:suspend, link_identity}})
 
   def detach(client, session, link_identity),
     do: command(client, {:session, session, {:detach, link_identity}})

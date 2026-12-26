@@ -32,6 +32,44 @@ defmodule GravitonMQ.AMQP10.PersistenceProtonTest do
     assert queue(empty).messages == 0
   end
 
+  test "a complete record with a failed sync leaves the wire outcome unknown", context do
+    alias GravitonMQ.AMQP10Client, as: Client
+    alias GravitonMQ.AMQP10.{Codec.Message, Value}
+    control = :ets.new(:armed_sync, [:public])
+
+    fault = fn
+      :wal_sync, _ -> if :ets.take(control, :armed) == [], do: :ok, else: {:error, :eio}
+      _, _ -> :ok
+    end
+
+    {broker, id} = broker!(options(context, fault_injector: fault))
+    {:ok, %{listeners: [%{port: port}]}} = GravitonMQ.amqp10_status(broker)
+
+    client =
+      start_supervised!({Client, host: {127, 0, 0, 1}, port: port, container_id: "uncertain"})
+
+    assert_receive {:graviton_mq, ^client, {:connected, _}}, 2_000
+    {:ok, opening} = Client.open_session(client, 0)
+    assert_receive {:graviton_mq, ^client, {:operation, ^opening, {:ok, 0}}}, 2_000
+    {:ok, attaching} = Client.attach(client, 0, "send", :sender, address: Value.string("orders"))
+    assert_receive {:graviton_mq, ^client, {:operation, ^attaching, {:ok, link}}}, 2_000
+
+    {:ok, body} =
+      Message.encode_sections([
+        {:header, Value.list([Value.boolean(true)])},
+        {:data, Value.binary("sync-failed")}
+      ])
+
+    :ets.insert(control, {:armed, true})
+    {:ok, sending} = Client.send_message(client, 0, link, body)
+    assert_receive {:graviton_mq, ^client, {:operation, ^sending, result}}, 5_000
+    assert {:unknown, _} = result
+    assert queue(broker).storage == :failed
+    :ok = stop_supervised(id)
+    {restored, _} = broker!(options(context))
+    assert queue(restored).messages == 1
+  end
+
   test "failed synchronization closes publication without Proton Accepted", context do
     control = :ets.new(:amqp_sync_fault, [:public])
 

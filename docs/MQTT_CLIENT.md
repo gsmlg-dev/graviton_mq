@@ -1,15 +1,27 @@
-# Independent MQTT5 client
+# Independent MQTT client
 
 G1 implementation: `graviton_mq_client`, using the pure
 `GravitonMQ.MQTT.Client` machine and shared packet codecs. This is an outgoing
 network role. It neither installs nor starts a broker, listener, queue, or
 broker storage application. G5 adds QoS2 with independent Mosquitto qualification;
 G6 adds opt-in client-owned local recovery below. The AMQP client has separate
-G3 evidence. MQTT3.1.1 runtime remains unsupported.
+G3 evidence.
+
+## Protocol version
+
+The default is `:v5`. Set `version: :v3_1_1` with a nonempty `:client_id`
+for protocol level 4. In that profile `:clean_start` is the Clean Session
+flag. Set it to false for a persistent Session. A password requires a
+username. Omit MQTT 5 properties, alias limits, subscription options beyond
+QoS, `:session_expiry_interval` and `:receive_maximum`. The client maps a
+successful identifier-only UNSUBACK to one success for its single filter.
+Level 4 checkpoints include a `:wire_version` marker. Existing unmarked
+checkpoints remain level 5. Restoring with a different version fails.
 
 ## Installation and host supervision
 
-The client package depends only on core and the pure AMQP/MQTT libraries.
+The client package uses the pure AMQP/MQTT libraries, core, network
+dependencies and Telemetry. It has no dependency on the broker.
 Source/package versions must be selected independently of these examples;
 this Goal does not publish packages.
 
@@ -43,6 +55,36 @@ TCP is available with `transport: :tcp` and an explicit port. TLS verifies
 the trust chain and DNS/IP identity. A supplied `server_name_indication`
 selects the intended peer identity; without one, tuple IP addresses are
 verified against IP SANs. No failed TLS handshake falls back to TCP.
+
+## Optional WebSocket transport
+
+A host that needs MQTT over HTTP/1.1 WebSocket can add and start
+`{:http_web_socket, "== 1.0.0-rc.17"}` in its own application. This
+release uses the same `ex_ssl` version as the client. TCP and TLS do not
+load the optional WebSocket driver. Selecting `:ws` or `:wss` without
+the driver and its supervisor returns `{:error, :http_web_socket_unavailable}`.
+
+Use `transport: :ws` (default port 80) or `transport: :wss` (default port
+443). `websocket_path` defaults to `"/mqtt"` and accepts an absolute ASCII
+path up to 2,048 bytes without a query or fragment. Supply a host name or
+IP address separately through `:host`. WSS uses peer verification and the
+host's `:tls_options`, including private CA trust. Authentication data
+belongs in MQTT CONNECT. The client sends CONNECT only after the peer
+selects the case-sensitive `mqtt` subprotocol.
+
+Outgoing MQTT packets use binary frames. The client waits for a local
+write completion before signaling a send to its protocol machine. Incoming
+binary messages feed the same packet stream as TCP, so a message can contain
+multiple packets or part of one. Text data closes the connection. The
+`:max_packet_size` setting also bounds each reassembled WebSocket message.
+Receive events use acknowledged delivery with at most 16 pending events and
+a byte budget of twice that limit plus 14 bytes. An oversized aggregate can
+therefore close the connection even when its individual packets would fit.
+
+The optional peer tests in `mqtt_websocket_test.exs` require the driver on
+the test code path and its application started. They exercise a loopback
+HTTP/1.1 peer over TCP and TLS 1.3, including subprotocol selection, a failed
+trust check, masked client frames and MQTT packet boundaries.
 
 ## Operations and completion
 
@@ -123,7 +165,10 @@ no socket or timer while `status/1` keeps working (`mqtt_client_test.exs`).
 
 Only a live local session plus a successful CONNACK Session Present permits
 inflight QoS1/2 PUBLISH retransmission, with the original Packet ID and DUP.
-After positive PUBREC, QoS2 resumes PUBREL with that ID, without replaying
+For inbound QoS2 an acknowledged delivery survives reconnect without an
+unsolicited PUBREC. A duplicate PUBLISH repeats PUBREC without another
+host delivery. PUBREL proceeds directly to PUBCOMP. For outbound QoS2,
+after positive PUBREC the client resumes PUBREL with that ID, without replaying
 PUBLISH. Send/receive quotas reset at each connection; PUBREC does not free
 PUBLISH quota, while PUBCOMP or negative PUBREC does. Retries
 respect newly negotiated limits. If the remote session was lost, pending
@@ -167,7 +212,10 @@ Configure a nonempty stable `:client_id` and
 The parent directory must exist. The client package owns this Linux adapter;
 it installs no broker storage/runtime/composition application. A shared
 inode/device lock excludes aliases, other clients, broker WALs and independent
-BEAMs from the same directory. Use distinct directories per owner.
+BEAMs from the same directory. Use distinct directories per owner. The
+[Linux build and migration guide](qualification/2026-12-26-linux-locks.md)
+describes the native compiler, default dual lock and transition from
+previous releases.
 
 Versioned checksummed checkpoints retain subscriptions, inflight QoS1/2 packet
 IDs and phases, incoming ownership, stable operation IDs, deadlines and a bounded

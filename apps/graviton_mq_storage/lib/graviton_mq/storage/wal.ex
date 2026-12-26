@@ -3,16 +3,31 @@ defmodule GravitonMQ.Storage.WAL do
   Serialized local-Linux write-ahead log with explicit durability boundaries.
 
   `start_link/1` requires an absolute `:path` with an existing parent and a
-  stable binary `:stream_id`. It creates only the leaf directory. A kernel
-  abstract Unix socket locks that directory's device/inode across BEAMs and
-  path aliases until the owner dies. Other filesystem/platform profiles are
-  unsupported. Do not rename or replace files in an open WAL directory.
+  stable binary `:stream_id`. It creates only the leaf directory. Linux flock
+  excludes other owners across BEAMs and path aliases until the owner dies.
+  By default the owner also holds the legacy abstract Unix socket. Set
+  `GRAVITON_MQ_LINUX_LOCK=flock` only after retiring all socket-only writers.
+  Do not rename or replace an open directory or its files.
 
   `:mode` selects `:events` (the default Core.Storage implementation) or
   `:opaque` (binary type/payload records). APIs cannot cross modes. Positions
   start at one, are inclusive and ordered within their stream only. Append
   preserves order but does not establish durability or atomicity for a batch.
   A complete unacknowledged prefix may survive a crash.
+
+  `commit/2` and `commit_records/2` combine append and sync. Calls already in
+  the mailbox can share a checkpoint, up to 64 requests, 1,024 records and
+  64 MiB per group. No batching timeout is added. Each caller receives its own
+  inclusive final position only after the shared directory synchronization.
+  A failed write or barrier fails all waiting calls. A validation or capacity
+  rejection writes nothing for that call and does not poison the owner.
+  Other commands, including close and compaction, first drain pending commits.
+  Ordinary append-only calls remain unsynchronized until a later boundary.
+
+  The optional `:on_event` observer takes an operation (:append, :sync or
+  :compact), numeric measurements (duration in native units, bytes, records,
+  requests) and bounded metadata (mode, status). It runs on the owner, must
+  return promptly and must never call back into this WAL.
 
   Synchronization flushes the WAL, writes and flushes a checksummed checkpoint,
   replaces it atomically and synchronizes its directory. Any failed/unknown
@@ -52,15 +67,33 @@ defmodule GravitonMQ.Storage.WAL do
   use GenServer
   @behaviour GravitonMQ.Core.Storage
 
-  alias GravitonMQ.Core.CommitRef
+  alias GravitonMQ.Core.{CommitRef, DirectoryLock}
   alias GravitonMQ.Storage.WAL.Codec
 
   @max_record 67_108_864
   @max_counter 18_446_744_073_709_551_615
-  @options [:path, :stream_id, :mode, :max_record_bytes, :max_log_bytes, :fault_injector]
+  @max_requests 64
+  @max_records 1024
+  @options [
+    :path,
+    :stream_id,
+    :mode,
+    :max_record_bytes,
+    :max_log_bytes,
+    :fault_injector,
+    :on_event
+  ]
 
   def start_link(options), do: GenServer.start_link(__MODULE__, options)
-  def close(owner), do: GenServer.stop(owner, :normal, :infinity)
+  def close(owner), do: GenServer.call(owner, :close, :infinity)
+
+  @doc "Append event records and wait for their shared durability boundary."
+  def commit(owner, events), do: GenServer.call(owner, {:commit, :events, events}, :infinity)
+
+  @doc "Append opaque records and wait for their shared durability boundary."
+  def commit_records(owner, records),
+    do: GenServer.call(owner, {:commit, :opaque, records}, :infinity)
+
   @impl GravitonMQ.Core.Storage
   def append(owner, events), do: GenServer.call(owner, {:append, :events, events}, :infinity)
 
@@ -98,7 +131,7 @@ defmodule GravitonMQ.Storage.WAL do
           {:ok, state}
 
         {:error, reason} ->
-          :socket.close(lock)
+          DirectoryLock.close(lock)
           {:stop, reason}
       end
     else
@@ -107,8 +140,37 @@ defmodule GravitonMQ.Storage.WAL do
   end
 
   @impl GenServer
+  def handle_call(:close, _from, state),
+    do: {:stop, :normal, :ok, flush_group(state)}
+
   def handle_call(_request, _from, %{poison: reason} = state) when not is_nil(reason),
     do: {:reply, {:error, {:poisoned, reason}}, state}
+
+  def handle_call({:commit, mode, _items}, _from, %{mode: actual} = state) when mode != actual,
+    do: {:reply, {:error, :stream_mode}, state}
+
+  def handle_call({:commit, _mode, items}, from, state) do
+    with {:ok, size, count} <- measure_batch(items, state),
+         :ok <- capacity(size, count, state) do
+      case make_room(state, size, count) do
+        %{poison: nil} = state ->
+          case append_batch(items, size, count, state) do
+            {:ok, state} -> {:noreply, enqueue(state, from, size, count)}
+            {:error, reason} -> {:reply, {:error, reason}, reject_group(state, reason)}
+          end
+
+        state ->
+          {:reply, {:error, {:poisoned, state.poison}}, state}
+      end
+    else
+      {:error, reason} -> {:reply, {:error, reason}, state}
+    end
+  end
+
+  # Keep non-grouped operations in mailbox order, including reads and
+  # compaction. Re-dispatch through the poison guard if the flush failed.
+  def handle_call(request, from, %{group: group} = state) when not is_nil(group),
+    do: handle_call(request, from, flush_group(state))
 
   def handle_call({:append, mode, _items}, _from, %{mode: actual} = state) when mode != actual,
     do: {:reply, {:error, :stream_mode}, state}
@@ -116,7 +178,7 @@ defmodule GravitonMQ.Storage.WAL do
   def handle_call({:append, _mode, items}, _from, state) do
     with {:ok, size, count} <- measure_batch(items, state),
          :ok <- capacity(size, count, state) do
-      case write_batch(items, state, :append_write) do
+      case append_batch(items, size, count, state) do
         {:ok, state} -> {:reply, {:ok, reference(state, state.position)}, state}
         {:error, reason} -> {:reply, {:error, reason}, %{state | poison: reason}}
       end
@@ -126,13 +188,18 @@ defmodule GravitonMQ.Storage.WAL do
   end
 
   def handle_call({:sync, ref}, _from, state) do
-    if valid_reference?(ref, state) and ref.position > 0 do
-      case synchronize(state) do
-        {:ok, state} -> {:reply, {:ok, reference(state, state.durable)}, state}
-        {:error, reason} -> {:reply, {:error, reason}, %{state | poison: reason}}
-      end
-    else
-      {:reply, {:error, :invalid_reference}, state}
+    cond do
+      not valid_reference?(ref, state) or ref.position == 0 ->
+        {:reply, {:error, :invalid_reference}, state}
+
+      state.position == state.durable ->
+        {:reply, {:ok, reference(state, state.durable)}, state}
+
+      true ->
+        case synchronize(state, 1) do
+          {:ok, state} -> {:reply, {:ok, reference(state, state.durable)}, state}
+          {:error, reason} -> {:reply, {:error, reason}, %{state | poison: reason}}
+        end
     end
   end
 
@@ -152,7 +219,12 @@ defmodule GravitonMQ.Storage.WAL do
   def handle_call({:compact, _mode, items}, _from, state) do
     with :ok <- compactable(state),
          {:ok, base_end} <- measure_base(items, state) do
-      case compact(items, base_end, state) do
+      result =
+        observe(state, :compact, base_end, length(items), 1, fn ->
+          compact(items, base_end, state)
+        end)
+
+      case result do
         {:ok, state} -> {:reply, {:ok, reference(state, state.durable)}, state}
         {:error, reason} -> {:reply, {:error, reason}, %{state | poison: reason}}
       end
@@ -178,9 +250,77 @@ defmodule GravitonMQ.Storage.WAL do
   end
 
   @impl GenServer
+  def handle_info({:flush_group, marker}, %{group: %{marker: marker}} = state),
+    do: {:noreply, flush_group(state)}
+
+  # A full group or another command may already have forced this barrier.
+  def handle_info(_message, state), do: {:noreply, state}
+
+  defp make_room(%{group: nil} = state, _size, _count), do: state
+
+  defp make_room(%{group: group} = state, size, count) do
+    if group.bytes + size > @max_record or group.records + count > @max_records,
+      do: flush_group(state),
+      else: state
+  end
+
+  defp append_batch(items, size, count, state) do
+    observe(state, :append, size, count, 1, fn -> write_batch(items, state, :append_write) end)
+  end
+
+  defp enqueue(state, from, size, count) do
+    group = state.group || new_group()
+
+    group = %{
+      group
+      | requests: group.requests + 1,
+        bytes: group.bytes + size,
+        records: group.records + count,
+        waiters: [{from, state.position} | group.waiters]
+    }
+
+    state = %{state | group: group}
+
+    if group.requests == @max_requests or group.bytes == @max_record or
+         group.records == @max_records,
+       do: flush_group(state),
+       else: state
+  end
+
+  defp new_group do
+    marker = make_ref()
+    send(self(), {:flush_group, marker})
+    %{marker: marker, requests: 0, bytes: 0, records: 0, waiters: []}
+  end
+
+  defp flush_group(%{group: nil} = state), do: state
+
+  defp flush_group(state) do
+    case synchronize(state, state.group.requests) do
+      {:ok, state} ->
+        for {from, position} <- Enum.reverse(state.group.waiters) do
+          GenServer.reply(from, {:ok, reference(state, position)})
+        end
+
+        %{state | group: nil}
+
+      {:error, reason} ->
+        reject_group(state, reason)
+    end
+  end
+
+  defp reject_group(state, reason) do
+    if state.group do
+      for {from, _} <- state.group.waiters, do: GenServer.reply(from, {:error, reason})
+    end
+
+    %{state | group: nil, poison: reason}
+  end
+
+  @impl GenServer
   def terminate(_reason, state) do
     if Map.has_key?(state, :file), do: :file.close(state.file)
-    if Map.has_key?(state, :lock), do: :socket.close(state.lock)
+    if Map.has_key?(state, :lock), do: DirectoryLock.close(state.lock)
     :ok
   end
 
@@ -198,12 +338,14 @@ defmodule GravitonMQ.Storage.WAL do
       record = Keyword.get(opts, :max_record_bytes, 1_048_576)
       log = Keyword.get(opts, :max_log_bytes, 1_073_741_824)
       fault = Keyword.get(opts, :fault_injector)
+      observer = Keyword.get(opts, :on_event)
 
       if is_binary(path) and Path.type(path) == :absolute and is_binary(stream) and
            byte_size(stream) in 1..1024 and mode in [:events, :opaque] and
            is_integer(record) and record in 64..@max_record and is_integer(log) and
            log >= record and log >= byte_size(stream) + 12 and log <= 9_223_372_036_854_775_807 and
-           (is_nil(fault) or is_function(fault, 2)) do
+           (is_nil(fault) or is_function(fault, 2)) and
+           (is_nil(observer) or is_function(observer, 3)) do
         {:ok,
          %{
            path: path,
@@ -212,6 +354,8 @@ defmodule GravitonMQ.Storage.WAL do
            max_record: record,
            max_log: log,
            fault: fault,
+           on_event: observer,
+           group: nil,
            position: 0,
            offset: 0,
            generation: 0,
@@ -253,22 +397,9 @@ defmodule GravitonMQ.Storage.WAL do
   end
 
   defp lock(path) do
-    with {:ok, info} <- File.stat(path),
-         {:ok, socket} <- :socket.open(:local, :stream, :default) do
-      address =
-        <<0, "graviton-wal-v1:", Integer.to_string(info.major_device)::binary, ":",
-          Integer.to_string(info.minor_device)::binary, ":",
-          Integer.to_string(info.inode)::binary>>
-
-      case :socket.bind(socket, %{family: :local, path: address}) do
-        :ok ->
-          {:ok, socket}
-
-        {:error, reason} ->
-          :socket.close(socket)
-          if reason == :eaddrinuse, do: {:error, :already_open}, else: {:error, {:lock, reason}}
-      end
-    else
+    case DirectoryLock.acquire(path) do
+      {:ok, _} = result -> result
+      {:error, :locked} -> {:error, :already_open}
       {:error, reason} -> {:error, {:lock, reason}}
     end
   end
@@ -553,7 +684,7 @@ defmodule GravitonMQ.Storage.WAL do
   defp measure_batch([], _state, _size, 0), do: {:error, :empty_batch}
   defp measure_batch([], _state, size, count), do: {:ok, size, count}
 
-  defp measure_batch([head | tail], state, size, count) when count < 1024 do
+  defp measure_batch([head | tail], state, size, count) when count < @max_records do
     with {:ok, bytes} <- Codec.measure(head, state.mode, state.max_record),
          true <- size + bytes <= @max_record do
       measure_batch(tail, state, size + bytes, count + 1)
@@ -698,7 +829,42 @@ defmodule GravitonMQ.Storage.WAL do
     end
   end
 
-  defp synchronize(state) do
+  defp synchronize(state, requests \\ 0) do
+    bytes = max(0, state.offset - state.durable_offset)
+    records = max(0, state.position - state.durable)
+    observe(state, :sync, bytes, records, requests, fn -> sync_files(state) end)
+  end
+
+  defp observe(%{on_event: nil}, _, _, _, _, fun), do: fun.()
+
+  defp observe(state, operation, bytes, records, requests, fun) do
+    started = System.monotonic_time()
+    result = fun.()
+
+    measurements = %{
+      duration: System.monotonic_time() - started,
+      bytes: bytes,
+      records: records,
+      requests: requests
+    }
+
+    status =
+      case result do
+        {:ok, _} -> :ok
+        {:error, {:unknown_outcome, _, _}} -> :unknown_outcome
+        {:error, _} -> :error
+      end
+
+    try do
+      state.on_event.(operation, measurements, %{mode: state.mode, status: status})
+    catch
+      _, _ -> :ok
+    end
+
+    result
+  end
+
+  defp sync_files(state) do
     bytes =
       Codec.checkpoint(state.stream, state.mode, state.generation, state.position, state.offset)
 

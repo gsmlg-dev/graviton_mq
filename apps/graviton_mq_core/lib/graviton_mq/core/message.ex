@@ -22,6 +22,7 @@ defmodule GravitonMQ.Core.Message do
   defmodule Index do
     @moduledoc """
     Parsed protocol-neutral fields needed by broker policy and management.
+    `expires_at` is an inclusive signed Unix millisecond deadline, or nil.
     """
 
     defstruct routing: %{},

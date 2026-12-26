@@ -7,6 +7,7 @@ defmodule GravitonMQ.MQTTBroker.FeatureTest do
     Connack,
     Connect,
     Disconnect,
+    Pingresp,
     Puback,
     Pubcomp,
     Publish,
@@ -121,6 +122,30 @@ defmodule GravitonMQ.MQTTBroker.FeatureTest do
       attempts == 0 -> false
       true -> Process.sleep(20) && eventually(fun, attempts - 1)
     end
+  end
+
+  test "a burst of subscriber ACKs spanning the window completes before the next command" do
+    {instance, port} = broker(max_inflight: 128, max_writer_packets: 128)
+    {sub, _} = connect(port, "ack-burst")
+    subscribe(sub, [{"burst", 1}])
+
+    for n <- 1..70 do
+      {:ok, ref} = GravitonMQ.publish(instance, "burst", <<n>>, qos: 1)
+      assert_receive {:graviton_mq, _, {:operation, ^ref, {:ok, :accepted_in_memory}}}, 1_000
+    end
+
+    deliveries = recv(sub, 70)
+    assert Enum.map(deliveries, & &1.payload) == for(n <- 1..70, do: <<n>>)
+
+    acks =
+      for %Publish{packet_id: id, qos: 1} <- deliveries do
+        {:ok, bytes} = Packet.encode(%Puback{packet_id: id})
+        bytes
+      end
+
+    assert :ok = :gen_tcp.send(sub, [acks, <<0xC0, 0>>])
+    assert [%Pingresp{}] = recv(sub, 1)
+    assert status(instance).pending_deliveries == 0
   end
 
   describe "CONNACK capabilities" do

@@ -130,9 +130,9 @@ defmodule GravitonMQ.Runtime.HellHandoff do
       recbuf: 32_768,
       send_timeout: settings.send_timeout,
       send_timeout_close: true,
-      # Hell defaults nodelay to true; false preserves the pre-Hell
-      # listener behaviour. Changing it is a separate decision.
-      nodelay: false
+      # A small disposition must not wait for a delayed ACK of the preceding
+      # FLOW. Apply the same policy to the TCP carrier of a TLS listener.
+      nodelay: true
     ]
 
     case listener.transport do

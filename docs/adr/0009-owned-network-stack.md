@@ -48,7 +48,12 @@ They are the first third-party dependencies and are pinned exactly:
 and telemetry 1.4.2 transitively); `graviton_mq_client` declares
 `{:ex_ssl, "== 1.0.0-rc.17"}`. The umbrella now has a `mix.lock`. The
 Ranch/Bandit/Phoenix/Ra/Khepri exclusion is unchanged for everything else.
-Dependency policy tests pin this exact external set.
+Dependency policy tests pin this external set.
+
+The 2026-12-26 working tree adds `:telemetry` as a direct dependency of the
+runtime and client, using the existing locked version. Optional WebSocket
+hosts provide their own `:http_web_socket` or `:gaoxy_http` installation.
+The default network stack and pure applications need neither driver.
 
 S1 is split:
 
@@ -168,7 +173,8 @@ Operational budgets and limits (detailed in the `HellHandoff` source comment):
   supervisor. The connection spec is published in a listener-owned
   `:protected` ETS table with allowlisted keys only; handlers accepted before
   wiring wait for it.
-- `nodelay: false` preserves the pre-Hell `:gen_tcp` behaviour.
+- `nodelay: true` on accepted connections prevents short protocol responses
+  (for example AMQP dispositions) waiting for a delayed TCP acknowledgement.
 - Known limits: ordering of the handler's `{:accepted, raw}` before the port's
   first `{:tcp, …}` is not formally guaranteed by Erlang (two senders),
   although locally it is practically safe; a `:kill`ed handler skips its

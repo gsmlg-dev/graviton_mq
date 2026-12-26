@@ -3,8 +3,8 @@ defmodule GravitonMQ.Runtime.MQTT.Persistence do
   # Every committed change appends a full broker snapshot and recovery uses only
   # the latest one. Once the log passes half its limit (and has at least doubled
   # since the last compaction), it is compacted to the latest committed
-  # snapshot. An append rejected by the log limit compacts and retries once;
-  # if the snapshot still does not fit, the commit fails explicitly.
+  # snapshot. When old + new exceed the log limit, the new snapshot itself
+  # becomes the base of a fresh generation using WAL's atomic checkpoint switch.
   alias GravitonMQ.Core.{CheckpointCodec, CommitRef}
   alias GravitonMQ.MQTT.Broker.Checkpoint
   alias GravitonMQ.Storage.WAL
@@ -20,6 +20,7 @@ defmodule GravitonMQ.Runtime.MQTT.Persistence do
       mode: :opaque,
       max_record_bytes: config.max_snapshot_bytes + 64,
       max_log_bytes: config.max_log_bytes,
+      on_event: &GravitonMQ.Runtime.Telemetry.wal/3,
       fault_injector: config.fault_injector
     ]
 
@@ -46,7 +47,14 @@ defmodule GravitonMQ.Runtime.MQTT.Persistence do
              _reference, _type, _bytes, _previous -> {:error, :checkpoint_record_type}
            end),
          {:ok, machine} <- restore(latest, template, config, now, wall) do
-      persistence = %{owner: owner, config: config, saved: nil, saved_bytes: latest, durable: nil}
+      persistence = %{
+        owner: owner,
+        config: config,
+        saved: nil,
+        saved_bytes: latest,
+        durable: nil,
+        max_bytes: snapshot_capacity(config)
+      }
 
       # A log left at or over the threshold (possibly at its hard limit) is
       # compacted before the recovery snapshot is appended.
@@ -77,57 +85,53 @@ defmodule GravitonMQ.Runtime.MQTT.Persistence do
   def commit(nil, _machine, _now, _wall), do: {:ok, nil}
 
   def commit(persistence, machine, now, wall) do
-    with {:ok, snapshot} <- Checkpoint.capture(machine, now, wall) do
-      if snapshot.state == persistence.saved do
-        {:ok, persistence}
-      else
-        append(persistence, snapshot)
-      end
-    else
+    case Checkpoint.prepare(machine, now, wall, persistence.saved, persistence.max_bytes) do
+      :unchanged -> {:ok, persistence}
+      {:ok, saved, bytes} -> append(persistence, saved, bytes)
       {:error, _} -> {:error, :persistence_failed}
     end
   catch
     :exit, _ -> {:error, :unknown_outcome}
   end
 
-  defp append(persistence, snapshot) do
-    with {:ok, bytes} <- CheckpointCodec.encode(snapshot, codec_options(persistence.config)),
-         {:ok, persistence, reference} <- append_record(persistence, bytes) do
-      case WAL.sync(persistence.owner, reference) do
-        {:ok, %CommitRef{stream_id: stream, position: position} = durable}
-        when stream == reference.stream_id and position >= reference.position ->
-          # The snapshot is durable. A failed or uncertain compaction still
-          # poisons the log, so it is reported rather than hidden.
-          %{persistence | saved: snapshot.state, saved_bytes: bytes, durable: durable}
-          |> maybe_compact()
-          |> case do
-            {:ok, persistence} -> {:ok, persistence}
-            {:error, reason} -> {:error, failure(reason)}
-          end
-
-        _failure ->
-          {:error, :unknown_outcome}
-      end
-    else
-      {:error, reason} -> {:error, failure(reason)}
-    end
+  # The compacted header is larger than the original header. Every newly
+  # admitted snapshot must fit in a generation of its own after recovery.
+  defp snapshot_capacity(config) do
+    {:ok, framing} = WAL.Codec.measure({@record, <<>>}, :opaque, config.max_snapshot_bytes + 64)
+    header = WAL.Codec.compacted_header_size(config.stream_id)
+    min(config.max_snapshot_bytes, config.max_log_bytes - header - framing)
   end
 
-  # The log limit rejects an append before writing anything, so compacting to
-  # the latest committed snapshot and retrying once cannot duplicate a record.
-  defp append_record(persistence, bytes) do
-    case WAL.append_records(persistence.owner, [{@record, bytes}]) do
-      {:ok, reference} ->
-        {:ok, persistence, reference}
+  defp append(persistence, saved, bytes) do
+    stream = persistence.config.stream_id
+    records = [{@record, bytes}]
 
-      {:error, :log_limit} when is_binary(persistence.saved_bytes) ->
-        with {:ok, persistence} <- compact(persistence),
-             {:ok, reference} <- WAL.append_records(persistence.owner, [{@record, bytes}]) do
-          {:ok, persistence, reference}
+    result =
+      case WAL.commit_records(persistence.owner, records) do
+        # Capacity rejection happens before the first byte is written. A full
+        # snapshot subsumes all previous records, so no copy of the old state
+        # is needed in the new generation.
+        {:error, :log_limit} when is_binary(persistence.saved_bytes) ->
+          WAL.compact_records(persistence.owner, records)
+
+        result ->
+          result
+      end
+
+    case result do
+      {:ok, %CommitRef{stream_id: ^stream} = durable} ->
+        %{persistence | saved: saved, saved_bytes: bytes, durable: durable}
+        |> maybe_compact()
+        |> case do
+          {:ok, persistence} -> {:ok, persistence}
+          {:error, _} -> {:error, :unknown_outcome}
         end
 
-      {:error, _} = error ->
-        error
+      {:error, reason} ->
+        {:error, failure(reason)}
+
+      _ ->
+        {:error, :unknown_outcome}
     end
   end
 

@@ -2,7 +2,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Connection do
   @moduledoc false
   use GenServer, restart: :temporary
 
-  alias GravitonMQ.AMQP10.{Endpoint, Frame}
+  alias GravitonMQ.AMQP10.{Endpoint, Forwarding, Frame}
   alias GravitonMQ.AMQP10.Codec.{Error, Performative, Stream}
   alias GravitonMQ.AMQP10.Codec.Frame, as: FrameCodec
   alias GravitonMQ.AMQP10.Performative.Close
@@ -139,6 +139,29 @@ defmodule GravitonMQ.Runtime.AMQP10.Connection do
 
   defp info({:command, token}, state) do
     case take(state.commands.table, token) do
+      {:ok, {:command, reference, {:session, sid, {:send_until, link, bytes, deadline, opts}}}} ->
+        # Do not start an expired transfer after waiting for the Connection.
+        # An agreed replay must still consume its tag and credit on expiry.
+        # Ordinary expiry leaves both the endpoint and credit untouched.
+        {resume, opts} = Keyword.pop(opts, :resuming, false)
+
+        case Forwarding.at_handoff(bytes, deadline, System.system_time(:millisecond)) do
+          {:ok, view} ->
+            continue(
+              step(state, {:command, reference, {:session, sid, {:send, link, view, opts}}})
+            )
+
+          {:error, :expired} when resume ->
+            command = {:abort_resume, link, Keyword.fetch!(opts, :delivery_tag)}
+            continue(step(state, {:command, reference, {:session, sid, command}}))
+
+          {:error, :expired} ->
+            continue(forward(state, {:operation, reference, {:ok, :expired_before_transfer}}))
+
+          {:error, reason} ->
+            continue(forward(state, {:operation, reference, {:error, reason}}))
+        end
+
       {:ok, {:command, reference, command}} ->
         continue(step(state, {:command, reference, command}))
 
@@ -390,6 +413,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Connection do
   end
 
   defp step(state, event) do
+    started = System.monotonic_time()
+
     {endpoint, effects} =
       Endpoint.step(state.endpoint, %{
         generation: state.endpoint.generation,
@@ -397,6 +422,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Connection do
         event: event
       })
 
+    GravitonMQ.Runtime.Telemetry.amqp(event, endpoint, started)
     state = Enum.reduce(effects, %{state | endpoint: endpoint}, &effect/2)
     ready(state)
   end
@@ -562,7 +588,11 @@ defmodule GravitonMQ.Runtime.AMQP10.Connection do
 
   defp effect({:operation, _, _} = event, state), do: forward(state, event)
   defp effect({:event, _} = event, state), do: forward(state, event)
-  defp effect({:delivery, _, _, _, _, _} = event, state), do: forward(state, event)
+
+  defp effect({:delivery, sid, link, token, raw, metadata}, state) do
+    arrived = Map.put(metadata, :arrived_at, System.system_time(:millisecond))
+    forward(state, {:delivery, sid, link, token, raw, arrived})
+  end
 
   defp effect({:wake_at, generation, key, token, at}, state) do
     state = cancel_timer(state, key)

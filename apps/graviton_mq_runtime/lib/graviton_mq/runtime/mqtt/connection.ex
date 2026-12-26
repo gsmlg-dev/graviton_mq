@@ -3,7 +3,10 @@ defmodule GravitonMQ.Runtime.MQTT.Connection do
   use GenServer, restart: :temporary
 
   alias GravitonMQ.MQTT.Codec.Packet
+  alias GravitonMQ.MQTT.Packet.{Puback, Pubcomp, Pubrec}
   alias GravitonMQ.Runtime.MQTT.Writer
+
+  @ack_window 64
 
   def start_link(configuration), do: GenServer.start_link(__MODULE__, configuration)
 
@@ -26,6 +29,7 @@ defmodule GravitonMQ.Runtime.MQTT.Connection do
         {:ok,
          %{
            config: config,
+           version: :auto,
            broker: broker,
            broker_monitor: Process.monitor(broker),
            transport: transport,
@@ -34,6 +38,7 @@ defmodule GravitonMQ.Runtime.MQTT.Connection do
            id: id,
            generation: generation,
            buffer: <<>>,
+           ack_window: 0,
            closing: false
          }}
 
@@ -43,9 +48,18 @@ defmodule GravitonMQ.Runtime.MQTT.Connection do
   end
 
   @impl true
+  def handle_call({:ws_bytes, bytes}, {owner, _}, %{transport: :ws, socket: owner} = state) do
+    protect(fn ->
+      {:noreply, next} = received(state, bytes)
+      {:reply, :ok, next}
+    end)
+  end
+
+  @impl true
   def handle_info(message, state), do: protect(fn -> info(message, state) end)
 
   defp info({:accepted, socket}, %{socket: nil} = state) do
+    if state.transport == :ws, do: Process.monitor(socket)
     state = %{state | socket: socket}
 
     options = [
@@ -53,7 +67,7 @@ defmodule GravitonMQ.Runtime.MQTT.Connection do
       lifetime_owner: self(),
       connection_id: state.id,
       generation: state.generation,
-      socket: socket,
+      socket: if(state.transport == :ws, do: {socket, state.config.send_timeout}, else: socket),
       transport: state.transport,
       max_packets: state.config.max_writer_packets,
       max_bytes: state.config.max_writer_bytes
@@ -89,6 +103,9 @@ defmodule GravitonMQ.Runtime.MQTT.Connection do
   defp info({:DOWN, monitor, :process, _pid, _reason}, %{broker_monitor: monitor} = state),
     do: {:stop, :normal, state}
 
+  defp info({:DOWN, _, :process, pid, _}, %{transport: :ws, socket: pid} = state), do: lost(state)
+  defp info({:ws_closed, pid}, %{transport: :ws, socket: pid} = state), do: lost(state)
+
   defp info(_stale, state), do: {:noreply, state}
 
   defp received(%{closing: true} = state, _bytes), do: {:noreply, state}
@@ -102,11 +119,7 @@ defmodule GravitonMQ.Runtime.MQTT.Connection do
   defp parse(%{buffer: <<>>} = state), do: {:noreply, arm(state)}
 
   defp parse(state) do
-    version =
-      case state.buffer do
-        <<1::4, _::4, _::binary>> -> :auto
-        _ -> :v5
-      end
+    version = state.version
 
     case Packet.decode(state.buffer, version, state.config.limits) do
       {:ok, packet, rest} ->
@@ -121,9 +134,9 @@ defmodule GravitonMQ.Runtime.MQTT.Connection do
             {packet, encoded}
           end
 
-        case GenServer.call(state.broker, {:packet, state.id, state.generation, packet, encoded}) do
-          :ok ->
-            state = %{state | buffer: rest}
+        case submit(state, packet, encoded) do
+          {:ok, ack_window} ->
+            state = %{state | buffer: rest, ack_window: ack_window, version: packet.version}
 
             if rest == <<>>,
               do: {:noreply, arm(state)},
@@ -141,7 +154,25 @@ defmodule GravitonMQ.Runtime.MQTT.Connection do
         {:noreply, arm(state)}
 
       {:error, error} ->
-        protocol_error(state, {error.class, error.reason})
+        protocol_error(state, GravitonMQ.MQTT.Codec.Error.protocol_reason(error))
+    end
+  end
+
+  # A subscriber can have many small acknowledgements on successive active-once
+  # reads. Avoid one mailbox round trip behind every publisher per packet.
+  # A synchronous command from this same process is a FIFO barrier. Limit
+  # outstanding ACKs to 63 small packets (at most 16 KiB of wire data).
+  defp submit(state, %type{} = packet, bytes)
+       when type in [Puback, Pubrec, Pubcomp] and state.ack_window < @ack_window - 1 and
+              byte_size(bytes) <= 256 do
+    GenServer.cast(state.broker, {:ack, state.id, state.generation, packet, bytes})
+    {:ok, state.ack_window + 1}
+  end
+
+  defp submit(state, packet, bytes) do
+    case GenServer.call(state.broker, {:packet, state.id, state.generation, packet, bytes}) do
+      :ok -> {:ok, 0}
+      error -> error
     end
   end
 
@@ -156,6 +187,8 @@ defmodule GravitonMQ.Runtime.MQTT.Connection do
   end
 
   defp arm(%{closing: true} = state), do: state
+
+  defp arm(%{transport: :ws} = state), do: state
 
   defp arm(state) do
     result =
@@ -172,6 +205,10 @@ defmodule GravitonMQ.Runtime.MQTT.Connection do
         send(self(), {:mqtt_close, :closed})
         state
     end
+  end
+
+  defp peer(%{transport: :ws} = state) do
+    %{ip: state.config.peer, transport: :ws, certificate: nil, certificate_verified: false}
   end
 
   defp peer(state) do
@@ -201,6 +238,7 @@ defmodule GravitonMQ.Runtime.MQTT.Connection do
     })
   end
 
+  defp close_socket(:ws, _socket), do: :ok
   defp close_socket(:tcp, socket), do: :gen_tcp.close(socket)
   defp close_socket(:tls, socket), do: SSL.close(socket)
 

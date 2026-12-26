@@ -32,6 +32,103 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
              )
   end
 
+  test "reopening after downtime expires lost claims before accepting another consumer",
+       context do
+    config = config(context)
+    queue = open!(config)
+    deadline = System.system_time(:millisecond) + 1_500
+
+    assert {:ok, {:accepted_durable, _}} =
+             Queue.enqueue(
+               queue,
+               "stale",
+               %Message.Format{family: "amqp-1.0", identifier: 0},
+               %Message.Index{expires_at: deadline},
+               true
+             )
+
+    assert {:ok, {:accepted_durable, _}} = enqueue(queue, "live", true)
+    assert {:ok, g} = Queue.register(queue, "reader", self())
+    assert {:ok, [{_, %{encoded_content: "stale"}, _}]} = Queue.claim(queue, "reader", g, 1, 4096)
+    :ok = GenServer.stop(queue)
+    Process.sleep(max(0, deadline - System.system_time(:millisecond) + 5))
+
+    restored = open!(config)
+    assert %{ready: 1, messages: 1, inflight: 0} = Queue.status(restored)
+    :ok = GenServer.stop(restored)
+    again = open!(config)
+    assert {:ok, g} = Queue.register(again, "reader", self())
+    assert {:ok, [{_, %{encoded_content: "live"}, _}]} = Queue.claim(again, "reader", g, 2, 8192)
+  end
+
+  test "a near-full valid history reopens even if its snapshot is larger than the log",
+       context do
+    config =
+      context
+      |> config("near-limit")
+      |> put_in([:persistence, :max_log_bytes], 4096)
+      |> put_in([:persistence, :max_record_bytes], 4096)
+
+    payload = :binary.copy("a", 3000)
+    queue = open!(config)
+    assert {:ok, {:accepted_durable, committed}} = enqueue(queue, payload, true)
+    :ok = GenServer.stop(queue)
+
+    for _ <- 1..2 do
+      restored = open!(config)
+      assert %{ready: 1, storage: :ready, durable_through: ^committed} = Queue.status(restored)
+      :ok = GenServer.stop(restored)
+    end
+
+    # The original log is valid, but even a registration cannot fit in its
+    # remaining space. Give the consumer room to drain the confirmed bytes.
+    restored = open!(put_in(config.persistence.max_log_bytes, 8192))
+    assert {:ok, lease} = Queue.register(restored, "reader", self())
+
+    assert {:ok, [{_, %{encoded_content: ^payload}, _}]} =
+             Queue.claim(restored, "reader", lease, 1, 8192)
+  end
+
+  test "restart atomically releases leases when the release events would overflow the log",
+       context do
+    config =
+      context
+      |> config("full-with-lease")
+      |> put_in([:persistence, :max_log_bytes], 4096)
+      |> put_in([:persistence, :max_record_bytes], 4096)
+
+    queue = open!(config)
+    assert {:ok, _lease} = Queue.register(queue, "reader", self())
+    assert {:ok, {:accepted_durable, ref}} = enqueue(queue, :binary.copy("b", 2650), true)
+    :ok = GenServer.stop(queue)
+    restored = open!(config)
+
+    assert %{ready: 1, consumers: 0, storage: :ready, durable_through: after_release} =
+             Queue.status(restored)
+
+    assert after_release.position > ref.position
+    :ok = GenServer.stop(restored)
+    again = open!(config)
+
+    assert %{ready: 1, consumers: 0, storage: :ready, durable_through: ^after_release} =
+             Queue.status(again)
+  end
+
+  test "reserve lease cleanup capacity before confirming a near-limit enqueue", context do
+    config =
+      context
+      |> config("lease-overflow")
+      |> put_in([:persistence, :max_log_bytes], 4096)
+      |> put_in([:persistence, :max_record_bytes], 4096)
+
+    queue = open!(config)
+    assert {:ok, _lease} = Queue.register(queue, "reader", self())
+    assert {:error, :persistence_failed} = enqueue(queue, :binary.copy("b", 2800), true)
+    :ok = GenServer.stop(queue)
+    restored = open!(config)
+    assert %{ready: 0, consumers: 0, storage: :ready} = Queue.status(restored)
+  end
+
   test "durable admission survives owner restart with original encoded bytes and identities",
        context do
     config = config(context)
@@ -365,6 +462,198 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     assert %{messages: messages, storage: :ready} = Queue.status(restored)
     assert messages in [0, 1]
     assert {:ok, {:accepted_durable, _}} = enqueue(restored, "recovered", true)
+  end
+
+  defp command(payload) do
+    {:enqueue, payload, %Message.Format{family: "amqp-1.0", identifier: 0}, %Message.Index{},
+     true}
+  end
+
+  defp burst(queue, exchange, commands) do
+    :ok = :sys.suspend(queue)
+
+    try do
+      Enum.map(commands, &Queue.send_request(queue, exchange, &1))
+    after
+      :ok = :sys.resume(queue)
+    end
+  end
+
+  defp response(exchange, {request, token}) do
+    Queue.response(exchange, token, :gen_server.receive_response(request, 5_000))
+  end
+
+  test "consecutive enqueues share a barrier before any receipt, watch or following read",
+       context do
+    parent = self()
+    control = :ets.new(:barriers, [:public])
+
+    fault = fn
+      :directory_sync, _ ->
+        if :ets.member(control, :armed) do
+          send(parent, {:barrier, self()})
+
+          receive do
+            :release -> :ok
+          after
+            5_000 -> {:error, :timeout}
+          end
+        else
+          :ok
+        end
+
+      _, _ ->
+        :ok
+    end
+
+    config = config(context)
+    queue = open!(put_in(config.persistence.fault_injector, fault))
+    :ok = Queue.watch(queue, self())
+    exchange = :ets.new(:exchange, [:set, :public])
+    :ets.insert(control, {:armed, true})
+
+    [a, b, status, c] =
+      burst(queue, exchange, [command("a"), command("b"), :status, command("c")])
+
+    assert_receive {:barrier, wal}
+
+    for {request, token} <- [a, b] do
+      assert :timeout = :gen_server.wait_response(request, 0)
+      assert [] == :ets.lookup(exchange, token)
+    end
+
+    refute_receive {:amqp10_queue_changed, ^queue}, 0
+    send(wal, :release)
+    assert_receive {:barrier, ^wal}
+    :ets.delete(control, :armed)
+    send(wal, :release)
+    assert_receive {:amqp10_queue_changed, ^queue}
+    assert {:known, {:ok, {:accepted_durable, ref}}} = response(exchange, a)
+    assert {:known, {:ok, {:accepted_durable, ^ref}}} = response(exchange, b)
+    assert {:known, %{ready: 2, durable_through: ^ref}} = response(exchange, status)
+    assert {:known, {:ok, {:accepted_durable, last}}} = response(exchange, c)
+    assert last.position == ref.position + 1
+    :ok = GenServer.stop(queue)
+    restored = open!(config)
+    assert {:ok, lease} = Queue.register(restored, "reader", self())
+    assert {:ok, entries} = Queue.claim(restored, "reader", lease, 3, 8192)
+    assert Enum.map(entries, fn {_, msg, _} -> msg.encoded_content end) == ~w(a b c)
+  end
+
+  test "unknown directory sync withholds every grouped acceptance and freezes the queue",
+       context do
+    control = :ets.new(:fault, [:public])
+
+    fault = fn
+      :directory_sync, _ ->
+        case :ets.take(control, :fail) do
+          [] -> :ok
+          _ -> {:unknown, :lost}
+        end
+
+      _, _ ->
+        :ok
+    end
+
+    config = config(context)
+    queue = open!(put_in(config.persistence.fault_injector, fault))
+    assert {:ok, _} = enqueue(queue, "confirmed", true)
+    exchange = :ets.new(:exchange, [:set, :public])
+    :ets.insert(control, {:fail, true})
+
+    for item <- burst(queue, exchange, [command("a"), command("b")]) do
+      assert {:known, {:error, :unknown_outcome}} = response(exchange, item)
+    end
+
+    assert %{ready: 1, storage: :failed} = Queue.status(queue)
+    :ok = GenServer.stop(queue)
+    restored = open!(config)
+    assert %{ready: 3, storage: :ready} = Queue.status(restored)
+  end
+
+  test "bounded groups isolate invalid commands and preserve queue capacity", context do
+    config = config(context)
+    queue = open!(put_in(config.queue_options[:max_messages], 18))
+    exchange = :ets.new(:exchange, [:set, :public])
+
+    [a, bad | rest] =
+      burst(queue, exchange, [command("a"), command(nil) | List.duplicate(command("b"), 18)])
+
+    assert {:known, {:ok, {:accepted_durable, _}}} = response(exchange, a)
+    assert {:known, {:error, :invalid_message}} = response(exchange, bad)
+    results = Enum.map(rest, &response(exchange, &1))
+    assert [{:known, {:error, :queue_full}}] = Enum.drop(results, 17)
+    refs = for {:known, {:ok, {:accepted_durable, ref}}} <- results, do: ref
+    assert length(refs) == 17
+    assert Enum.map(Enum.chunk_by(refs, & &1), &length/1) == [16, 1]
+    assert %{ready: 18, storage: :ready} = Queue.status(queue)
+  end
+
+  test "log headroom ends a group before an oversized successor", context do
+    config =
+      context
+      |> config()
+      |> put_in([:persistence, :max_log_bytes], 4096)
+      |> put_in([:persistence, :max_record_bytes], 4096)
+
+    queue = open!(config)
+    exchange = :ets.new(:exchange, [:set, :public])
+
+    [first, second] =
+      burst(queue, exchange, [command(:binary.copy("a", 2600)), command(:binary.copy("b", 2600))])
+
+    assert {:known, {:ok, {:accepted_durable, committed}}} = response(exchange, first)
+    assert {:known, {:error, :persistence_failed}} = response(exchange, second)
+    :ok = GenServer.stop(queue)
+    restored = open!(config)
+    assert %{ready: 1, durable_through: ^committed} = Queue.status(restored)
+  end
+
+  test "only offered claims survive parking and only common tags survive a reopen", context do
+    alias GravitonMQ.Runtime.AMQP10.Terminus
+
+    config = config(context)
+    queue = open!(config)
+    id = Terminus.encode(%{id: <<1::256>>, principal: <<2::256>>, seconds: 60})
+    assert {:ok, gen} = Queue.request(queue, {:register_terminus, id, self()})
+
+    for body <- ["first", "absent", "last", "unsent"] do
+      assert {:ok, {:accepted_durable, _}} = enqueue(queue, body, true)
+    end
+
+    assert {:ok, deliveries} = Queue.claim(queue, id, gen, 4, 8192)
+    [a, b, c, _] = for {delivery, _, _} <- deliveries, do: delivery.id
+    expiry = System.system_time(:millisecond) + 60_000
+    assert :ok = Queue.request(queue, {:park, id, gen, expiry, [a, b, c]})
+    assert %{ready: 1, inflight: 3} = Queue.status(queue)
+    assert {:error, :recovery_limit} = Queue.claim(queue, id, gen, 1, 8192)
+    :ok = GenServer.stop(queue)
+
+    queue = open!(config)
+    assert :ok = Queue.watch(queue, self())
+
+    assert {:ok, [%{consumer: ^id, expires: ^expiry, transfers: transfers}]} =
+             Queue.request(queue, {:recover_termini, self()})
+
+    assert transfers == %{a => nil, b => nil, c => nil}
+    assert {:error, :wrong_owner} = Queue.request(queue, {:recover_termini, self()})
+    tags = [Terminus.tag(id, c), "unknown", Terminus.tag(id, a)]
+    assert {:ok, [{^a, nil}, {^c, nil}]} = Queue.request(queue, {:resume, id, gen, tags, expiry})
+    assert %{ready: 2, inflight: 2} = Queue.status(queue)
+    assert {:error, :unknown_delivery} = Queue.request(queue, {:read_claim, id, gen, b})
+    assert :ok = Queue.settle(queue, id, gen, c, %Outcome.Retire{})
+    assert :ok = Queue.settle(queue, id, gen, a, %Outcome.Retire{})
+    :ok = GenServer.stop(queue)
+
+    queue = open!(config)
+    assert :ok = Queue.watch(queue, self())
+
+    assert {:ok, [%{consumer: ^id, transfers: empty}]} =
+             Queue.request(queue, {:recover_termini, self()})
+
+    assert empty == %{}
+    assert :ok = Queue.disconnect(queue, id, gen)
+    assert %{ready: 2, inflight: 0, consumers: 0} = Queue.status(queue)
   end
 
   defp queue_directory(config),

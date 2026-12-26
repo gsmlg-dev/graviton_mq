@@ -16,6 +16,7 @@ defmodule GravitonMQBench.Stats do
     %{
       count: count,
       p50: nearest_rank(sorted, count, 500),
+      p95: nearest_rank(sorted, count, 950),
       p99: nearest_rank(sorted, count, 990),
       p999: nearest_rank(sorted, count, 999),
       max: elem(sorted, count - 1)
@@ -45,6 +46,18 @@ defmodule GravitonMQBench.Stats do
       duplicates: Enum.sum(Map.values(seen)) - map_size(seen),
       unexpected: map_size(seen) - delivered
     }
+  end
+
+  def in_window?(time, first, last), do: time >= first and time < last
+
+  def missing_sample(counts, seen) do
+    counts
+    |> Enum.sort()
+    |> Stream.flat_map(fn {publisher, count} ->
+      Stream.map(1..count//1, &{publisher, &1})
+    end)
+    |> Stream.reject(&Map.has_key?(seen, &1))
+    |> Enum.take(12)
   end
 
   defp published?(published, {publisher, sequence}) when is_integer(sequence),

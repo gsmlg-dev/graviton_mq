@@ -345,6 +345,53 @@ defmodule GravitonMQ.AMQP10SASLTest do
     assert_receive {:graviton_mq, ^client, {:operation, ^attach, {:ok, _identity}}}, 2_000
   end
 
+  test "an authorized new SASL principal cannot resume the same container's parked Link" do
+    parent = self()
+
+    broker =
+      plain_broker!(
+        sasl_mechanisms: ["PLAIN", "ANONYMOUS"],
+        auth_options: [mode: :anonymous],
+        max_recoverable_links: 1,
+        authorize: fn principal, :receive, "orders" ->
+          send(parent, {:allowed, principal})
+          :allow
+        end
+      )
+
+    assert {:ok, %{listeners: [%{port: port}]}} = GravitonMQ.amqp10_status(broker)
+    client = sasl_client!(port, sasl: :anonymous, reconnect: [max_attempts: 1, delay: 150])
+    assert_receive {:graviton_mq, ^client, {:connected, container}}, 2_000
+    assert {:ok, session} = Client.open_session(client, 0)
+    assert_receive {:graviton_mq, ^client, {:operation, ^session, {:ok, 0}}}, 2_000
+
+    assert {:ok, attach} =
+             Client.attach(client, 0, "reader", :receiver,
+               address: Value.string("orders"),
+               resume_timeout: 5
+             )
+
+    assert_receive {:allowed, {:anonymous_peer, first_port}}, 2_000
+    assert_receive {:graviton_mq, ^client, {:operation, ^attach, {:ok, link}}}, 2_000
+
+    [{_, connection, _, _}] =
+      DynamicSupervisor.which_children(child(amqp_supervisor(broker), :connections))
+
+    Process.exit(connection, :kill)
+    assert_receive {:graviton_mq, ^client, {:connected, ^container}}, 2_000
+    assert_receive {:allowed, {:anonymous_peer, second_port}}, 2_000
+    refute first_port == second_port
+
+    assert_receive {:graviton_mq, ^client, {:restored, {:link, 0, ^link}, {:error, _}}}, 2_000
+
+    assert_receive {:graviton_mq, ^client,
+                    {:session, 0, {:detached, ^link, {:peer_detach, error}}}},
+                   2_000
+
+    assert error.condition == Value.symbol("amqp:not-found")
+    assert {:ok, %{suspended_links: 1}} = GravitonMQ.amqp10_status(broker)
+  end
+
   @tag :tmp_dir
   test "our PLAIN client reaches our broker over verified TLS without the insecure opt-in",
        context do

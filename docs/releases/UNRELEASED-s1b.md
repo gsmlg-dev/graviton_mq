@@ -1,8 +1,6 @@
-# Unreleased: S1b broker TLS on `hell`/`ex_ssl`
+# GravitonMQ 0.4.0 broker TLS upgrade
 
-Upgrade note for the next release that contains S1b. No version is chosen and
-no release is authorized; a release still requires an explicit owner request
-(see [active scope](../ACTIVE_SCOPE.md)). S1b was qualified in hosted CI run
+S1b was qualified in hosted CI run
 43223448120 and Tests run 43223447801 for `375f677`; see
 [ADR 0009](../adr/0009-owned-network-stack.md) and the
 [capability matrix](../CAPABILITIES.md).

@@ -17,7 +17,8 @@ defmodule GravitonMQ.MQTTClientTest do
 
   test "configuration rejects unsupported versions, invalid limits and unknown options" do
     for options <- [
-          [version: :v3_1_1],
+          [version: :v3_1],
+          [version: :v3_1_1, properties: [session_expiry_interval: 1]],
           [max_deliveries: 0],
           [port: -1],
           [transport: :websocket],
@@ -182,6 +183,29 @@ defmodule GravitonMQ.MQTTClientTest do
     assert MQTTClient.status(client).phase == :connected
     assert MQTTClient.status(client).pending == 0
     :gen_tcp.close(socket)
+  end
+
+  test "Topic Alias zero reports Topic Alias invalid to the server" do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}, active: false])
+    on_exit(fn -> :gen_tcp.close(listener) end)
+    {:ok, port} = :inet.port(listener)
+
+    client =
+      start_supervised!(
+        {MQTTClient,
+         client_id: "zero-alias",
+         host: "127.0.0.1",
+         port: port,
+         observer: self(),
+         topic_alias_maximum: 1}
+      )
+
+    socket = online!(listener, client)
+    :ok = :gen_tcp.send(socket, <<0x30, 7, 0, 1, ?a, 3, 0x23, 0, 0>>)
+    assert {:ok, bytes} = :gen_tcp.recv(socket, 0, 1000)
+
+    assert {:ok, %GravitonMQ.MQTT.Packet.Disconnect{reason_code: 0x94}, <<>>} =
+             GravitonMQ.MQTT.Codec.Packet.decode(bytes, :v5)
   end
 
   test "an oversized announced peer packet disconnects with the specific reason before its body" do

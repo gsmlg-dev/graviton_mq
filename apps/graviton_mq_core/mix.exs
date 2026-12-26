@@ -1,4 +1,5 @@
 Code.require_file("../../build/project.exs", __DIR__)
+Code.require_file("lib/native/compiler.exs", __DIR__)
 
 defmodule GravitonMQCore.MixProject do
   use Mix.Project
@@ -6,6 +7,7 @@ defmodule GravitonMQCore.MixProject do
   def project do
     [
       app: :graviton_mq_core,
+      compilers: [:graviton_directory_lock | Mix.compilers()],
       version: GravitonMQ.Build.version(),
       description: "Protocol-independent data and storage contracts for GravitonMQ",
       package: GravitonMQ.Build.package(),

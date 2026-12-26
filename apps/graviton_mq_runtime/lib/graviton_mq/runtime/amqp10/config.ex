@@ -6,7 +6,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Config do
   alias GravitonMQ.Queue.Machine
   alias GravitonMQ.Runtime.TLSOptions
 
-  @keys ~w(container_id queues queue_options listeners auth authorize profile max_connections
+  @keys ~w(container_id queues queue_options listeners auth authorize profile max_connections max_recoverable_links
     max_auth_jobs auth_timeout send_timeout connect_timeout max_input_bytes
     max_input_frames_per_turn max_pump_actions endpoint_options persistence sasl
     sasl_mechanisms allow_insecure_plain sasl_timeout max_sasl_jobs)a
@@ -124,6 +124,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Config do
       auth: nil,
       sasl: nil,
       authorize: Keyword.get(options, :authorize, fn _, _, _ -> :allow end),
+      max_recoverable_links: Keyword.get(options, :max_recoverable_links, 0),
       max_connections: Keyword.get(options, :max_connections, 64),
       max_auth_jobs: Keyword.get(options, :max_auth_jobs, 16),
       auth_timeout: Keyword.get(options, :auth_timeout, 2000),
@@ -144,6 +145,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Config do
         valid_session_options?(Keyword.get(endpoint, :session_options, [])) and
         valid_credit_limits?(queue_options, endpoint) and
         is_function(config.authorize, 3) and
+        bounded?(config.max_recoverable_links, 0, 1024) and
         bounded?(config.max_connections, 1, 1024) and bounded?(config.max_auth_jobs, 1, 128) and
         bounded?(config.auth_timeout, 1, 3000) and bounded?(config.send_timeout, 1, 3000) and
         bounded?(config.connect_timeout, 1, 3000) and

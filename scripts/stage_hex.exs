@@ -77,7 +77,13 @@ defmodule GravitonMQ.StageHex do
           end
 
           mixfile = ast |> Macro.to_string() |> Code.format_string!()
-          File.write!(Path.join(target, "mix.exs"), [mixfile, "\n"])
+
+          compiler =
+            if app == :graviton_mq_core,
+              do: "Code.require_file(\"lib/native/compiler.exs\", __DIR__)\n\n",
+              else: ""
+
+          File.write!(Path.join(target, "mix.exs"), [compiler, mixfile, "\n"])
         end)
       end
     end)

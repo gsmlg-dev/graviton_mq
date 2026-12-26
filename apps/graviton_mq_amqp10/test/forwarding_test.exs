@@ -17,6 +17,38 @@ defmodule GravitonMQ.AMQP10.ForwardingTest do
   @annotations <<0, 0x80, 0x72::64, 0xD1, 15::32, 2::32, 0xB3, 1::32, "a", 0x70, 9::32>>
   @delivery_annotations <<0, 0x80, 0x71::64, 0xD1, 15::32, 2::32, 0xB3, 1::32, "d", 0x70, 8::32>>
 
+  test "the earlier of relative and absolute expiration wins and only the Header may change" do
+    header = {:header, Value.list([Value.null(), Value.null(), Value.uint(500)])}
+
+    properties =
+      {:properties, Value.list(List.duplicate(Value.null(), 8) ++ [Value.timestamp(1200)])}
+
+    assert Forwarding.deadline([], 1000) == nil
+    assert Forwarding.deadline([header], 1000) == 1500
+    assert Forwarding.deadline([properties], 1000) == 1200
+    assert Forwarding.deadline([header, properties], 1000) == 1200
+    assert Forwarding.deadline([header, properties], 100) == 600
+
+    assert Forwarding.deadline(
+             [{:header, Value.list([Value.null(), Value.null(), Value.uint(0)])}],
+             10
+           ) == 10
+
+    {:ok, head} = MessageCodec.encode_sections([header])
+    raw = head <> @tail
+    assert {:ok, ^raw} = Forwarding.at_handoff(raw, 1500, 999)
+    assert {:ok, bytes} = Forwarding.at_handoff(raw, 1200, 1100)
+
+    assert {:ok, {:header, %Value{value: [_, _, ttl]}}, @tail} =
+             MessageCodec.decode_section(bytes)
+
+    assert ttl == Value.uint(100)
+    assert {:error, :expired} = Forwarding.at_handoff(raw, 1200, 1200)
+    assert {:ok, @tail} = Forwarding.at_handoff(@tail, 1200, 1199)
+    assert {:error, :expired} = Forwarding.at_handoff(@tail, 1200, 1201)
+    assert {:ok, @tail} = Forwarding.at_handoff(@tail, nil, 1000)
+  end
+
   test "an untouched message and both mutable sections retain exact original wire constructors" do
     raw = @header <> @annotations <> @tail
     assert {:ok, ^raw} = Forwarding.prepare(raw, metadata(), byte_size(raw))

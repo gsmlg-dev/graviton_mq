@@ -29,6 +29,54 @@ defmodule GravitonMQ.MQTT.Broker.Checkpoint do
 
   def capture(%Broker{} = machine, monotonic, wall)
       when is_integer(monotonic) and is_integer(wall) do
+    snapshot = project(machine, monotonic, wall)
+
+    with {:ok, _bytes} <- validate(snapshot, machine), do: {:ok, snapshot}
+  end
+
+  def capture(_, _, _), do: invalid()
+
+  @doc """
+  Prepares a changed persistence projection and its validated encoding together.
+
+  The previous state must be the last validated projection of this owner.
+  Changes confined to transient fields need no packet or ETF serialization.
+  Reserve space for clock rebasing and loss of online connections on recovery.
+  """
+  def prepare(%Broker{} = machine, monotonic, wall, previous, max_bytes)
+      when is_integer(monotonic) and is_integer(wall) and is_integer(max_bytes) do
+    snapshot = project(machine, monotonic, wall)
+
+    if snapshot.state === previous or preparing_publish?(snapshot.state, machine, previous) do
+      :unchanged
+    else
+      {reserve, extra_items} = recovery_reserve(snapshot)
+      max_bytes = min(max_bytes, 67_108_800) - reserve
+
+      if max_bytes > 0 and extra_items < 500_000 do
+        with {:ok, encoded} <- validate(snapshot, machine, max_bytes, 500_000 - extra_items),
+             do: {:ok, snapshot.state, encoded}
+      else
+        {:error, :checkpoint_limits}
+      end
+    end
+  end
+
+  # Preparing a network publication allocates a transient authorization ID.
+  # It cannot be acknowledged until the decision has run. Avoid a full disk
+  # barrier for that ID alone. Still persist any concurrent expiry, routing
+  # or session change and the next ID at the actual publication boundary.
+  defp preparing_publish?(data, machine, %{next_id: prior} = previous)
+       when data.next_id > prior do
+    match?(
+      %{kind: :publication, source: {:network, _, _}, decision: :pending},
+      machine.operations[data.next_id - 1]
+    ) and %{data | next_id: prior} === previous
+  end
+
+  defp preparing_publish?(_, _, _), do: false
+
+  defp project(machine, monotonic, wall) do
     sessions =
       Map.new(machine.sessions, fn {id, session} ->
         deliveries =
@@ -50,7 +98,7 @@ defmodule GravitonMQ.MQTT.Broker.Checkpoint do
         {id, %{will | status: if(will.status == :prepared, do: :due, else: will.status)}}
       end)
 
-    snapshot = %{
+    %{
       version: 2,
       at_monotonic: monotonic,
       at_wall: wall,
@@ -61,19 +109,45 @@ defmodule GravitonMQ.MQTT.Broker.Checkpoint do
         next_id: machine.next_id
       }
     }
-
-    case validate(snapshot, machine) do
-      :ok -> {:ok, snapshot}
-      error -> error
-    end
   end
 
-  def capture(_, _, _), do: invalid()
+  # A timestamp can become a full 64-bit ETF integer when rebased into
+  # another VM. Reserve only the missing width so repeated restarts do not
+  # charge the same space twice. Online sessions can acquire an expiry,
+  # change true to false, and schedule a Will. On Session End, a moved shared
+  # entry can acquire a new id, a subscription identifier and reset flags.
+  defp recovery_reserve(%{state: data} = snapshot) do
+    clocks = growth(snapshot.at_monotonic) + growth(snapshot.at_wall) + growth(data.next_id)
+    retained = Enum.reduce(data.retained, 0, fn {_, msg}, n -> n + message_growth(msg) end)
+
+    wills =
+      Enum.reduce(data.wills, 0, fn {_, will}, n ->
+        n + growth(will.registered_at) + growth(will.due) + message_growth(will.message)
+      end)
+
+    Enum.reduce(data.sessions, {clocks + retained + wills, 0}, fn {_, session}, {bytes, items} ->
+      bytes = bytes + growth(session.expires_at) + if(session.online, do: 1, else: 0)
+
+      Enum.reduce(session.deliveries, {bytes, items}, fn entry, {bytes, items} ->
+        bytes = bytes + message_growth(entry.message)
+
+        if session.online and session.expiry == 0 and entry.shared != nil do
+          {bytes + 32, items + 1}
+        else
+          {bytes, items}
+        end
+      end)
+    end)
+  end
+
+  defp message_growth(%{expires_at: value}) when is_integer(value), do: growth(value)
+  defp message_growth(_), do: 0
+  defp growth(value), do: :erlang.external_size(@uint64) - :erlang.external_size(value)
 
   def restore(%Broker{} = template, snapshot, monotonic, wall)
       when is_integer(monotonic) and is_integer(wall) do
     with snapshot = upgrade(snapshot),
-         :ok <- validate(snapshot, template),
+         {:ok, _} <- validate(snapshot, template),
          :ok <- capabilities(snapshot.state, template.limits),
          true <- wall >= snapshot.at_wall do
       shift = monotonic - snapshot.at_monotonic - (wall - snapshot.at_wall)
@@ -154,7 +228,7 @@ defmodule GravitonMQ.MQTT.Broker.Checkpoint do
 
   def restore(_, _, _, _), do: invalid()
 
-  defp validate(snapshot, template) do
+  defp validate(snapshot, template, max_bytes \\ 67_108_800, max_items \\ 500_000) do
     with true <- keys?(snapshot, [:version, :at_monotonic, :at_wall, :state]),
          true <-
            snapshot.version == 2 and is_integer(snapshot.at_monotonic) and
@@ -170,12 +244,16 @@ defmodule GravitonMQ.MQTT.Broker.Checkpoint do
              message?(message, template) and topic == message.topic and message.retain
            end),
          true <- Enum.all?(data.wills, fn {id, will} -> will?(id, will, data, template) end),
-         {:ok, _} <- CheckpointCodec.encode(snapshot, max_bytes: 67_108_800, max_items: 500_000),
-         :ok <- limits(data, template.limits) do
-      :ok
+         :ok <- limits(data, template.limits),
+         {:ok, bytes} <-
+           CheckpointCodec.encode(snapshot, max_bytes: max_bytes, max_items: max_items) do
+      {:ok, bytes}
     else
-      {:error, :checkpoint_limits} = error -> error
-      _ -> invalid()
+      {:error, reason} when reason in [:byte_limit, :item_limit, :checkpoint_limits] ->
+        {:error, :checkpoint_limits}
+
+      _ ->
+        invalid()
     end
   end
 

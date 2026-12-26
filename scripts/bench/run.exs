@@ -27,7 +27,8 @@ defmodule GravitonMQBench.Run do
   ]
   @profiles %{
     "full" => %{warmup_ms: 5_000, measure_ms: 20_000, ns: [1, 8, 64]},
-    "smoke" => %{warmup_ms: 1_000, measure_ms: 3_000, ns: [1, 8]}
+    "smoke" => %{warmup_ms: 1_000, measure_ms: 3_000, ns: [1, 8]},
+    "fanin" => %{warmup_ms: 1_000, measure_ms: 15_000, ns: [64]}
   }
   @scenarios [
     %{id: "mqtt_qos0_mem", protocol: :mqtt, storage: "memory", qos: 0},
@@ -56,12 +57,13 @@ defmodule GravitonMQBench.Run do
     environment = environment(config)
 
     results =
-      for scenario <- @scenarios, n <- config.profile.ns do
+      for scenario <- config.scenarios, n <- config.profile.ns do
         IO.puts("running #{scenario.id} n=#{n}")
         scenario(config, scenario, n)
       end
 
     document = %{
+      accounting_version: 2,
       spec: "docs/superpowers/specs/2026-11-13-s5a-performance-baseline-design.md",
       profile: config.profile_name,
       environment: environment,
@@ -80,20 +82,36 @@ defmodule GravitonMQBench.Run do
   defp options(arguments) do
     {options, rest, invalid} =
       OptionParser.parse(arguments,
-        strict: [profile: :string, out: :string, payload_bytes: :integer, data_dir: :string]
+        strict: [
+          profile: :string,
+          out: :string,
+          payload_bytes: :integer,
+          data_dir: :string,
+          memory_only: :boolean
+        ]
       )
 
     if rest != [] or invalid != [],
       do: raise("unknown arguments: #{inspect({rest, invalid})}")
 
     name = Keyword.get(options, :profile, "full")
-    profile = Map.get(@profiles, name) || raise("--profile must be full or smoke")
+    profile = Map.get(@profiles, name) || raise("--profile must be full, smoke or fanin")
+
+    if name == "fanin" and options[:memory_only] == true,
+      do: raise("--profile fanin runs the two durable scenarios")
+
     out = Keyword.get(options, :out) || raise("--out <directory> is required")
     bytes = Keyword.get(options, :payload_bytes, 256)
 
     unless bytes in 16..16_384, do: raise("--payload-bytes must be in 16..16384")
 
     %{
+      scenarios:
+        cond do
+          name == "fanin" -> Enum.filter(@scenarios, &(&1.storage == "durable"))
+          options[:memory_only] -> Enum.filter(@scenarios, &(&1.storage == "memory"))
+          true -> @scenarios
+        end,
       profile_name: name,
       profile: profile,
       out: Path.expand(out),
@@ -246,19 +264,26 @@ defmodule GravitonMQBench.Run do
            _ = send(subscriber, {:finish, expected}),
            {:ok, consumed} <- await_consumed(broker, subscriber),
            accounting = Stats.accounting(counts, consumed.seen),
-           :ok <- Stats.verdict(accounting),
+           :ok <- verify_accounting(broker, counts, consumed, accounting),
            :ok <- await_drained(broker, scenario, now_ms() + @drain_ms) do
+        offered = published |> Map.values() |> Enum.map(& &1.offered) |> Enum.sum()
         measured = published |> Map.values() |> Enum.map(& &1.measured) |> Enum.sum()
         accept = published |> Map.values() |> Enum.flat_map(& &1.samples)
 
         throughput =
           if Map.get(scenario, :qos) == 0,
-            do: Stats.rate(length(consumed.e2e), window.measure_ms),
+            do: Stats.rate(consumed.unique_in_window, window.measure_ms),
             else: Stats.rate(measured, window.measure_ms)
 
         {:ok,
          %{
            throughput: throughput,
+           offered_rate: Stats.rate(offered, window.measure_ms),
+           accepted_rate: if(Map.get(scenario, :qos) != 0, do: throughput),
+           delivered_rate: Stats.rate(consumed.unique_in_window, window.measure_ms),
+           subscriber_completion_rate: Stats.rate(consumed.completed, window.measure_ms),
+           outstanding_at_window_end: expected - consumed.unique_before_end,
+           drain_us: max(0, now_us() - window_end),
            consume_rate: Stats.rate(consumed.in_window, window.measure_ms),
            accept_latency_us: Stats.latency_summary(accept),
            e2e_latency_us: Stats.latency_summary(consumed.e2e),
@@ -487,6 +512,7 @@ defmodule GravitonMQBench.Run do
           window_end: window_end,
           count: 0,
           measured: 0,
+          offered: 0,
           samples: []
         }
 
@@ -494,7 +520,7 @@ defmodule GravitonMQBench.Run do
 
         send(
           parent,
-          {:published, self(), Map.take(result, [:index, :count, :measured, :samples])}
+          {:published, self(), Map.take(result, [:index, :count, :offered, :measured, :samples])}
         )
     after
       @connect_all_ms + @ready_ms -> raise("publisher start gate timeout")
@@ -511,14 +537,16 @@ defmodule GravitonMQBench.Run do
       payload = <<state.index::16, sequence::32, started::signed-64, state.padding::binary>>
       state.publish.(payload, sequence)
       finished = now_us()
-      measured? = started >= state.window_start
+      offered? = started >= state.window_start
+      measured? = Stats.in_window?(finished, state.window_start, state.window_end)
 
       publish_loop(%{
         state
         | count: sequence,
+          offered: state.offered + if(offered?, do: 1, else: 0),
           measured: state.measured + if(measured?, do: 1, else: 0),
           samples:
-            if(measured? and state.record_accept?,
+            if(offered? and state.record_accept?,
               do: [finished - started | state.samples],
               else: state.samples
             )
@@ -549,8 +577,9 @@ defmodule GravitonMQBench.Run do
     take = fn freed, state ->
       receive do
         {:graviton_mq, ^client, {:delivery, delivery, packet}} ->
-          :ok = MQTT.ack(client, delivery)
           state = received(state, packet.payload)
+          :ok = MQTT.ack(client, delivery)
+          state = completed(state)
 
           if freed + 1 >= 256 do
             :ok = MQTT.request(client, freed + 1)
@@ -590,10 +619,13 @@ defmodule GravitonMQBench.Run do
     take = fn freed, state ->
       receive do
         {:graviton_mq, ^client, {:delivery, delivery, 1, ^receiver, raw, %{message_format: 0}}} ->
+          state = received(state, binary_part(raw, byte_size(raw) - bytes, bytes))
           {:ok, _settle} = AMQP.settle(client, delivery, %Outcome.Accepted{})
-          {freed, received(state, binary_part(raw, byte_size(raw) - bytes, bytes))}
+          {freed, state}
 
         {:graviton_mq, ^client, {:operation, _settle, {:ok, %Outcome.Accepted{}}}} ->
+          state = completed(state)
+
           if freed + 1 >= 16 do
             {:ok, _request} =
               AMQP.request(client, 1, receiver, freed + 1, (freed + 1) * link_bytes)
@@ -635,12 +667,27 @@ defmodule GravitonMQBench.Run do
           seen: %{},
           e2e: [],
           in_window: 0,
+          unique_in_window: 0,
+          unique_before_end: 0,
+          completed: 0,
           expected: nil,
           quiet_since: nil
         }
 
         state = consume(take, 0, state)
-        send(parent, {:consumed, self(), Map.take(state, [:seen, :e2e, :in_window])})
+
+        send(
+          parent,
+          {:consumed, self(),
+           Map.take(state, [
+             :seen,
+             :e2e,
+             :in_window,
+             :unique_in_window,
+             :unique_before_end,
+             :completed
+           ])}
+        )
 
         receive do
           :stop -> :ok
@@ -675,6 +722,25 @@ defmodule GravitonMQBench.Run do
     end
   end
 
+  # At the receiver this is local MQTT ack completion or a completed AMQP
+  # settlement operation. Neither is proof of a remote durable commit.
+  defp completed(state) do
+    if Stats.in_window?(now_us(), state.window_start, state.window_end),
+      do: %{state | completed: state.completed + 1},
+      else: state
+  end
+
+  defp verify_accounting(broker, counts, consumed, accounting) do
+    case Stats.verdict(accounting) do
+      :ok ->
+        :ok
+
+      {:error, reason} ->
+        sample = Stats.missing_sample(counts, consumed.seen)
+        {:error, "#{reason}, sample #{inspect(sample)}, status #{inspect(broker_status(broker))}"}
+    end
+  end
+
   defp received(state, <<publisher::16, sequence::32, sent_at::signed-64, _::binary>>) do
     at = now_us()
     key = {publisher, sequence}
@@ -692,6 +758,14 @@ defmodule GravitonMQBench.Run do
             do: [at - sent_at | state.e2e],
             else: state.e2e
           ),
+        unique_before_end:
+          state.unique_before_end + if(first? and at < state.window_end, do: 1, else: 0),
+        unique_in_window:
+          state.unique_in_window +
+            if(first? and Stats.in_window?(at, state.window_start, state.window_end),
+              do: 1,
+              else: 0
+            ),
         in_window:
           state.in_window + if(at >= state.window_start and at < state.window_end, do: 1, else: 0)
     }
@@ -880,12 +954,14 @@ defmodule GravitonMQBench.Run do
   defp summary_line(result) do
     "PASS #{result.id} n=#{result.n}: #{result.throughput} msg/s, " <>
       "consume #{result.consume_rate} msg/s, " <>
-      "accept p50/p99/p999/max #{latency(result.accept_latency_us)} us, " <>
+      "accept p50/p95/p99/p999/max #{latency(result.accept_latency_us)} us, " <>
       "e2e #{latency(result.e2e_latency_us)} us, duplicates #{result.duplicates}"
   end
 
   defp latency(nil), do: "-"
-  defp latency(summary), do: "#{summary.p50}/#{summary.p99}/#{summary.p999}/#{summary.max}"
+
+  defp latency(summary),
+    do: "#{summary.p50}/#{summary.p95}/#{summary.p99}/#{summary.p999}/#{summary.max}"
 
   defp now_ms, do: System.monotonic_time(:millisecond)
   defp now_us, do: System.monotonic_time(:microsecond)

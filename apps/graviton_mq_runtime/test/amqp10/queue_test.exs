@@ -28,6 +28,24 @@ defmodule GravitonMQ.Runtime.AMQP10.QueueTest do
     refute inspect(status) =~ "private-orders"
   end
 
+  def observe(name, measurements, metadata, observer),
+    do: send(observer, {name, measurements, metadata})
+
+  test "queue telemetry observes real claims without exposing the queue or consumer" do
+    queue = queue!()
+    id = make_ref()
+    event = [:graviton_mq, :amqp10, :queue]
+    :ok = :telemetry.attach(id, event, &__MODULE__.observe/4, self())
+    on_exit(fn -> :telemetry.detach(id) end)
+    assert {:ok, :accepted_in_memory} = enqueue(queue, "private")
+    assert {:ok, generation} = Queue.register(queue, "private-consumer", self())
+    assert {:ok, [_]} = Queue.claim(queue, "private-consumer", generation, 1, 4096)
+    assert_receive {^event, %{messages: 1, ready: 1, inflight: 0}, %{status: :ok}}, 1000
+    assert_receive {^event, %{messages: 1, ready: 0, inflight: 1} = metrics, metadata}, 1000
+    assert metadata == %{status: :ok}
+    assert Enum.all?(metrics, fn {_, v} -> is_integer(v) and v >= 0 end)
+  end
+
   test "real process enqueues opaque bytes and separates claim output from settlement" do
     queue = queue!()
     raw = <<0, 255, 99, 0>>
@@ -123,8 +141,8 @@ defmodule GravitonMQ.Runtime.AMQP10.QueueTest do
     assert {:error, :durability_unsupported} =
              Queue.enqueue(queue, "a", format(), %Message.Index{}, true)
 
-    assert {:error, :expiry_unsupported} =
-             Queue.enqueue(queue, "a", format(), %Message.Index{expires_at: 10}, false)
+    assert {:error, :invalid_message} =
+             Queue.enqueue(queue, "a", format(), %Message.Index{expires_at: true}, false)
 
     assert {:ok, :accepted_in_memory} = enqueue(queue, "a")
     assert {:error, :queue_full} = enqueue(queue, "b")
@@ -139,6 +157,36 @@ defmodule GravitonMQ.Runtime.AMQP10.QueueTest do
              })
 
     assert Queue.status(queue).inflight == 1
+  end
+
+  test "expiry wakes watchers without traffic and frees admission capacity" do
+    queue = queue!(max_messages: 1)
+    assert :ok = Queue.watch(queue, self())
+    deadline = System.system_time(:millisecond) + 300
+
+    assert {:ok, :accepted_in_memory} =
+             Queue.enqueue(queue, "ttl", format(), %Message.Index{expires_at: deadline}, false)
+
+    assert_receive {:amqp10_queue_changed, ^queue}
+    assert :ok = Queue.watch_ack(queue, self())
+    assert %{ready: 1, free_messages: 0} = Queue.status(queue)
+    assert_receive {:amqp10_queue_changed, ^queue}, 2_000
+    assert %{ready: 0, bytes: 0, free_messages: 1} = Queue.status(queue)
+    assert {:ok, :accepted_in_memory} = enqueue(queue, "live")
+  end
+
+  test "a claim immediately following an already expired enqueue sees only live messages" do
+    queue = queue!(max_messages: 1)
+    assert {:ok, generation} = Queue.register(queue, "reader", self())
+
+    assert {:ok, :accepted_in_memory} =
+             Queue.enqueue(queue, "gone", format(), %Message.Index{expires_at: 0}, false)
+
+    assert {:ok, []} = Queue.claim(queue, "reader", generation, 1, 4096)
+    assert {:ok, :accepted_in_memory} = enqueue(queue, "live")
+
+    assert {:ok, [{_, %{encoded_content: "live"}, _}]} =
+             Queue.claim(queue, "reader", generation, 1, 4096)
   end
 
   test "release and Modified preserve original bytes and expose bounded deltas to adapter" do

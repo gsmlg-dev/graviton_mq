@@ -111,3 +111,73 @@ the `wal_fault_test.exs` additions, `durable_queue_test.exs` and
 only through a non-repository scratch harness with the platform check stubbed.
 On 2026-11-08 they passed for `696dca0` within the complete required sequence
 on a local NixOS Linux x86_64 host (Elixir 1.18.5/OTP 28).
+
+## Amendment — 2026-12-26: Group commit and snapshot admission
+
+`WAL.commit/2` accepts logical events and `WAL.commit_records/2` accepts
+opaque records. A single WAL owner coalesces already queued requests in
+mailbox order. The first request posts a flush marker immediately. A group
+ends at that marker, at a different command, or when adding a batch would
+exceed 64 requests, 1,024 records or 64 MiB. No group spans multiple WAL
+owners. Each caller receives the final record position of its own batch only
+after the directory sync for the entire group. `durable_through/1` returns
+the highest durable position. The original append and explicit sync API
+remains available. Closing drains outstanding commit waiters but leaves any
+ordinary unsynchronized tail alone.
+
+An invalid batch or pre-write capacity failure excludes only that request.
+Any write or checkpoint failure rejects all waiting commits and poisons the
+owner. A surviving complete prefix remains possible on recovery. Both broker
+adapters retain the distinction between definitive admission failure and
+unknown outcome. AMQP's multi-batch lease release retains one final sync
+after appending all chunks. Per-queue serialization limits opportunities
+for concurrent AMQP callers to share a barrier.
+
+The MQTT broker groups up to 16 consecutive publication decisions in a
+single state projection before invoking the WAL. This permits independent
+publishers to share a synchronization boundary while keeping a single
+state-machine owner. Unchanged projections skip validation and serialization.
+If preparation of a network publication only allocates a pending authorization
+ID, that transient ID needs no separate sync. A changed projection is still
+committed before the associated success or delivery effect.
+Changed projections reserve bounded headroom for recovery clock rebasing,
+loss of online sessions and shared-delivery movement. The compacted header
+and frame count toward the effective limit. If an append encounters the
+hard log limit, the complete new projection can replace the previous
+generation directly via the existing atomic compaction protocol.
+The previous generation stays available until publication of the checkpoint.
+The filesystem must have temporary space for both files.
+
+For AMQP, a replayable event history can be smaller than its equivalent
+snapshot. Skip a non-shrinking optional compaction. A hard-limit replacement
+installs the complete next state. With live leases, preflight the release
+events or the post-release base near the limit. This supersedes the
+2026-11-08 assumption that every valid history must fit its compacted form.
+An old full history with no room for lease cleanup may require a larger
+log limit. See the [AMQP broker guide](../AMQP10_BROKER.md).
+
+Regression coverage lives in `wal_group_commit_test.exs`,
+`broker_checkpoint_test.exs` and `mqtt_persistence_test.exs`. The last
+includes a 20 KiB retained payload with a 65,536 byte snapshot budget and
+a 70,000 byte WAL, two consecutive reopens, and a separate blocked-directory
+sync test correlating a shared broker commit with transition telemetry.
+
+## Amendment — 2026-12-26 — Native ownership and retained leases
+
+Working tree only. Linux writers obtain a directory flock via a small
+first-party NIF shared by the WAL and independent MQTT client. The default
+also requires the previous abstract socket to protect mixed deployments.
+Only fully migrated installations may select the explicit flock-only mode.
+[Native qualification](../qualification/2026-12-26-linux-locks.md) covers
+build prerequisites, owner death and the compatibility boundary.
+
+An AMQP static Source may opt into unsettled-state durability. A second
+log for protocol state would need an atomic commit with queue claims and
+retirements. Instead, a versioned opaque consumer ID and a protocol-neutral
+lease deadline live in the same stream as those claims. A new logical event
+marks the lease active or records its absolute deadline. A compacted queue
+containing retained leases uses a version 2 snapshot inside the existing
+chunk envelope. Older readers cannot resume these histories. The queue
+budgets for both interrupted ownership and eventual release. See
+[durable Source qualification](../qualification/2026-12-26-durable.md)
+for replay, upgrade and failure evidence.

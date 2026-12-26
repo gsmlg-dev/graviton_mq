@@ -86,6 +86,14 @@ defmodule GravitonMQ.MQTTBroker.ConnectionTest do
     assert_ping(healthy)
   end
 
+  test "Topic Alias zero reports the MQTT 5 protocol-specific reason" do
+    %{port: port} = status(broker())
+    socket = connected(port, "alias-zero")
+    :ok = :gen_tcp.send(socket, <<0x30, 7, 0, 1, ?a, 3, 0x23, 0, 0>>)
+    assert %Disconnect{reason_code: 0x94} = receive_packet(socket)
+    assert {:error, :closed} = :gen_tcp.recv(socket, 0, 1000)
+  end
+
   test "oversized announced packets use reason0x95 and preserve another network session" do
     instance = broker(max_packet_size: 128)
     %{owner: owner, port: port} = status(instance)

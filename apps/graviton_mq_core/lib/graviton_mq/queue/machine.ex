@@ -8,7 +8,9 @@ defmodule GravitonMQ.Queue.Machine do
 
   The memory profile rejects durable messages; the local durable profile emits
   logical events whose synchronization is the runtime owner responsibility.
-  Expiry-bearing messages and dead-letter actions are rejected.
+  The owner submits `{:expire, op, unix_ms}` before admission or claim and
+  on the next ready deadline. Outstanding claims remain valid. Dead-letter
+  actions are rejected.
   This profile offers at-least-once responsibility, not disk durability or
   exactly-once processing. Release, disconnect and replacement append unresolved
   messages to the ready tail. Claims select eligible messages in FIFO order,
@@ -82,6 +84,7 @@ defmodule GravitonMQ.Queue.Machine do
       state = %{
         state
         | messages: Map.put(state.messages, message.id, entry),
+          deadlines: track(state.deadlines, message),
           ready: :queue.in(message.id, state.ready),
           ready_count: state.ready_count + 1,
           message_count: state.message_count + 1,
@@ -92,6 +95,21 @@ defmodule GravitonMQ.Queue.Machine do
       {state, [event, {:available, state.node_id}, success(op, :enqueued)]}
     else
       {:error, reason} -> failure(state, op, reason)
+    end
+  end
+
+  def apply(%State{} = state, {:expire, op, through})
+      when is_integer(through) and
+             through in -9_223_372_036_854_775_808..9_223_372_036_854_775_807 do
+    case next_expiry(state) do
+      due when is_integer(due) and due <= through ->
+        case counters(state, 1, 0) do
+          :ok -> expire(state, op, through)
+          {:error, reason} -> failure(state, op, reason)
+        end
+
+      _ ->
+        {state, [success(op, 0)]}
     end
   end
 
@@ -110,6 +128,20 @@ defmodule GravitonMQ.Queue.Machine do
       {state, event} = event(state, "consumer_registered", owner_data(consumer_id, generation))
       {state, effects ++ [event] ++ available(state) ++ [success(op, :registered)]}
     else
+      {:error, reason} -> failure(state, op, reason)
+    end
+  end
+
+  def apply(%State{} = state, {:lease_deadline, op, consumer_id, generation, expires_at_ms}) do
+    with :ok <- owner(state, consumer_id, generation),
+         true <- is_nil(expires_at_ms) or uint?(expires_at_ms),
+         :ok <- counters(state, 1, 0) do
+      deadlines = Map.put(state.lease_deadlines, consumer_id, expires_at_ms)
+      data = Map.put(owner_data(consumer_id, generation), "expires_at_ms", expires_at_ms)
+      {state, event} = event(%{state | lease_deadlines: deadlines}, "lease_deadline/v1", data)
+      {state, [event, success(op, :updated)]}
+    else
+      false -> failure(state, op, :invalid_lease_deadline)
       {:error, reason} -> failure(state, op, reason)
     end
   end
@@ -161,6 +193,67 @@ defmodule GravitonMQ.Queue.Machine do
     failure(state, op, :invalid_command)
   end
 
+  @doc "Earliest Unix millisecond deadline amongst ready messages."
+  def next_expiry(%State{deadlines: deadlines}) do
+    unless :gb_sets.is_empty(deadlines), do: elem(:gb_sets.smallest(deadlines), 0)
+  end
+
+  @doc false
+  def restore_deadlines(%State{} = state) do
+    deadlines =
+      Enum.reduce(:queue.to_list(state.ready), :gb_sets.empty(), fn id, acc ->
+        track(acc, Map.fetch!(state.messages, id).message)
+      end)
+
+    %{state | deadlines: deadlines}
+  end
+
+  defp track(deadlines, %Message{index: %{expires_at: nil}}), do: deadlines
+
+  defp track(deadlines, message),
+    do: :gb_sets.add({message.index.expires_at, message.id}, deadlines)
+
+  defp untrack(deadlines, %Message{index: %{expires_at: nil}}), do: deadlines
+
+  defp untrack(deadlines, message),
+    do: :gb_sets.delete({message.index.expires_at, message.id}, deadlines)
+
+  # One bounded event replays the same sweep against exactly the same ready set.
+  # Avoid a FIFO scan on the normal path where no message is due.
+  defp expire(state, op, through) do
+    {messages, deadlines, bytes} =
+      discard_due(state.messages, state.deadlines, state.bytes, through)
+
+    count = state.message_count - map_size(messages)
+    ready = :queue.filter(&Map.has_key?(messages, &1), state.ready)
+
+    state = %{
+      state
+      | messages: messages,
+        deadlines: deadlines,
+        bytes: bytes,
+        message_count: map_size(messages),
+        ready: ready,
+        ready_count: state.ready_count - count
+    }
+
+    {state, event} =
+      event(state, "messages_expired/v1", %{"through" => through, "count" => count})
+
+    {state, [event, success(op, count)]}
+  end
+
+  defp discard_due(messages, deadlines, bytes, through) do
+    case not :gb_sets.is_empty(deadlines) && :gb_sets.smallest(deadlines) do
+      {deadline, id} = key when deadline <= through ->
+        {entry, messages} = Map.pop!(messages, id)
+        discard_due(messages, :gb_sets.delete(key, deadlines), bytes - entry.cost, through)
+
+      _ ->
+        {messages, deadlines, bytes}
+    end
+  end
+
   defp validate_options(options) do
     if is_list(options) and length(options) <= map_size(@defaults) + 2 and
          Keyword.keyword?(options) and
@@ -203,8 +296,9 @@ defmodule GravitonMQ.Queue.Machine do
       durable and profile != :local_durable ->
         {:error, :durability_unsupported}
 
-      index.expires_at != nil ->
-        {:error, :expiry_unsupported}
+      index.expires_at != nil and
+          index.expires_at not in -9_223_372_036_854_775_808..9_223_372_036_854_775_807 ->
+        {:error, :invalid_message}
 
       byte_size(content) > limit ->
         {:error, :message_too_large}
@@ -270,24 +364,31 @@ defmodule GravitonMQ.Queue.Machine do
       else: {:error, :invalid_claim}
   end
 
-  defp select(_state, _consumer_id, _generation, 0, _bytes), do: {[], []}
-
   defp select(state, consumer_id, generation, slots, bytes) do
-    {selected, kept, _, _} =
-      Enum.reduce(:queue.to_list(state.ready), {[], [], slots, bytes}, fn id,
-                                                                          {selected, kept, slots,
-                                                                           bytes} ->
-        entry = Map.fetch!(state.messages, id)
+    select(state.ready, state.messages, {consumer_id, generation}, slots, bytes, [], [])
+  end
 
-        if slots > 0 and entry.cost <= bytes and
-             not MapSet.member?(entry.exclusions, {consumer_id, generation}) do
-          {[id | selected], kept, slots - 1, bytes - entry.cost}
+  # A single-credit consumer normally needs only the head. Keep the untouched
+  # suffix and put skipped entries back in order rather than copying every ID.
+  defp select(ready, _messages, _lease, slots, bytes, selected, skipped)
+       when slots == 0 or bytes == 0 do
+    {Enum.reverse(selected), Enum.reduce(skipped, ready, &:queue.in_r/2)}
+  end
+
+  defp select(ready, messages, lease, slots, bytes, selected, skipped) do
+    case :queue.out(ready) do
+      {:empty, _} ->
+        {Enum.reverse(selected), :queue.from_list(Enum.reverse(skipped))}
+
+      {{:value, id}, rest} ->
+        entry = Map.fetch!(messages, id)
+
+        if entry.cost <= bytes and not MapSet.member?(entry.exclusions, lease) do
+          select(rest, messages, lease, slots - 1, bytes - entry.cost, [id | selected], skipped)
         else
-          {selected, [id | kept], slots, bytes}
+          select(rest, messages, lease, slots, bytes, selected, [id | skipped])
         end
-      end)
-
-    {Enum.reverse(selected), Enum.reverse(kept)}
+    end
   end
 
   defp attempt_capacity(state, selected) do
@@ -302,7 +403,7 @@ defmodule GravitonMQ.Queue.Machine do
   defp claim_selected(state, op, consumer_id, generation, selected, kept) do
     state = %{
       state
-      | ready: :queue.from_list(kept),
+      | ready: kept,
         ready_count: state.ready_count - length(selected)
     }
 
@@ -317,6 +418,7 @@ defmodule GravitonMQ.Queue.Machine do
         state = %{
           state
           | messages: Map.put(state.messages, id, entry),
+            deadlines: untrack(state.deadlines, entry.message),
             claims: Map.put(state.claims, delivery_ref, claim),
             delivery_sequence: sequence
         }
@@ -476,6 +578,7 @@ defmodule GravitonMQ.Queue.Machine do
     %{
       state
       | messages: Map.put(state.messages, id, %{entry | status: :ready}),
+        deadlines: track(state.deadlines, entry.message),
         claims: Map.delete(state.claims, ref),
         ready: :queue.in(id, state.ready),
         ready_count: state.ready_count + 1
@@ -497,7 +600,11 @@ defmodule GravitonMQ.Queue.Machine do
          %{entry | exclusions: MapSet.delete(entry.exclusions, {consumer_id, old_generation})}}
       end)
 
-    state = %{state | messages: messages}
+    state = %{
+      state
+      | messages: messages,
+        lease_deadlines: Map.delete(state.lease_deadlines, consumer_id)
+    }
 
     {state, effects} =
       Enum.reduce(owned, {state, []}, fn {ref, claim}, {state, effects} ->

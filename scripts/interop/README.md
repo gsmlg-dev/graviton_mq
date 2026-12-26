@@ -6,7 +6,8 @@ Python 3.12+, Java 21, CMake, a C/C++ compiler, pkg-config, OpenSSL, libffi and
 cJSON development headers. The local durability profile requires Linux.
 
 `prepare.py` downloads checksum-pinned Mosquitto 2.1.2 and Artemis 2.41.0,
-builds Mosquitto with TLS and installs hash-pinned Paho 2.1.0 and Qpid Proton
+builds Mosquitto with TLS and its built-in WebSocket implementation,
+and installs hash-pinned Paho 2.1.0 and Qpid Proton
 0.40.0 in a separate virtual environment. Proton must have TLS support.
 Its CFFI build prerequisites are installed before its source build.
 
@@ -69,3 +70,54 @@ installs the corresponding development packages.
 The workflow definition is a runnable qualification path. Local success does
 not establish a hosted Actions result or publication. See
 [the support matrix](../../docs/CAPABILITIES.md) for the checks actually run.
+
+## MQTT client transports
+
+The pinned Mosquitto job includes an MQTT 3.1.1 TCP test. For explicit WS
+and WSS coverage, use an independent Mix host with
+`{:http_web_socket, "== 1.0.0-rc.17"}` compiled in its dev profile. Set
+`WS_HOST` to its absolute directory. With the Mosquitto environment from
+`prepare.py` (including `GRAVITON_MOSQUITTO_BIN` and `LD_LIBRARY_PATH`),
+run from the umbrella root.
+
+```bash
+MIX_ENV=test mix compile
+GRAVITON_REQUIRE_MQTT_WS_INTEROP=1 \
+elixir -pa "$WS_HOST/_build/dev/lib/*/ebin" -pa '_build/test/lib/*/ebin' -e '
+  Mix.start()
+  {:ok, _} = Application.ensure_all_started(:http_web_socket)
+  root = "apps/graviton_mq_client/test"
+  Code.require_file("test_helper.exs", root)
+  Code.require_file("mqtt_websocket_test.exs", root)
+  Code.require_file("mqtt_transport_mosquitto_test.exs", root)
+'
+```
+
+The command requires the optional driver and a WS-enabled broker. It runs
+five transport tests against Mosquitto and five local configuration and wire
+tests. The external tests verify the client protocol level in Mosquitto's
+log and exchange QoS 2 traffic in both directions with independent
+`mosquitto_pub` and `mosquitto_sub` processes. The CLI peers use MQTT 5.
+The client uses MQTT 3.1.1 over TCP and both MQTT 3.1.1 and 5.0 over WS
+and verified WSS. The separate HTTP host leaves the umbrella dependencies
+unchanged.
+
+## MQTT broker WebSocket checks
+
+For the broker test, compile an independent host with `gaoxy_http 0.16.10`
+and its Plug dependencies. Set `GAOXY_HOST` to its absolute directory and
+`GRAVITON_PAHO_PYTHON` to Python with Paho 2.1.0. Run on a host where Gaoxy
+can obtain system memory and controller data. The tests start a loopback
+listener, require the mqtt subprotocol and exchange QoS 0, 1 and 2 with both
+versions. No third-party HTTP server starts as part of the broker application.
+
+```bash
+MIX_ENV=test mix compile
+GRAVITON_REQUIRE_MQTT_WS_BROKER=1 \
+elixir -pa "$GAOXY_HOST/_build/dev/lib/*/ebin" -pa '_build/test/lib/*/ebin' -e '
+  Mix.start()
+  root = "apps/graviton_mq/test"
+  Code.require_file("test_helper.exs", root)
+  Code.require_file("graviton_mq/mqtt_versions_paho_test.exs", root)
+'
+```

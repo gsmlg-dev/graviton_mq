@@ -15,6 +15,390 @@ defmodule GravitonMQ.AMQP10.RuntimeTest do
     assert {:error, :amqp10_not_enabled} = GravitonMQ.amqp10_status(instance)
   end
 
+  test "non-closing detach and reattach reauthorize both link roles and reset credit" do
+    parent = self()
+
+    authorize = fn _, action, address ->
+      send(parent, {:authorize_link, action, address})
+      :allow
+    end
+
+    broker = broker!(authorize: authorize)
+    publisher = client!(broker)
+    receiver = client!(broker)
+    sender = attach!(publisher, "publisher", :sender)
+    reader = attach!(receiver, "reader", :receiver)
+    assert_receive {:authorize_link, :send, "orders"}
+    assert_receive {:authorize_link, :receive, "orders"}
+
+    for n <- 1..2 do
+      raw = message("round-#{n}")
+
+      assert {:ok, %Outcome.Accepted{}} =
+               operation(Client.send_message(publisher, 0, sender, raw), publisher)
+
+      refute_receive {:graviton_mq, ^receiver, {:delivery, _, _, _, _, _}}, 30
+      assert {:ok, 1} = operation(Client.request(receiver, 0, reader, 1, 1_048_576), receiver)
+      assert_receive {:graviton_mq, ^receiver, {:delivery, ref, 0, ^reader, ^raw, _}}, 2_000
+      assert {:error, :suspend_not_admitted} = Client.suspend(receiver, 0, reader)
+      assert {:ok, _} = operation(Client.settle(receiver, ref, %Outcome.Accepted{}), receiver)
+      eventually!(fn -> queue_status(broker).messages == 0 end)
+      assert {:ok, ^reader} = operation(Client.suspend(receiver, 0, reader), receiver)
+      assert {:ok, ^sender} = operation(Client.suspend(publisher, 0, sender), publisher)
+      eventually!(fn -> queue_status(broker).consumers == 0 end)
+
+      assert {:error, :attach_not_admitted} =
+               Client.attach(receiver, 0, "reader", :receiver, address: Value.string("changed"))
+
+      if n == 1 do
+        assert {:error, :recovery_not_admitted} =
+                 Client.recover_link(receiver, 0, "reader", :sender)
+
+        assert {:ok, ^sender} =
+                 operation(Client.recover_link(publisher, 0, "publisher", :sender), publisher)
+
+        assert {:ok, ^reader} =
+                 operation(Client.recover_link(receiver, 0, "reader", :receiver), receiver)
+
+        assert %{intent: %{links: 1}} = Client.status(receiver)
+        assert %{intent: %{links: 1}} = Client.status(publisher)
+      else
+        assert ^sender = attach!(publisher, "publisher", :sender)
+        assert ^reader = attach!(receiver, "reader", :receiver)
+      end
+
+      assert_receive {:authorize_link, :send, "orders"}
+      assert_receive {:authorize_link, :receive, "orders"}
+    end
+
+    assert {:ok, ^reader} = operation(Client.detach(receiver, 0, reader), receiver)
+    assert {:ok, ^sender} = operation(Client.detach(publisher, 0, sender), publisher)
+  end
+
+  test "a suspended receiver cannot recover after access is revoked" do
+    access = :atomics.new(1, [])
+
+    broker =
+      broker!(
+        authorize: fn _, :receive, "orders" ->
+          if :atomics.add_get(access, 1, 1) == 1, do: :allow, else: :deny
+        end
+      )
+
+    receiver = client!(broker)
+    reader = attach!(receiver, "reader", :receiver)
+    assert {:ok, ^reader} = operation(Client.suspend(receiver, 0, reader), receiver)
+
+    assert {:error, :unsupported_link} =
+             operation(Client.recover_link(receiver, 0, "reader", :receiver), receiver)
+
+    assert :atomics.get(access, 1) == 2
+    assert %{intent: %{links: 0}} = Client.status(receiver)
+    eventually!(fn -> queue_status(broker).consumers == 0 end)
+  end
+
+  test "a recovered link resumes the same unsettled tag only after fresh credit" do
+    parent = self()
+
+    broker =
+      broker!(
+        max_recoverable_links: 1,
+        authorize: fn _, action, _ ->
+          send(parent, {:access, action})
+          :allow
+        end
+      )
+
+    {client, conn, identity} = recovering_receiver(broker, 10)
+    assert_receive {:access, :receive}
+    raw = message(:binary.copy("resumed", 250))
+    {old, tag} = send_and_receive(broker, client, identity, raw)
+    Process.exit(conn, :kill)
+    assert_receive {:graviton_mq, ^client, {:reconnecting, 1}}, 2_000
+    assert_receive {:graviton_mq, ^client, {:restore_complete, %{failed: 0}}}, 3_000
+    assert_receive {:access, :receive}
+    assert {:error, :stale_delivery} = Client.settle(client, old, %Outcome.Accepted{})
+    assert %{messages: 1, ready: 0, inflight: 1, consumers: 1} = queue_status(broker)
+    refute_receive {:graviton_mq, ^client, {:delivery, _, _, _, _, _}}, 60
+    assert {:ok, 1} = operation(Client.request(client, 0, identity, 1, 1_048_576), client)
+
+    assert_receive {:graviton_mq, ^client,
+                    {:delivery, fresh, 0, ^identity, ^raw, %{delivery_tag: ^tag, resumed: true}}},
+                   2_000
+
+    refute fresh == old
+    assert {:ok, _} = operation(Client.settle(client, fresh, %Outcome.Accepted{}), client)
+    eventually!(fn -> queue_status(broker).messages == 0 end)
+    assert {:ok, %{suspended_links: 0}} = GravitonMQ.amqp10_status(broker)
+    assert {:ok, _} = operation(Client.detach(client, 0, identity), client)
+    eventually!(fn -> queue_status(broker).consumers == 0 end)
+  end
+
+  test "lost receiver with no reconnect releases its lease at the negotiated timeout" do
+    broker = broker!(max_recoverable_links: 1)
+    {client, _, identity} = recovering_receiver(broker, 1)
+    send_and_receive(broker, client, identity, message("orphan"))
+    :ok = GenServer.stop(client)
+    eventually!(fn -> match?({:ok, %{suspended_links: 1}}, GravitonMQ.amqp10_status(broker)) end)
+    assert %{inflight: 1, ready: 0} = queue_status(broker)
+    eventually!(fn -> match?(%{inflight: 0, ready: 1, consumers: 0}, queue_status(broker)) end)
+    assert {:ok, %{suspended_links: 0}} = GravitonMQ.amqp10_status(broker)
+  end
+
+  test "a parked claim never outlives its message expiry" do
+    broker = broker!(max_recoverable_links: 1)
+    {client, _, identity} = recovering_receiver(broker, 30)
+    queue = child(amqp_supervisor(broker), {Queue, "orders"})
+    raw = message("short lived")
+    expiry = System.system_time(:millisecond) + 800
+
+    assert {:ok, :accepted_in_memory} =
+             Queue.enqueue(
+               queue,
+               raw,
+               %GravitonMQ.Core.Message.Format{family: "amqp-1.0", identifier: 0},
+               %GravitonMQ.Core.Message.Index{
+                 routing: %{"address" => "orders"},
+                 expires_at: expiry
+               },
+               false
+             )
+
+    assert {:ok, 1} = operation(Client.request(client, 0, identity, 1, 1_048_576), client)
+    assert_receive {:graviton_mq, ^client, {:delivery, _, 0, ^identity, ^raw, _}}, 2_000
+    :ok = GenServer.stop(client)
+    eventually!(fn -> match?({:ok, %{suspended_links: 1}}, GravitonMQ.amqp10_status(broker)) end)
+    eventually!(fn -> match?(%{messages: 0, inflight: 0, consumers: 0}, queue_status(broker)) end)
+    assert {:ok, %{suspended_links: 0}} = GravitonMQ.amqp10_status(broker)
+  end
+
+  test "an idle receiver restores with an empty map and receives ordinary deliveries" do
+    broker = broker!(max_recoverable_links: 1)
+    {client, conn, identity} = recovering_receiver(broker, 10)
+    Process.exit(conn, :kill)
+    assert_receive {:graviton_mq, ^client, {:restore_complete, %{failed: 0}}}, 3_000
+    {ref, _} = send_and_receive(broker, client, identity, message("fresh"))
+    assert {:ok, _} = operation(Client.settle(client, ref, %Outcome.Accepted{}), client)
+    eventually!(fn -> queue_status(broker).messages == 0 end)
+  end
+
+  test "recovery is opt-in and active links count toward the limit" do
+    for cap <- [0, 1] do
+      broker = broker!(if cap == 0, do: [], else: [max_recoverable_links: cap])
+      if cap == 1, do: recovering_receiver(broker, 5)
+      peer = client!(broker)
+
+      assert {:error, _} =
+               operation(
+                 Client.attach(peer, 0, "extra", :receiver,
+                   address: Value.string("orders"),
+                   resume_timeout: 5
+                 ),
+                 peer
+               )
+
+      assert queue_status(broker).consumers == cap
+    end
+  end
+
+  test "reconnect cannot bypass revoked authorization or consume a retained delivery" do
+    allowed = :atomics.new(1, [])
+
+    broker =
+      broker!(
+        max_recoverable_links: 1,
+        authorize: fn _, _, _ ->
+          if :atomics.get(allowed, 1) == 0, do: :allow, else: :deny
+        end
+      )
+
+    {client, conn, identity} = recovering_receiver(broker, 1)
+    send_and_receive(broker, client, identity, message("denied"))
+    :atomics.put(allowed, 1, 1)
+    Process.exit(conn, :kill)
+    assert_receive {:graviton_mq, ^client, {:restored, {:link, 0, ^identity}, {:error, _}}}, 2_000
+    eventually!(fn -> match?(%{ready: 1, inflight: 0}, queue_status(broker)) end)
+    refute_received {:graviton_mq, ^client, {:delivery, _, _, _, _, _}}
+  end
+
+  test "a memory broker refuses a durable source without silently downgrading" do
+    broker = broker!(max_recoverable_links: 2)
+    client = client!(broker)
+
+    assert {:error, _} =
+             operation(
+               Client.attach(client, 0, "durable", :receiver,
+                 address: Value.string("orders"),
+                 durable_terminus: true,
+                 resume_timeout: 30
+               ),
+               client
+             )
+
+    assert %{consumers: 0} = queue_status(broker)
+    assert {:ok, %{suspended_links: 0}} = GravitonMQ.amqp10_status(broker)
+  end
+
+  @tag :tmp_dir
+  test "sixteen durable deliveries recover after losing the Manager, then settle in reverse order",
+       %{tmp_dir: path} do
+    broker =
+      broker!(
+        max_recoverable_links: 1,
+        listeners: [[transport: :tcp, ip: {127, 0, 0, 1}, port: free_port()]],
+        persistence: [directory: path, stream_id: "sixteen"]
+      )
+
+    {client, _, identity} = recovering_receiver(broker, 20, true)
+    queue = child(amqp_supervisor(broker), {Queue, "orders"})
+    Enum.each(1..17, fn n -> enqueue!(queue, message(<<n>>), nil) end)
+    assert {:ok, 16} = operation(Client.request(client, 0, identity, 16, 1_048_576), client)
+    previous = receive_batch(client, identity, 16, false)
+    assert length(Enum.uniq_by(previous, &elem(&1, 1))) == 16
+    assert %{inflight: 16, ready: 1} = queue_status(broker)
+    Process.exit(child(amqp_supervisor(broker), Broker), :kill)
+    assert_receive {:graviton_mq, ^client, {:restore_complete, %{failed: 0}}}, 4_000
+    assert %{inflight: 16, ready: 1, consumers: 1} = queue_status(broker)
+    refute_receive {:graviton_mq, ^client, {:delivery, _, _, _, _, _}}, 60
+    assert {:ok, 16} = operation(Client.request(client, 0, identity, 16, 1_048_576), client)
+    recovered = receive_batch(client, identity, 16, true)
+
+    assert Enum.map(recovered, &Tuple.delete_at(&1, 2)) ==
+             Enum.map(previous, &Tuple.delete_at(&1, 2))
+
+    for {_, _, ref} <- previous do
+      assert {:error, :stale_delivery} = Client.settle(client, ref, %Outcome.Accepted{})
+    end
+
+    ops =
+      for {_, _, ref} <- Enum.reverse(recovered),
+          do: Client.settle(client, ref, %Outcome.Accepted{})
+
+    for op <- ops, do: assert({:ok, _} = operation(op, client))
+    eventually!(fn -> match?(%{ready: 1, inflight: 0}, queue_status(broker)) end)
+    assert {:ok, 1} = operation(Client.request(client, 0, identity, 1, 1_048_576), client)
+    [{last, _, ref}] = receive_batch(client, identity, 1, false)
+    assert last == message(<<17>>)
+    assert {:ok, _} = operation(Client.settle(client, ref, %Outcome.Accepted{}), client)
+    assert {:ok, _} = operation(Client.detach(client, 0, identity), client)
+    eventually!(fn -> match?(%{messages: 0, consumers: 0}, queue_status(broker)) end)
+  end
+
+  @tag :tmp_dir
+  test "parked message deadlines are independent of each other and the durable source",
+       %{tmp_dir: path} do
+    broker =
+      broker!(max_recoverable_links: 1, persistence: [directory: path, stream_id: "expiry"])
+
+    {client, _, identity} = recovering_receiver(broker, 30, true)
+    queue = child(amqp_supervisor(broker), {Queue, "orders"})
+    enqueue!(queue, message("short"), System.system_time(:millisecond) + 850)
+    enqueue!(queue, message("long"), nil)
+    assert {:ok, 2} = operation(Client.request(client, 0, identity, 2, 1_048_576), client)
+    assert length(receive_batch(client, identity, 2, false)) == 2
+    :ok = GenServer.stop(client)
+
+    eventually!(fn ->
+      match?(%{messages: 1, inflight: 1, ready: 0, consumers: 1}, queue_status(broker))
+    end)
+
+    assert {:ok, %{suspended_links: 1}} = GravitonMQ.amqp10_status(broker)
+  end
+
+  @tag :tmp_dir
+  test "expiry after reconciliation aborts only the agreed tag when credit resumes",
+       %{tmp_dir: path} do
+    broker = broker!(max_recoverable_links: 1, persistence: [directory: path, stream_id: "abort"])
+    {client, conn, identity} = recovering_receiver(broker, 30, true)
+    queue = child(amqp_supervisor(broker), {Queue, "orders"})
+    at = System.system_time(:millisecond) + 1_500
+    enqueue!(queue, message("expired after Attach"), at)
+    enqueue!(queue, message("sibling"), nil)
+    assert {:ok, 2} = operation(Client.request(client, 0, identity, 2, 1_048_576), client)
+    [_, {body, tag, _}] = receive_batch(client, identity, 2, false)
+    Process.exit(conn, :kill)
+    assert_receive {:graviton_mq, ^client, {:restore_complete, %{failed: 0}}}, 3_000
+    assert System.system_time(:millisecond) < at
+    Process.sleep(max(0, at - System.system_time(:millisecond) + 20))
+    assert {:ok, 2} = operation(Client.request(client, 0, identity, 2, 1_048_576), client)
+    assert_receive {:graviton_mq, ^client, {:session, 0, {:aborted, ^identity, _}}}, 2_000
+    [{^body, ^tag, ref}] = receive_batch(client, identity, 1, true)
+    assert {:ok, _} = operation(Client.settle(client, ref, %Outcome.Accepted{}), client)
+    eventually!(fn -> match?(%{messages: 0, inflight: 0, consumers: 1}, queue_status(broker)) end)
+  end
+
+  defp enqueue!(queue, raw, expires) do
+    assert {:ok, {:accepted_durable, _}} =
+             Queue.enqueue(
+               queue,
+               raw,
+               %GravitonMQ.Core.Message.Format{family: "amqp-1.0", identifier: 0},
+               %GravitonMQ.Core.Message.Index{
+                 routing: %{"address" => "orders"},
+                 expires_at: expires
+               },
+               true
+             )
+  end
+
+  defp receive_batch(client, identity, count, resumed?) do
+    for _ <- 1..count do
+      assert_receive {:graviton_mq, ^client,
+                      {:delivery, ref, 0, ^identity, raw, %{delivery_tag: tag} = meta}},
+                     2_000
+
+      assert Map.get(meta, :resumed, false) == resumed?
+      {raw, tag, ref}
+    end
+  end
+
+  defp recovering_receiver(broker, seconds, durable \\ false) do
+    {:ok, %{listeners: [%{port: port}]}} = GravitonMQ.amqp10_status(broker)
+
+    client =
+      start_supervised!(
+        {Client,
+         host: {127, 0, 0, 1},
+         port: port,
+         container_id: "stable-reader",
+         max_frame_size: 512,
+         reconnect: [max_attempts: 2, delay: 150, max_delay: 150]},
+        id: make_ref()
+      )
+
+    assert_receive {:graviton_mq, ^client, {:connected, _}}, 2_000
+    assert {:ok, 0} = operation(Client.open_session(client, 0), client)
+
+    assert {:ok, identity} =
+             operation(
+               Client.attach(client, 0, "recover", :receiver,
+                 address: Value.string("orders"),
+                 max_message_bytes: 65_536,
+                 durable_terminus: durable,
+                 resume_timeout: seconds
+               ),
+               client
+             )
+
+    [{_, conn, _, _}] =
+      broker |> amqp_supervisor() |> child(:connections) |> DynamicSupervisor.which_children()
+
+    {client, conn, identity}
+  end
+
+  defp send_and_receive(broker, client, identity, raw) do
+    peer = client!(broker)
+    link = attach!(peer, "publisher", :sender)
+    assert {:ok, %Outcome.Accepted{}} = operation(Client.send_message(peer, 0, link, raw), peer)
+    assert {:ok, 1} = operation(Client.request(client, 0, identity, 1, 1_048_576), client)
+
+    assert_receive {:graviton_mq, ^client,
+                    {:delivery, ref, 0, ^identity, ^raw, %{delivery_tag: tag}}},
+                   2_000
+
+    {ref, tag}
+  end
+
   test "the runtime commits before Accepted and retires only after a receiver outcome" do
     broker = broker!()
     sender = client!(broker)
@@ -147,6 +531,44 @@ defmodule GravitonMQ.AMQP10.RuntimeTest do
     eventually!(fn -> Queue.status(queue).messages == 0 end)
   end
 
+  test "a delivery expiring under writer backpressure leaves credit available" do
+    broker = broker!(endpoint_options: [max_frame_size: 512, session_options: [max_fragments: 2]])
+    receiver = client!(broker)
+    link = attach!(receiver, "receiver", :receiver)
+    supervisor = amqp_supervisor(broker)
+
+    [{_, connection, _, _}] =
+      supervisor |> child(:connections) |> DynamicSupervisor.which_children()
+
+    queue = child(supervisor, {Queue, "orders"})
+    {generation, write_id} = occupy_writer(connection, 200)
+    deadline = System.system_time(:millisecond) + 750
+    live = message("live")
+
+    for {raw, expiry} <- [{message(:binary.copy("x", 700)), deadline}, {live, nil}] do
+      assert {:ok, :accepted_in_memory} =
+               Queue.enqueue(
+                 queue,
+                 raw,
+                 %GravitonMQ.Core.Message.Format{family: "amqp-1.0", identifier: 0},
+                 %GravitonMQ.Core.Message.Index{
+                   routing: %{"address" => "orders"},
+                   expires_at: expiry
+                 },
+                 false
+               )
+    end
+
+    assert {:ok, 1} = operation(Client.request(receiver, 0, link, 1, 1_048_576), receiver)
+    eventually!(fn -> match?(%{messages: 2, inflight: 1}, Queue.status(queue)) end)
+    eventually!(fn -> Queue.status(queue).messages == 1 end)
+    send(connection, {:amqp10_write, generation, write_id, :ok})
+    assert_receive {:graviton_mq, ^receiver, {:delivery, ref, 0, ^link, raw, _}}, 2_000
+    assert raw == live
+    assert {:ok, _} = operation(Client.settle(receiver, ref, %Outcome.Accepted{}), receiver)
+    eventually!(fn -> Queue.status(queue).messages == 0 end)
+  end
+
   test "a pending delivery survives another Link advancing its wire ID constructor" do
     broker = broker!(endpoint_options: [max_frame_size: 512, session_options: [max_fragments: 2]])
     receiver = client!(broker)
@@ -248,26 +670,67 @@ defmodule GravitonMQ.AMQP10.RuntimeTest do
     eventually!(fn -> match?(%{ready: 1, inflight: 0, consumers: 0}, Queue.status(queue)) end)
   end
 
-  test "memory admission explicitly rejects durability, TTL and absolute expiry" do
+  test "memory admission accepts expiry and discards stale publications before delivery" do
     broker = broker!()
     sender = client!(broker)
     link = attach!(sender, "publisher", :sender)
 
+    {:ok, durable} = MessageCodec.encode_sections([{:header, Value.list([Value.boolean(true)])}])
+
+    assert {:ok,
+            %Outcome.Rejected{error: %{condition: %Value{value: "amqp:precondition-failed"}}}} =
+             operation(Client.send_message(sender, 0, link, durable), sender)
+
     headers = [
-      [{:header, Value.list([Value.boolean(true)])}],
-      [{:header, Value.list([Value.null(), Value.null(), Value.uint(1)])}],
-      [{:properties, Value.list(List.duplicate(Value.null(), 8) ++ [Value.timestamp(0)])}]
+      [{:header, Value.list([Value.null(), Value.null(), Value.uint(0)])}],
+      [{:properties, Value.list(List.duplicate(Value.null(), 8) ++ [Value.timestamp(0)])}],
+      [
+        {:header, Value.list([Value.null(), Value.null(), Value.uint(60_000)])},
+        {:properties, Value.list(List.duplicate(Value.null(), 8) ++ [Value.timestamp(-1)])}
+      ]
     ]
 
     for sections <- headers do
-      {:ok, raw} = MessageCodec.encode_sections(sections ++ [{:data, Value.binary("rejected")}])
+      {:ok, raw} = MessageCodec.encode_sections(sections ++ [{:data, Value.binary("expired")}])
 
-      assert {:ok,
-              %Outcome.Rejected{error: %{condition: %Value{value: "amqp:precondition-failed"}}}} =
+      assert {:ok, %Outcome.Accepted{}} =
                operation(Client.send_message(sender, 0, link, raw), sender)
 
       assert queue_status(broker).messages == 0
     end
+
+    absolute = System.system_time(:millisecond) + 30_000
+    properties = Value.list(List.duplicate(Value.null(), 8) ++ [Value.timestamp(absolute)])
+
+    {:ok, raw} =
+      MessageCodec.encode_sections([
+        {:header, Value.list([Value.null(), Value.null(), Value.uint(60_000)])},
+        {:properties, properties},
+        {:data, Value.binary("live")}
+      ])
+
+    assert {:ok, %Outcome.Accepted{}} =
+             operation(Client.send_message(sender, 0, link, raw), sender)
+
+    receiver = client!(broker)
+    reader = attach!(receiver, "reader", :receiver)
+    assert {:ok, 1} = operation(Client.request(receiver, 0, reader, 1, 1_048_576), receiver)
+
+    assert_receive {:graviton_mq, ^receiver, {:delivery, reference, 0, ^reader, forwarded, _}},
+                   2_000
+
+    assert {:ok,
+            %{
+              sections: [
+                {:header, %{value: [_, _, ttl]}},
+                {:properties, ^properties},
+                {:data, %{value: "live"}}
+              ]
+            }, <<>>} = MessageCodec.decode(forwarded)
+
+    assert ttl.type == :uint and ttl.value in 1..30_000
+    assert {:ok, _} = operation(Client.settle(receiver, reference, %Outcome.Accepted{}), receiver)
+    eventually!(fn -> queue_status(broker).messages == 0 end)
   end
 
   test "an asynchronous ACL is bounded and its timeout denies before granting credit" do

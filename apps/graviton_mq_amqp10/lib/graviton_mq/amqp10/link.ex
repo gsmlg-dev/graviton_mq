@@ -22,6 +22,11 @@ defmodule GravitonMQ.AMQP10.Link do
     :detach_operation,
     :admission_token,
     :partial,
+    :local_unsettled,
+    :remote_unsettled,
+    resume_tags: [],
+    suspending?: false,
+    reattaching?: false,
     error_detach?: false,
     error_incoming_ids: MapSet.new(),
     error_outgoing_ids: MapSet.new(),
@@ -54,6 +59,9 @@ defmodule GravitonMQ.AMQP10.Link do
             GravitonMQ.AMQP10.Terminus.Target.t()
             | GravitonMQ.AMQP10.Value.described_value()
             | nil,
+          local_unsettled: GravitonMQ.AMQP10.Value.map_value() | nil,
+          remote_unsettled: GravitonMQ.AMQP10.Value.map_value() | nil,
+          resume_tags: [GravitonMQ.AMQP10.Value.binary_value()],
           sender_settle_mode: GravitonMQ.AMQP10.Settlement.sender_mode() | nil,
           receiver_settle_mode: GravitonMQ.AMQP10.Settlement.receiver_mode() | nil
         }

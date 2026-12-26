@@ -30,6 +30,113 @@ defmodule GravitonMQ.AMQP10.RuntimeBoundariesTest do
     eventually!(fn -> queue_status(instance).messages == 0 end)
   end
 
+  test "sparse arrivals rotate among competing consumers, even with one route per pump" do
+    for budget <- [1, 16] do
+      instance = broker!(max_pump_actions: budget)
+      sender = client!(instance)
+      send_link = attach!(sender, "publisher", :sender)
+      receiver = client!(instance)
+
+      links =
+        for i <- 1..3 do
+          link = attach!(receiver, "competitor-#{i}", :receiver, max_message_bytes: 1_024)
+          assert {:ok, 9} = operation(Client.request(receiver, 0, link, 9, 9 * 1_024), receiver)
+          link
+        end
+
+      # Every Link could take the entire stream. Await each settlement so
+      # fairness cannot come from one receiver running out of credit or time.
+      seen =
+        for i <- 1..9 do
+          raw = message(<<i>>)
+
+          assert {:ok, %Outcome.Accepted{}} =
+                   operation(Client.send_message(sender, 0, send_link, raw), sender)
+
+          assert_receive {:graviton_mq, ^receiver, {:delivery, delivery, 0, link, ^raw, _}}, 1_000
+
+          assert {:ok, _} =
+                   operation(Client.settle(receiver, delivery, %Outcome.Accepted{}), receiver)
+
+          eventually!(fn -> queue_status(instance).messages == 0 end)
+          link
+        end
+
+      assert Enum.frequencies(seen) == Map.new(links, &{&1, 3})
+    end
+  end
+
+  test "publisher credit resumes when a recently active receiver stops requesting deliveries" do
+    instance = broker!(max_pump_actions: 1)
+    sender = client!(instance)
+    send_link = attach!(sender, "publisher", :sender)
+    raw = message("waiting for credit")
+
+    publish = fn ->
+      assert {:ok, %Outcome.Accepted{}} =
+               operation(Client.send_message(sender, 0, send_link, raw), sender, 2_000)
+    end
+
+    for _ <- 1..5, do: publish.()
+    receiver = client!(instance)
+    link = attach!(receiver, "one delivery", :receiver)
+    assert {:ok, 1} = operation(Client.request(receiver, 0, link, 1, 1_048_576), receiver)
+    assert_receive {:graviton_mq, ^receiver, {:delivery, delivery, 0, ^link, ^raw, _}}, 1_000
+    assert {:ok, _} = operation(Client.settle(receiver, delivery, %Outcome.Accepted{}), receiver)
+    eventually!(fn -> queue_status(instance).messages == 4 end)
+
+    # The first publish can use previously granted credit. The next needs
+    # fresh credit despite an unconsumed backlog and no more receiver traffic.
+    publish.()
+    publish.()
+    assert %{ready: 6, inflight: 0} = queue_status(instance)
+  end
+
+  @tag :tmp_dir
+  test "durable publisher credits share a window and release slots on detach", %{tmp_dir: root} do
+    instance =
+      broker!(
+        max_pump_actions: 1,
+        endpoint_options: [max_frame_size: 512, session_options: [max_message_bytes: 16_384]],
+        persistence: [directory: Path.join(root, "queue"), stream_id: "credit-window"]
+      )
+
+    {queue, manager} = owners(instance)
+    client = client!(instance)
+    attach!(client, "consumer", :receiver)
+    senders = for i <- 1..8, do: attach!(client, "publisher-#{i}", :sender)
+
+    credited = fn link ->
+      endpoint = :sys.get_state(client).endpoint
+      GravitonMQ.AMQP10.Endpoint.send_capacity(endpoint, 0, link).messages > 0
+    end
+
+    eventually!(fn -> Enum.all?(senders, credited) end)
+
+    # Pin the progress deadline so the test observes the credit window
+    # independently of filesystem sync and the 100 ms idle fallback.
+    :sys.replace_state(manager, fn shell ->
+      data = :ets.lookup_element(shell.table, :state, 2)
+
+      progress =
+        Map.put(data.consumer_progress, queue, System.monotonic_time(:millisecond) + 10_000)
+
+      :ets.insert(shell.table, {:state, %{data | consumer_progress: progress}})
+      shell
+    end)
+
+    extra = attach!(client, "waiting", :sender)
+    assert {:ok, publish} = Client.send_message(client, 0, extra, message("one"))
+    refute_receive {:graviton_mq, ^client, {:operation, ^publish, _}}, 100
+    assert {:ok, _} = operation(Client.detach(client, 0, hd(senders)), client)
+
+    assert_receive {:graviton_mq, ^client, {:operation, ^publish, {:ok, %Outcome.Accepted{}}}},
+                   700
+
+    eventually!(fn -> credited.(extra) end)
+    assert %{messages: 1} = Queue.status(queue)
+  end
+
   test "a small configured queue grants publication credit without a one-MiB reservation" do
     instance = broker!(queue_options: [max_bytes: 4096, max_message_bytes: 1024])
     sender = client!(instance)

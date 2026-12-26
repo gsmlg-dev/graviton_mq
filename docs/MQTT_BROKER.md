@@ -1,4 +1,4 @@
-# MQTT5 single-node broker
+# MQTT single-node broker
 
 The G2 broker runs in this project, with pure topic/session/routing transitions
 and OTP shells over `hell`/`ex_ssl` TCP/TLS listeners. It does not depend on `graviton_mq_client` or an external
@@ -7,6 +7,27 @@ broker. The [capability matrix](CAPABILITIES.md) and
 G5 extends this intermediate profile to QoS0/1/2, with Mosquitto and Paho
 handshake/reconnect evidence. G6 adds opt-in local persistence below. Memory
 acceptance is not disk durability, and QoS2 is no business exactly-once claim.
+
+## Protocol versions and WebSocket
+
+Set `versions: [:v5, :v3_1_1]` in the MQTT broker options to accept both
+protocol levels on the same instance. The default is `[:v5]` and
+`[:v3_1_1]` selects only level 4. MQTT 3.1 is unsupported. Client IDs share
+one Session namespace. Level 4 Clean Session maps to immediate expiry or
+an indefinite Session. Outbound packets omit properties. CONNACK and SUBACK
+use level 4 return codes. Errors that have no equivalent response may close
+the connection.
+
+To serve WebSockets, mount the `GravitonMQ.MQTTWebSocket` Plug in a Gaoxy
+HTTP host (tested with `gaoxy_http` 0.16.10). Set `:instance` to the running
+broker supervisor. The host chooses the route (the client defaults to
+`/mqtt`), checks origins, and owns TLS, upgrade limits and timeouts. No HTTP
+listener starts automatically. The endpoint requires subprotocol `mqtt`
+and binary messages. It passes bytes to the same MQTT connection machinery
+as TCP. The frame and reassembled message limit defaults to 1,048,576 bytes
+and is configurable via `:max_message_size`. MQTT packet limits still apply.
+The adapter supplies the remote IP, without a verified TLS client certificate.
+Configure MQTT authentication accordingly.
 
 ## Local durability
 
@@ -74,12 +95,28 @@ any other log without a checkpoint is an error.
 
 Status reports `profile: :local_durable`, `storage` and `durable_through`.
 Snapshot bytes, 500,000 terms, depth 64 and the total log size bound admission.
-Since 2026-11-08 the WAL is compacted to the latest committed snapshot after a
-commit or on open when the log is at least half of `max_log_bytes` and at least
-twice its compacted base, and once (then retried) when an append is rejected by
-the log limit. `max_log_bytes` is therefore no longer a lifetime cap, but one
-compacted snapshot plus the next one must still fit; otherwise the commit fails
-explicitly. A failed or uncertain compaction poisons storage like any other
+The owner compares the persistent projection before encoding. A changed
+projection is validated and encoded once. Allocating only the transient
+authorization ID of a pending inbound publish can skip a separate sync.
+This does not authorize sending a successful acknowledgement. The actual
+publication decision still crosses the durable boundary. Admission reserves room for the
+compacted header, record framing and changes to clock fields, online sessions
+and shared deliveries during recovery. The effective capacity may therefore
+be smaller than `max_snapshot_bytes`.
+
+The WAL compacts after a commit or when opened if the log fills at least half
+of `max_log_bytes` and is at least twice its previous base size. If a new
+snapshot cannot fit alongside the previous one, the owner installs the new
+snapshot directly as the base of a fresh generation. The previous generation
+remains intact until the checkpoint switch. Temporary disk space must cover
+both generation files. The configured log limit applies to each generation.
+
+In durable mode the broker groups up to 16 adjacent publication decisions
+already in its mailbox, in arrival order. The group shares one durable
+snapshot. The owner holds every corresponding success effect until the
+directory sync completes. A call or another event flushes the group first.
+See the [group commit contract](adr/0008-local-durability-profiles.md#amendment--2026-12-26-group-commit-and-snapshot-admission).
+A failed or uncertain compaction poisons storage like any other
 write failure. See [ADR 0008](adr/0008-local-durability-profiles.md) for the
 commit design. Evidence: `apps/graviton_mq_runtime/test/mqtt/persistence_test.exs`
 and the storage WAL compaction/crash/fault tests, which are Linux-only and
@@ -385,8 +422,8 @@ still tested. Retain, wildcards, shared subscriptions and Subscription
 Identifiers are available and inbound Topic Alias Maximum is 10 by default.
 Publications/Wills above the configured QoS, enhanced authentication and
 unsupported property use follow explicit rejection paths.
-Subscriptions receive the supported grant. MQTT3.1.1 remains CONNECT/CONNACK codec-only;
-this runtime requires MQTT5.
+Subscriptions receive the supported grant. Level 4 connections use the
+wire behavior described above.
 
 Packets a client pipelines after CONNECT are held unprocessed while CONNECT
 authentication or Will authorization is outstanding. They are replayed in

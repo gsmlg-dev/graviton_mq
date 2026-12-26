@@ -1,6 +1,6 @@
 defmodule GravitonMQ.Client.MQTT.Store do
   @moduledoc false
-  alias GravitonMQ.Core.CheckpointCodec
+  alias GravitonMQ.Core.{CheckpointCodec, DirectoryLock}
   alias __MODULE__.IO, as: LocalIO
   @magic <<"GMQC", 1>>
   @overhead 65
@@ -15,7 +15,7 @@ defmodule GravitonMQ.Client.MQTT.Store do
          true <- is_binary(directory) and Path.type(directory) == :absolute,
          true <- is_integer(maximum) and maximum in 256..67_108_864,
          :ok <- prepare(directory, io),
-         {:ok, lock} <- lock(directory) do
+         {:ok, lock} <- DirectoryLock.acquire(directory) do
       store = %__MODULE__{directory: directory, lock: lock, io: io, max_bytes: maximum}
 
       case recover(store) do
@@ -38,10 +38,7 @@ defmodule GravitonMQ.Client.MQTT.Store do
     publish(%{store | sequence: store.sequence + 1}, snapshot)
   end
 
-  def close(%{lock: lock}) do
-    :socket.close(lock)
-    :ok
-  end
+  def close(%{lock: lock}), do: DirectoryLock.close(lock)
 
   defp prepare(directory, io) do
     case File.mkdir(directory) do
@@ -55,27 +52,6 @@ defmodule GravitonMQ.Client.MQTT.Store do
 
       {:error, reason} ->
         {:error, reason}
-    end
-  end
-
-  defp lock(directory) do
-    with {:ok, stat} <- File.stat(directory),
-         {:ok, socket} <- :socket.open(:local, :stream, :default) do
-      # Shared filesystem-profile address also excludes a broker WAL owner.
-      # This is an OS lock convention, with no storage/runtime dependency.
-      name =
-        <<0, "graviton-wal-v1:", Integer.to_string(stat.major_device)::binary, ":",
-          Integer.to_string(stat.minor_device)::binary, ":",
-          Integer.to_string(stat.inode)::binary>>
-
-      case :socket.bind(socket, %{family: :local, path: name}) do
-        :ok ->
-          {:ok, socket}
-
-        {:error, reason} ->
-          :socket.close(socket)
-          {:error, if(reason == :eaddrinuse, do: :locked, else: reason)}
-      end
     end
   end
 

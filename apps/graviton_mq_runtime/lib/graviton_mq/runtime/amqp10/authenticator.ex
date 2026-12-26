@@ -62,7 +62,10 @@ defmodule GravitonMQ.Runtime.AMQP10.Authenticator do
       Process.flag(:sensitive, true)
       task = self()
       spawn(fn -> Auth.watch(task, reply_to, deadline) end)
-      send(reply_to, {:amqp10_sasl_result, reference, Auth.invoke(module, options, credentials)})
+      started = System.monotonic_time()
+      result = Auth.invoke(module, options, credentials)
+      GravitonMQ.Runtime.Telemetry.auth(:amqp10, :authenticate, started, result)
+      send(reply_to, {:amqp10_sasl_result, reference, result})
     end
 
     reply =

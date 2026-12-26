@@ -1,11 +1,11 @@
 defmodule GravitonMQ.MQTT.Codec.Packet do
   @moduledoc """
-  Bounded pure MQTT 5.0 packet codecs and historical 3.1.1 CONNECT/CONNACK codecs.
+  Bounded pure MQTT 5.0 and 3.1.1 packet codecs.
 
   CONNECT identifies its version on the wire. CONNACK requires an explicit
   `:v3_1_1` or `:v5`; `:auto` discovers CONNECT's protocol level and never
   guesses a version from a CONNACK body. MQTT 3.1 is unsupported.
-  MQTT 5.0 adds PUBLISH, QoS 1/2 acknowledgements, subscriptions, ping and
+  Both versions support PUBLISH, QoS 1/2 acknowledgements, subscriptions, ping and
   DISCONNECT. Protocol
   context, authentication, session assignment, and payload policy are deferred.
   """

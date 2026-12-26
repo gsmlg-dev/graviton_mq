@@ -4,13 +4,119 @@ defmodule GravitonMQ.Runtime.AMQP10.QueueCompactionTest do
 
   alias GravitonMQ.Core.{Message, MessageId, NodeId, Outcome}
   alias GravitonMQ.Queue.{Event, Machine}
-  alias GravitonMQ.Runtime.AMQP10.Persistence
+  alias GravitonMQ.Runtime.AMQP10.{Persistence, Terminus}
   alias GravitonMQ.Storage.WAL.Codec
 
   @node "amqp-queue/v1:compaction-test"
   @address "orders"
   @options [max_messages: 64, max_bytes: 262_144, max_message_bytes: 4096]
   @record 1024
+
+  test "expiry replays deterministically before and after compaction with no fresh TTL" do
+    {:enqueue, :op, msg} = enqueue("expires")
+
+    {machine, events, []} =
+      run(fresh(), [
+        enqueue("live"),
+        {:enqueue, :op, %{msg | index: %Message.Index{expires_at: 500}}}
+      ])
+
+    assert {:ok, compacted} = Persistence.compaction_events(machine, @address, @record)
+    assert Machine.next_expiry(recover(compacted)) == 500
+    {expired, [event], []} = run(machine, [{:expire, :op, 501}])
+    assert event.type == "messages_expired/v1"
+    assert Map.keys(expired.messages) == [MessageId.new("live")]
+    assert normalize(recover(compacted ++ [event])) == normalize(expired)
+    assert normalize(recover([hd(compacted)] ++ events ++ [event])) == normalize(expired)
+
+    assert {:error, :invalid_queue_history} =
+             Persistence.replay(%{event | data: Map.put(event.data, "through", 499)}, machine)
+
+    assert {:ok, after_expiry} = Persistence.compaction_events(expired, @address, @record)
+    assert normalize(recover(after_expiry)) == normalize(expired)
+  end
+
+  test "active and suspended leases retain the same claims through replay and compaction" do
+    a = retained_id(1)
+    b = retained_id(2)
+
+    {machine, history, [_, _, _]} =
+      run(fresh(), [
+        enqueue("m1"),
+        enqueue("m2"),
+        enqueue("m3"),
+        {:register_consumer, :op, a, 1},
+        {:lease_deadline, :op, a, 1, nil},
+        {:claim, :op, a, 1, 2, 65_536},
+        {:register_consumer, :op, b, 2},
+        {:claim, :op, b, 2, 1, 65_536},
+        {:lease_deadline, :op, b, 2, 123_456}
+      ])
+
+    assert machine.lease_deadlines == %{a => nil, b => 123_456}
+
+    assert {:ok, [initial | _] = compacted} =
+             Persistence.compaction_events(machine, @address, @record)
+
+    assert normalize(recover([initial | history])) == normalize(machine)
+    assert normalize(recover(compacted)) == normalize(machine)
+
+    {updated, more, []} =
+      run(machine, [
+        {:lease_deadline, :op, b, 2, nil},
+        {:disconnect, :op, a, 1},
+        {:register_consumer, :op, b, 3}
+      ])
+
+    assert updated.lease_deadlines == %{}
+    assert normalize(recover(compacted ++ more)) == normalize(updated)
+    assert normalize(recover([initial | history] ++ more)) == normalize(updated)
+    assert {:ok, [_, chunk]} = Persistence.compaction_events(updated, @address, 8192)
+    assert %{"version" => 1} = data = :erlang.binary_to_term(chunk.data["bytes"], [:safe])
+    refute Map.has_key?(data, "lease_deadlines")
+  end
+
+  test "malformed retained lease events and snapshot entries fail closed" do
+    id = retained_id(1)
+    unknown = retained_id(2)
+
+    {live, _, []} =
+      run(fresh(), [
+        {:register_consumer, :op, id, 1},
+        {:register_consumer, :op, "ordinary", 2}
+      ])
+
+    {machine, [event], []} = run(live, [{:lease_deadline, :op, id, 1, nil}])
+
+    for data <- [
+          Map.delete(event.data, "expires_at_ms"),
+          %{event.data | "expires_at_ms" => -1},
+          %{event.data | "generation" => 2},
+          %{event.data | "consumer_id" => "ordinary", "generation" => 2}
+        ] do
+      assert {:error, :invalid_queue_history} = Persistence.replay(%{event | data: data}, live)
+    end
+
+    assert {:ok, [initial, chunk]} = Persistence.compaction_events(machine, @address, 8192)
+    assert %{"version" => 2} = data = :erlang.binary_to_term(chunk.data["bytes"], [:safe])
+
+    for malformed <- [
+          Map.delete(data, "lease_deadlines"),
+          %{data | "version" => 1},
+          %{data | "lease_deadlines" => []},
+          %{data | "lease_deadlines" => [[id, nil], [id, 1]]},
+          %{data | "lease_deadlines" => [[id, -1]]},
+          %{data | "lease_deadlines" => [[id, 18_446_744_073_709_551_616]]},
+          %{data | "lease_deadlines" => [[unknown, 123]]},
+          %{data | "lease_deadlines" => [["ordinary", 123]]}
+        ] do
+      bad = %{chunk | data: %{chunk.data | "bytes" => :erlang.term_to_binary(malformed)}}
+      assert {:error, :invalid_queue_history} = recover([initial, bad])
+    end
+  end
+
+  defp retained_id(n),
+    do: Terminus.encode(%{id: <<n::256>>, principal: <<2::256>>, seconds: 30})
 
   test "a compacted history recovers exactly the state of the full history" do
     {machine, history} = scenario()

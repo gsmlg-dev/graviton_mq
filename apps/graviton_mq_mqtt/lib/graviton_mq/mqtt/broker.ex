@@ -172,12 +172,7 @@ defmodule GravitonMQ.MQTT.Broker do
   end
 
   def transition(state, {:protocol_error, id, generation, reason, now}) do
-    code =
-      case reason do
-        {:limit_exceeded, :packet_too_large} -> 0x95
-        {_class, :shared_subscription_no_local} -> 0x82
-        _ -> 0x81
-      end
+    code = GravitonMQ.MQTT.Codec.Error.disconnect_code(reason)
 
     if current?(state, id, generation),
       do: disconnect(state, id, reason, code, now),

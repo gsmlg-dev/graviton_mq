@@ -5,11 +5,13 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   Core owns transitions; this process owns consumer monitoring and coalesced
   watcher notifications. A controller may register a connection as the owner
   of a consumer lease. Both may subsequently claim, settle or disconnect that
-  lease. Only the owner is monitored; its death returns every unresolved claim.
+  lease. Owner death releases volatile leases. A durable lease instead starts
+  its bounded recovery interval, preserving the original claims.
 
   Memory admission returns `{:ok, :accepted_in_memory}` and retains no event
   log. Opt-in local durability returns `{:ok, {:accepted_durable, commit_ref}}`
-  after the event WAL reaches that durable-through boundary. Every persistent
+  after the event WAL reaches that durable-through boundary. Up to 16 adjacent
+  enqueues share a sync and the same inclusive end reference. Every persistent
   transition is synchronized before its effects escape. Recovery streams real
   logical events, validates stable identities and releases lost leases before
   admission. Failed/unknown storage freezes further transitions explicitly.
@@ -28,9 +30,12 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
 
   alias GravitonMQ.Core.{Message, MessageId}
   alias GravitonMQ.Queue.{Event, Machine}
-  alias GravitonMQ.Runtime.AMQP10.{Persistence, QueueRequests}
+  alias GravitonMQ.Runtime.AMQP10.{Persistence, QueueRequests, Terminus}
+  alias GravitonMQ.Core.Outcome
 
   @max_generation 18_446_744_073_709_551_615
+  @group_size 16
+  @group_bytes 8 * 1024 * 1024
 
   def start_link(argument) do
     initializer = if is_function(argument, 0), do: argument, else: fn -> argument end
@@ -80,6 +85,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
         data = %{
           address: address,
           machine: machine,
+          group: nil,
+          expiry_timer: nil,
           persistence: persistence,
           storage_failure: nil,
           max_watchers: maximum,
@@ -93,8 +100,17 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
         # OTP's debug ring includes callback replies and states outside
         # format_status/1. Keep all queue data behind a private table handle.
         table = :ets.new(__MODULE__, [:set, :private])
-        true = :ets.insert(table, {:state, data})
-        {:ok, %{table: table}}
+        # Leases were released first so their deadlines count towards the
+        # initial sweep, including time spent offline.
+        data = data |> expire_due() |> arm_expiry()
+
+        if data.storage_failure do
+          Persistence.close(data.persistence)
+          {:stop, data.storage_failure}
+        else
+          true = :ets.insert(table, {:state, data})
+          {:ok, %{table: table}}
+        end
       else
         {:error, reason} -> {:stop, reason}
       end
@@ -111,10 +127,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
       case take_request(table, token, elem(from, 0)) do
         {:ok, message} ->
           data = :ets.lookup_element(state.table, :state, 2)
-          {:reply, result, data} = call(message, from, data)
-          true = :ets.insert(state.table, {:state, data})
-          put_result(table, token, result)
-          {:reply, :ok, state}
+          next = dispatch(message, {from, table, token}, data)
+          true = :ets.insert(state.table, {:state, arm_expiry(next)})
+          {:noreply, state}
 
         :abandoned ->
           {:reply, :ok, state}
@@ -122,7 +137,112 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     end)
   end
 
-  def handle_call(_message, _from, state), do: {:reply, {:error, :unsupported_command}, state}
+  def handle_call(_message, _from, state) do
+    protect(fn ->
+      data = :ets.lookup_element(state.table, :state, 2)
+      true = :ets.insert(state.table, {:state, arm_expiry(flush(data))})
+      {:reply, {:error, :unsupported_command}, state}
+    end)
+  end
+
+  # Only already queued enqueues can share a commit. Keep speculative state
+  # private. A self-message bounds the wait without selective receive. Calls
+  # other than enqueues and all timer/monitor messages cross the barrier.
+  defp dispatch(
+         {:enqueue, _, _, _, _} = request,
+         waiter,
+         %{persistence: p, storage_failure: nil} = data
+       )
+       when not is_nil(p) do
+    pending = if data.group, do: data.group.machine, else: data.machine
+    deadline = Machine.next_expiry(pending)
+
+    if deadline && deadline <= System.system_time(:millisecond) do
+      dispatch_now(request, waiter, data)
+    else
+      stage(request, waiter, data, pending)
+    end
+  end
+
+  defp dispatch(request, waiter, data), do: dispatch_now(request, waiter, data)
+
+  defp dispatch_now(request, {from, _, _} = waiter, data) do
+    {:reply, result, next} = call(request, from, data |> flush() |> expire_due())
+    reply(waiter, result)
+    next
+  end
+
+  defp reply({from, table, token}, result) do
+    put_result(table, token, result)
+    GenServer.reply(from, :ok)
+  end
+
+  defp stage(request, waiter, data, pending) do
+    started = System.monotonic_time()
+    op = make_ref()
+
+    group =
+      data.group ||
+        %{
+          events: [],
+          waiters: [],
+          remaining: min(@group_bytes, Persistence.group_budget(data.persistence, pending))
+        }
+
+    with {next, [{:event, event}, {:available, _}, {:operation, ^op, {:ok, :enqueued}}]} <-
+           Machine.apply(pending, {:enqueue, op, message(request)}),
+         {:ok, size} <- Persistence.event_size(data.persistence, event),
+         true <- size <= group.remaining do
+      if is_nil(data.group), do: send(self(), :flush_enqueues)
+
+      group = %{
+        machine: next,
+        events: [event | group.events],
+        waiters: [{waiter, started} | group.waiters],
+        remaining: group.remaining - size
+      }
+
+      data = %{data | group: group}
+      if length(group.events) == @group_size, do: flush(data), else: data
+    else
+      # Re-evaluate after the earlier commit. Isolate capacity and validation
+      # failures and retain support for individually larger WAL records.
+      _ -> dispatch_now(request, waiter, data)
+    end
+  end
+
+  defp flush(%{group: nil} = data), do: data
+
+  defp flush(%{group: group} = data) do
+    events = Enum.reverse(group.events)
+
+    {next, result} =
+      case Persistence.commit(data.persistence, events, data.machine, group.machine) do
+        {:ok, p} ->
+          {%{data | persistence: p, machine: group.machine},
+           {:ok, {:accepted_durable, p.durable}}}
+
+        {:error, reason} ->
+          {%{data | storage_failure: reason}, {:error, reason}}
+      end
+
+    for {waiter, started} <- Enum.reverse(group.waiters) do
+      GravitonMQ.Runtime.Telemetry.queue(next.machine, started, result)
+      reply(waiter, result)
+    end
+
+    notify(%{next | group: nil})
+  end
+
+  defp message({:enqueue, raw, wire_format, index, durable?}) do
+    %Message{
+      id: MessageId.new(:crypto.strong_rand_bytes(24)),
+      encoded_content: raw,
+      wire_format: wire_format,
+      index: index,
+      durable?: durable?
+    }
+  end
 
   defp call(:address, _from, state), do: {:reply, state.address, state}
 
@@ -154,14 +274,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     {:reply, status, state}
   end
 
-  defp call({:enqueue, raw, wire_format, index, durable?}, _from, state) do
-    message = %Message{
-      id: MessageId.new(:crypto.strong_rand_bytes(24)),
-      encoded_content: raw,
-      wire_format: wire_format,
-      index: index,
-      durable?: durable?
-    }
+  defp call({:enqueue, _, _, _, _} = request, _from, state) do
+    message = message(request)
 
     {state, result, []} = transition(state, fn op -> {:enqueue, op, message} end)
 
@@ -171,6 +285,23 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
         else: :accepted_in_memory
 
     {:reply, success(result, accepted), state}
+  end
+
+  # A crash between these two commits leaves an ordinary registration,
+  # which startup releases. The Attach may only succeed after both commits.
+  defp call({:register_terminus, id, owner}, from, state) do
+    if state.persistence != nil and Terminus.decode(id) != nil do
+      case call({:register, id, owner}, from, state) do
+        {:reply, {:ok, generation}, state} ->
+          {state, result, []} = deadline(state, id, generation, nil)
+          {:reply, success(result, generation), state}
+
+        other ->
+          other
+      end
+    else
+      {:reply, {:error, :durability_unsupported}, state}
+    end
   end
 
   defp call({:register, id, owner}, {controller, _tag}, state) do
@@ -194,7 +325,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   end
 
   defp call({:claim, id, generation, count, bytes}, {caller, _tag}, state) do
-    with :ok <- lease_controller(state, id, generation, caller) do
+    with :ok <- lease_controller(state, id, generation, caller),
+         :ok <- claim_limit(state.machine, id, count) do
       {state, result, deliveries} =
         transition(state, fn op -> {:claim, op, id, generation, count, bytes} end)
 
@@ -225,6 +357,70 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
       {:reply, success(result), state}
     else
       {:error, _} = error -> {:reply, error, state}
+    end
+  end
+
+  # Only references and absolute expiries cross the boot and Attach boundaries.
+  defp call({:recover_termini, _}, _, %{storage_failure: reason} = state)
+       when not is_nil(reason),
+       do: {:reply, {:error, :persistence_failed}, state}
+
+  defp call({:recover_termini, owner}, {controller, _}, state) do
+    with :ok <- live_owner(owner),
+         true <- Map.has_key?(state.watchers, controller),
+         true <-
+           Enum.all?(state.machine.lease_deadlines, fn {id, _} ->
+             case state.consumers[id] do
+               nil ->
+                 true
+
+               lease ->
+                 not Process.alive?(lease.controller) or
+                   (controller == lease.controller and not Process.alive?(lease.owner))
+             end
+           end) do
+      recover_termini(state, owner, controller)
+    else
+      _ -> {:reply, {:error, :wrong_owner}, state}
+    end
+  end
+
+  defp call({:park, id, generation, expires, offered}, {caller, _}, state) do
+    with :ok <- lease_controller(state, id, generation, caller) do
+      # A claim already in the mailbox at disconnect may never have been
+      # offered on the wire. Release it before a subsequent reattachment.
+      case reconcile(state, id, generation, fn ref -> ref in offered end, expires) do
+        {:reply, {:ok, _}, state} -> {:reply, :ok, state}
+        other -> other
+      end
+    else
+      error -> {:reply, error, state}
+    end
+  end
+
+  defp call({:resume, id, generation, tags, expires}, {caller, _}, state) do
+    with :ok <- lease_controller(state, id, generation, caller),
+         true <- expires > System.system_time(:millisecond) do
+      reconcile(state, id, generation, fn ref -> Terminus.tag(id, ref) in tags end, nil)
+    else
+      false -> {:reply, {:error, :expired}, state}
+      error -> {:reply, error, state}
+    end
+  end
+
+  defp call({:read_claim, _, _, _}, _, %{storage_failure: reason} = state)
+       when not is_nil(reason),
+       do: {:reply, {:error, :persistence_failed}, state}
+
+  defp call({:read_claim, id, generation, ref}, {caller, _}, state) do
+    with :ok <- lease_controller(state, id, generation, caller),
+         %{consumer_id: ^id, generation: ^generation, message_id: mid} <-
+           state.machine.claims[ref] do
+      entry = Map.fetch!(state.machine.messages, mid)
+      metadata = Map.take(entry, [:failure_count, :mutations])
+      {:reply, {:ok, [{%{id: ref}, entry.message, metadata}]}, state}
+    else
+      _ -> {:reply, {:error, :unknown_delivery}, state}
     end
   end
 
@@ -283,9 +479,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     protect(fn ->
       data = :ets.lookup_element(state.table, :state, 2)
 
-      case info(message, data) do
+      case info(message, flush(data)) do
         {:noreply, data} ->
-          true = :ets.insert(state.table, {:state, data})
+          true = :ets.insert(state.table, {:state, arm_expiry(data)})
           {:noreply, state}
 
         {:stop, reason, data} ->
@@ -294,6 +490,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
       end
     end)
   end
+
+  defp info({:timeout, timer, :expire}, %{expiry_timer: {_, timer}} = state),
+    do: {:noreply, expire_due(%{state | expiry_timer: nil})}
 
   defp info({:DOWN, ref, :process, pid, _reason}, state) do
     cond do
@@ -308,6 +507,151 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
 
   defp info(_message, state), do: {:noreply, state}
 
+  defp expire_due(%{storage_failure: failure} = state) when not is_nil(failure), do: state
+
+  defp expire_due(state) do
+    with deadline when is_integer(deadline) <- Machine.next_expiry(state.machine),
+         now = System.system_time(:millisecond),
+         true <- now >= deadline do
+      case transition(state, fn op -> {:expire, op, now} end) do
+        {next, {:ok, _}, []} -> next
+        {next, {:error, reason}, []} -> %{next | storage_failure: reason}
+      end
+    else
+      _ -> state
+    end
+  end
+
+  # One timer per queue, not per message. The deadline is also rechecked
+  # synchronously on calls so mailbox latency cannot expose an expired head.
+  defp arm_expiry(state) do
+    deadline = if is_nil(state.storage_failure), do: Machine.next_expiry(state.machine)
+
+    case {deadline, state.expiry_timer} do
+      {nil, nil} ->
+        state
+
+      {same, {same, _}} ->
+        state
+
+      {_, previous} ->
+        if previous, do: Process.cancel_timer(elem(previous, 1))
+
+        timer =
+          if deadline do
+            timeout = (deadline - System.system_time(:millisecond)) |> max(0) |> min(60_000)
+            {deadline, :erlang.start_timer(timeout, self(), :expire)}
+          end
+
+        %{state | expiry_timer: timer}
+    end
+  end
+
+  defp claim_limit(machine, id, count) do
+    if Map.has_key?(machine.lease_deadlines, id) and
+         (machine.lease_deadlines[id] != nil or not is_integer(count) or
+            Enum.count(machine.claims, fn {_, claim} -> claim.consumer_id == id end) + count > 16),
+       do: {:error, :recovery_limit},
+       else: :ok
+  end
+
+  defp outstanding(machine, id), do: outstanding(machine, id, machine.claims)
+
+  defp outstanding(machine, id, claims) do
+    for {ref, %{consumer_id: ^id, message_id: mid}} <- claims do
+      {ref, Map.fetch!(machine.messages, mid).message.index.expires_at}
+    end
+    |> Enum.sort_by(fn {ref, _} -> ref.value end)
+  end
+
+  defp deadline(state, id, generation, expires) do
+    if Map.fetch(state.machine.lease_deadlines, id) == {:ok, expires},
+      do: {state, {:ok, :updated}, []},
+      else: transition(state, fn op -> {:lease_deadline, op, id, generation, expires} end)
+  end
+
+  defp recover_termini(state, owner, controller) do
+    now = System.system_time(:millisecond)
+
+    initial = {:reply, {:ok, []}, state}
+    claims = Enum.group_by(state.machine.claims, fn {_, claim} -> claim.consumer_id end)
+
+    Enum.reduce_while(state.machine.lease_deadlines, initial, fn {id, expires}, acc ->
+      {:reply, {:ok, links}, state} = acc
+      spec = Terminus.decode(id)
+      generation = Map.fetch!(state.machine.consumers, id)
+      expires = expires || now + spec.seconds * 1_000
+      {state, result, []} = deadline(state, id, generation, expires)
+
+      case result do
+        {:ok, _} ->
+          state =
+            state |> detach_consumer(id) |> attach_consumer(id, generation, owner, controller)
+
+          saved =
+            Map.merge(spec, %{
+              consumer: id,
+              generation: generation,
+              durable: true,
+              expires: expires,
+              transfers: Map.new(outstanding(state.machine, id, Map.get(claims, id, [])))
+            })
+
+          {:cont, {:reply, {:ok, [saved | links]}, state}}
+
+        error ->
+          {:halt, {:reply, error, state}}
+      end
+    end)
+  end
+
+  defp reconcile(%{storage_failure: reason} = state, _, _, _, _)
+       when not is_nil(reason),
+       do: {:reply, {:error, :persistence_failed}, state}
+
+  defp reconcile(state, id, generation, keep?, expires) do
+    now = System.system_time(:millisecond)
+
+    result =
+      Enum.reduce_while(outstanding(state.machine, id), {:ok, [], state}, fn {ref, at} = item,
+                                                                             acc ->
+        {:ok, retained, state} = acc
+
+        action =
+          cond do
+            is_integer(at) and at <= now -> %Outcome.Retire{}
+            keep?.(ref) -> nil
+            true -> %Outcome.MakeAvailable{}
+          end
+
+        if action do
+          {next, result, []} =
+            transition(state, fn op ->
+              {:settle, op, id, generation, ref, action}
+            end)
+
+          case result do
+            {:ok, _} -> {:cont, {:ok, retained, next}}
+            error -> {:halt, {:reply, error, next}}
+          end
+        else
+          {:cont, {:ok, [item | retained], state}}
+        end
+      end)
+
+    case result do
+      {:ok, retained, state} when is_map_key(state.machine.lease_deadlines, id) ->
+        {state, result, []} = deadline(state, id, generation, expires)
+        {:reply, success(result, Enum.reverse(retained)), state}
+
+      {:ok, retained, state} ->
+        {:reply, {:ok, Enum.reverse(retained)}, state}
+
+      error ->
+        error
+    end
+  end
+
   defp release_owner(state, pid) do
     owned = Map.fetch!(state.owners, pid).consumers |> Enum.sort()
 
@@ -315,10 +659,19 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
       lease = Map.fetch!(state.consumers, id)
 
       {state, result, []} =
-        transition(state, fn op -> {:disconnect, op, id, lease.generation} end)
+        case Map.fetch(state.machine.lease_deadlines, id) do
+          {:ok, parked} ->
+            expires =
+              parked || System.system_time(:millisecond) + Terminus.decode(id).seconds * 1_000
+
+            deadline(state, id, lease.generation, expires)
+
+          :error ->
+            transition(state, fn op -> {:disconnect, op, id, lease.generation} end)
+        end
 
       case result do
-        {:ok, :disconnected} ->
+        {:ok, _} ->
           {:cont, {:noreply, detach_consumer(state, id)}}
 
         {:error, :counter_exhausted} ->
@@ -334,6 +687,13 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     do: {state, {:error, :persistence_failed}, []}
 
   defp transition(state, command) do
+    started = System.monotonic_time()
+    {next, result, deliveries} = apply_transition(state, command)
+    GravitonMQ.Runtime.Telemetry.queue(next.machine, started, result)
+    {next, result, deliveries}
+  end
+
+  defp apply_transition(state, command) do
     op = make_ref()
     {machine, effects} = Machine.apply(state.machine, command.(op))
 
@@ -359,7 +719,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
 
     # state.machine is the durable state preceding these events; persistence
     # may compact the log to it before appending.
-    case Persistence.commit(state.persistence, events, state.machine) do
+    case Persistence.commit(state.persistence, events, state.machine, machine) do
       {:ok, persistence} ->
         state = %{state | machine: machine, persistence: persistence}
         state = if changed?, do: notify(state), else: state

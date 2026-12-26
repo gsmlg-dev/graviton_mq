@@ -1,5 +1,5 @@
 defmodule GravitonMQ.MQTT.Packet.Publish do
-  @moduledoc "Immutable MQTT 5.0 PUBLISH protocol data; no role behavior."
+  @moduledoc "Immutable MQTT 3.1.1 / 5.0 PUBLISH protocol data; no role behavior."
 
   @enforce_keys [:topic, :payload]
   defstruct [
@@ -14,7 +14,7 @@ defmodule GravitonMQ.MQTT.Packet.Publish do
   ]
 
   @type t :: %__MODULE__{
-          version: :v5,
+          version: :v5 | :v3_1_1,
           topic: binary(),
           payload: binary(),
           packet_id: 1..65_535 | nil,

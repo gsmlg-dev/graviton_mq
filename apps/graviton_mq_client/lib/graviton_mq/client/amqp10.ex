@@ -119,11 +119,14 @@ defmodule GravitonMQ.Client.AMQP10 do
              host_closes: [{caller, reference} | state.host_closes]
          }}
 
+      internal_tags?(command) ->
+        {:reply, {:error, :attach_not_admitted}, state}
+
       restoring_target?(state, command) ->
         {:reply, {:error, :restoring}, state}
 
       true ->
-        case admit(state, command, %{caller: caller, declare: declaration(command)}) do
+        case admit(state, command, %{caller: caller, declare: declaration(state, command)}) do
           {:ok, reference, state} -> {:reply, {:ok, reference}, retract(state, command)}
           {:error, reason, state} -> {:reply, {:error, reason}, state}
         end
@@ -176,21 +179,42 @@ defmodule GravitonMQ.Client.AMQP10 do
   defp target(_command), do: nil
 
   defp link_identity({:attach, identity, _options}), do: identity
+  defp link_identity({:recover_link, identity}), do: identity
   defp link_identity({:send, identity, _raw, _options}), do: identity
   defp link_identity({:demand, identity, _slots, _bytes}), do: identity
-  defp link_identity({:detach, identity}), do: identity
+  defp link_identity({action, identity}) when action in [:detach, :suspend], do: identity
   defp link_identity(_command), do: nil
+
+  # Host callers may select a timeout, never supply an unsettled map. Only
+  # restoration uses the internal option and it bypasses this command path.
+  defp internal_tags?({:session, _, {:attach, _, options}}),
+    do: Keyword.keyword?(options) and Keyword.has_key?(options, :resume_tags)
+
+  defp internal_tags?(_), do: false
 
   # Only a successful completion declares (spec §3.5); an admitted detach or
   # End retracts at once, so it is never restored.
-  defp declaration({:open_session, sid, options}), do: {:session, sid, options}
+  defp declaration(_state, {:open_session, sid, options}), do: {:session, sid, options}
 
-  defp declaration({:session, sid, {:attach, identity, options}}),
+  defp declaration(_state, {:session, sid, {:attach, identity, options}}),
     do: {:link, sid, identity, options}
 
-  defp declaration(_command), do: nil
+  defp declaration(_state, {:session, sid, {:recover_link, identity}}),
+    do: {:recover_link, sid, identity}
 
-  defp retract(state, {:session, sid, {:detach, identity}}),
+  defp declaration(state, {:session, sid, {:settle, token, _}}) do
+    with {:ok, session} <- Map.fetch(state.endpoint.connection.sessions_by_identity, sid),
+         {:ok, id} <- Map.fetch(session.incoming_token_to_id, token),
+         {:ok, entry} <- Map.fetch(session.incoming_by_id, id) do
+      {:settle, sid, entry.link, entry.tag}
+    else
+      _ -> nil
+    end
+  end
+
+  defp declaration(_state, _command), do: nil
+
+  defp retract(state, {:session, sid, {action, identity}}) when action in [:detach, :suspend],
     do: %{state | intent: Intent.drop_link(state.intent, sid, identity)}
 
   defp retract(state, {:end_session, sid}),
@@ -579,7 +603,7 @@ defmodule GravitonMQ.Client.AMQP10 do
 
   defp effect({:delivery, session, link, token, raw, metadata}, state) do
     notify(state, {:delivery, {self(), session, token}, session, link, raw, metadata})
-    state
+    %{state | intent: Intent.put_tag(state.intent, session, link, metadata.delivery_tag)}
   end
 
   defp effect({:event, {:connected, _container} = event}, state) do
@@ -591,6 +615,11 @@ defmodule GravitonMQ.Client.AMQP10 do
     notify(state, event)
     %{state | lost: reason, intent: Intent.stop(state.intent), restore_pending: false}
   end
+
+  # The ordinary :aborted event still reaches the observer. Only a resumed
+  # transfer can retire a remembered tag before delivery to the host.
+  defp effect({:event, {:session, sid, {:resume_aborted, identity, tag}}}, state),
+    do: %{state | intent: Intent.drop_tag(state.intent, sid, identity, tag)}
 
   defp effect({:event, event}, state) do
     notify(state, event)
@@ -739,16 +768,40 @@ defmodule GravitonMQ.Client.AMQP10 do
     window = min(@restore_window - state.intent.outstanding, free)
     {commands, intent} = Intent.take(state.intent, window)
 
-    Enum.reduce(commands, %{state | intent: intent}, fn {key, command}, state ->
-      case admit(state, command, %{caller: :restore, item: key}) do
-        {:ok, _reference, state} -> state
-        {:error, reason, state} -> restored(state, key, {:error, reason})
-      end
-    end)
+    state = %{state | intent: intent}
+
+    if window > 0 and commands == [] do
+      # The peer may have detached or ended every item in this slice.
+      state |> schedule_restore() |> finish_restore()
+    else
+      Enum.reduce(commands, state, fn {key, command}, state ->
+        if Intent.same_peer?(state.intent, key, state.endpoint.connection.remote_container_id) do
+          case admit(state, command, %{caller: :restore, item: key}) do
+            {:ok, _reference, state} -> state
+            {:error, reason, state} -> restored(state, key, {:error, reason})
+          end
+        else
+          # Do not expose a previous container's delivery tag to a new peer.
+          restored(state, key, {:error, :remote_container_changed})
+        end
+      end)
+    end
   end
 
   defp restored(state, key, result) do
-    {intent, reports} = Intent.complete(state.intent, key, result)
+    # A second disconnect may interrupt replay. Retain exactly the tags the
+    # peer agreed to resume, including those still waiting for credit.
+    state =
+      case {key, result} do
+        {{:link, sid, identity}, {:ok, _}} ->
+          link = state.endpoint.connection.sessions_by_identity[sid].links_by_identity[identity]
+          %{state | intent: Intent.retain_tags(state.intent, sid, identity, link.resume_tags)}
+
+        _ ->
+          state
+      end
+
+    {intent, reports} = Intent.complete(state.intent, key, result, state.config.reconnect_credit)
     Enum.each(reports, fn {key, result} -> notify(state, {:restored, key, result}) end)
     %{state | intent: intent} |> schedule_restore() |> finish_restore()
   end
@@ -766,14 +819,34 @@ defmodule GravitonMQ.Client.AMQP10 do
   defp declare(state, {:session, sid, options}, {:ok, _}),
     do: %{state | intent: Intent.put_session(state.intent, sid, options)}
 
-  defp declare(state, {:link, sid, identity, options}, {:ok, _}),
-    do: %{state | intent: Intent.put_link(state.intent, sid, identity, options)}
+  defp declare(state, {:link, sid, identity, options}, {:ok, _}) do
+    peer = state.endpoint.connection.remote_container_id
+    %{state | intent: Intent.put_link(state.intent, sid, identity, options, peer)}
+  end
+
+  # A failed/uncertain write must not erase the only evidence of a
+  # delivery that the sender may still consider unsettled.
+  defp declare(state, {:settle, sid, identity, tag}, {:ok, _}),
+    do: %{state | intent: Intent.drop_tag(state.intent, sid, identity, tag)}
+
+  # A new Connection has no suspended termini. Its intent must be a normal
+  # addressed Attach, recorded only after a successful recovery response.
+  defp declare(state, {:recover_link, sid, identity}, {:ok, identity}) do
+    with {:ok, session} <- Map.fetch(state.endpoint.connection.sessions_by_identity, sid),
+         {:ok, %{phase: :attached} = link} <- Map.fetch(session.links_by_identity, identity) do
+      remote = if link.role == :sender, do: link.target, else: link.source
+      options = [address: remote.address, max_message_bytes: link.max_message_bytes]
+      %{state | intent: Intent.put_link(state.intent, sid, identity, options)}
+    else
+      _ -> state
+    end
+  end
 
   defp declare(state, _declaration, _result), do: state
 
   # The peer ended or detached it: restoring it would resurrect it (D13).
   defp observe(state, {:session, sid, {kind, identity, _reason}})
-       when kind in [:detached, :refused],
+       when kind in [:detached, :refused, :suspended],
        do: %{state | intent: Intent.drop_link(state.intent, sid, identity)}
 
   defp observe(state, {:session_ended, sid, _error}),
@@ -811,7 +884,35 @@ defmodule GravitonMQ.Client.AMQP10 do
     end
   end
 
-  defp notify(state, event), do: send(state.config.observer, {:graviton_mq, self(), event})
+  defp notify(state, event) do
+    kind =
+      case event do
+        {name, _}
+        when name in [
+               :connected,
+               :disconnected,
+               :reconnecting,
+               :restore_complete,
+               :reconnect_exhausted
+             ] ->
+          name
+
+        {:delivery, _, _} ->
+          :delivery
+
+        {:delivery, _, _, _, _, _} ->
+          :delivery
+
+        {:protocol_complete, _, _} ->
+          :protocol_complete
+
+        _ ->
+          nil
+      end
+
+    if kind, do: :telemetry.execute([:graviton_mq, :amqp10, :client], %{count: 1}, %{event: kind})
+    send(state.config.observer, {:graviton_mq, self(), event})
+  end
 
   @impl true
   def terminate(_reason, state) do

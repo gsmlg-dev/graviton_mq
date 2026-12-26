@@ -1,0 +1,70 @@
+defmodule GravitonMQ.TelemetryTest do
+  use ExUnit.Case, async: false
+
+  def record(name, measurements, metadata, observer) do
+    send(observer, {name, measurements, metadata})
+  end
+
+  setup do
+    id = make_ref()
+
+    names = [
+      [:graviton_mq, :mqtt, :transition],
+      [:graviton_mq, :mqtt, :auth],
+      [:graviton_mq, :mqtt, :status],
+      [:graviton_mq, :wal, :sync]
+    ]
+
+    :ok = :telemetry.attach_many(id, names, &__MODULE__.record/4, self())
+    on_exit(fn -> :telemetry.detach(id) end)
+  end
+
+  test "MQTT events expose counts and fixed labels for live network traffic" do
+    b =
+      start_supervised!(
+        {GravitonMQ,
+         name: nil,
+         runtime_supervisor_name: nil,
+         mqtt: [auth: :anonymous, listeners: [[transport: :tcp, ip: {127, 0, 0, 1}, port: 0]]]}
+      )
+
+    {:ok, %{listeners: [%{port: port}]}} = GravitonMQ.status(b)
+    {:ok, s} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 1000)
+    :ok = :gen_tcp.send(s, <<16, 19, 0, 4, "MQTT", 5, 2, 0, 30, 0, 0, 6, "secret">>)
+    assert {:ok, <<32, _::binary>>} = :gen_tcp.recv(s, 0, 1000)
+    :ok = :gen_tcp.send(s, <<0x32, 17, 0, 6, "secret", 0, 1, 0, "secret">>)
+    assert {:ok, <<64, _::binary>>} = :gen_tcp.recv(s, 0, 1000)
+    assert {:ok, %{sessions: 1}} = GravitonMQ.status(b)
+    assert_receive {[:graviton_mq, :mqtt, :status], %{sessions: 1, connections: 1}, status}, 1000
+    assert status == %{}
+
+    assert_receive {[:graviton_mq, :mqtt, :transition], measures, %{operation: :publish1} = meta},
+                   1000
+
+    assert meta == %{operation: :publish1, status: :ok, storage: :memory}
+    assert measures.count == 1
+    assert Enum.all?(measures, fn {_, v} -> is_integer(v) and v >= 0 end)
+
+    assert_receive {[:graviton_mq, :mqtt, :auth], %{duration: _},
+                    %{kind: :authenticate, status: :ok}},
+                   1000
+
+    assert_receive {[:graviton_mq, :mqtt, :auth], %{duration: _},
+                    %{kind: :authorize, status: :ok}},
+                   1000
+
+    :gen_tcp.close(s)
+  end
+
+  test "WAL observer drops arbitrary fields and preserves unknown outcomes" do
+    GravitonMQ.Runtime.Telemetry.wal(:sync, %{duration: 42, requests: 3, path: "secret"}, %{
+      stream_id: "secret",
+      mode: :opaque,
+      status: :unknown_outcome
+    })
+
+    assert_receive {[:graviton_mq, :wal, :sync], measures, meta}
+    assert measures == %{duration: 42, requests: 3}
+    assert meta == %{mode: :opaque, status: :unknown_outcome}
+  end
+end

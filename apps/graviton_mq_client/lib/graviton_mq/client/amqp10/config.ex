@@ -25,7 +25,8 @@ defmodule GravitonMQ.Client.AMQP10.Config do
           :sasl,
           :allow_insecure_plain,
           :sasl_timeout,
-          :reconnect
+          :reconnect,
+          :reconnect_credit
         ] ++ @endpoint_keys
 
   def build(options) when is_list(options) do
@@ -53,7 +54,8 @@ defmodule GravitonMQ.Client.AMQP10.Config do
       max_input_bytes: Keyword.get(options, :max_input_bytes, 1_048_576),
       max_input_frames_per_turn: Keyword.get(options, :max_input_frames_per_turn, 32),
       allow_insecure_plain: Keyword.get(options, :allow_insecure_plain, false),
-      sasl_timeout: Keyword.get(options, :sasl_timeout, 5_000)
+      sasl_timeout: Keyword.get(options, :sasl_timeout, 5_000),
+      reconnect_credit: Keyword.get(options, :reconnect_credit)
     }
 
     frame_size = Keyword.get(options, :max_frame_size, 65_536)
@@ -81,7 +83,7 @@ defmodule GravitonMQ.Client.AMQP10.Config do
         is_integer(config.sasl_timeout) and config.sasl_timeout in 1..10_000 and
         sasl != :invalid and plain_transport?(sasl, transport, config.allow_insecure_plain) and
         encodable?(sasl, Keyword.get(options, :hostname), config.sasl_timeout) and
-        reconnect != :invalid
+        reconnect != :invalid and valid_credit?(config.reconnect_credit)
 
     if valid do
       endpoint =
@@ -160,6 +162,12 @@ defmodule GravitonMQ.Client.AMQP10.Config do
   end
 
   defp reconnect(_options), do: :invalid
+
+  # Match the SessionEngine capacity domain. Per-session limits, negotiated
+  # message size and other Links' reservations are checked on each grant.
+  defp valid_credit?(nil), do: true
+  defp valid_credit?({slots, bytes}), do: slots in 1..0x7FFF_FFFF and bytes in 1..0x7FFF_FFFF
+  defp valid_credit?(_other), do: false
 
   defp plain_transport?({:plain, _, _, _}, :tcp, allow_insecure_plain),
     do: allow_insecure_plain == true

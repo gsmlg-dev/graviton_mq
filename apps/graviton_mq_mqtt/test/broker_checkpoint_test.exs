@@ -56,6 +56,40 @@ defmodule GravitonMQ.MQTT.BrokerCheckpointTest do
     packet(machine, id, connect, now)
   end
 
+  test "a pending publish skips only the transient authorization id, never the decision" do
+    {machine, _} = connect(new(), :publisher)
+    assert {:ok, snapshot} = Checkpoint.capture(machine, 1, 10)
+    publish = %Publish{topic: "held", payload: "value", qos: 1, packet_id: 1, retain: true}
+    {:ok, wire} = Packet.encode(publish)
+    {pending, effects} = Broker.transition(machine, {:packet, :publisher, 1, publish, wire, 2})
+    assert [{:authorize, _, _, _}] = effects
+    assert pending.next_id == machine.next_id + 1
+    assert :unchanged = Checkpoint.prepare(pending, 2, 11, snapshot.state, 1)
+    prior = %{snapshot.state | sessions: %{}}
+    assert {:ok, _, _} = Checkpoint.prepare(pending, 2, 11, prior, 4096)
+    {accepted, _} = allow(pending, effects, 3)
+    assert {:ok, saved, _} = Checkpoint.prepare(accepted, 3, 12, snapshot.state, 4096)
+    assert saved.next_id == accepted.next_id
+    assert Map.has_key?(saved.retained, "held")
+  end
+
+  test "unchanged projections skip serialization, changed states reserve recovery headroom" do
+    {machine, _} = connect(new(), :reader)
+    assert {:ok, snapshot} = Checkpoint.capture(machine, 1, 10)
+    assert {:ok, encoded} = CheckpointCodec.encode(snapshot)
+    assert :unchanged = Checkpoint.prepare(machine, 2, 11, snapshot.state, 1)
+
+    assert {:error, :checkpoint_limits} =
+             Checkpoint.prepare(machine, 1, 10, nil, byte_size(encoded))
+
+    assert {:ok, state, ^encoded} = Checkpoint.prepare(machine, 1, 10, nil, 4096)
+    assert state == snapshot.state
+    assert {:ok, recovered} = Checkpoint.restore(new(), snapshot, -500_000_000_000, 20)
+
+    assert {:ok, _state, _encoded} =
+             Checkpoint.prepare(recovered, -500_000_000_000, 20, nil, 4096)
+  end
+
   test "recovers session-owned QoS2 phases and exact content without live resources or credentials" do
     {machine, _} = connect(new(), :reader)
 

@@ -68,6 +68,23 @@ defmodule GravitonMQ.Runtime.AMQP10.QueueRequests do
     end
   end
 
+  # Take one due entry at a time. Handling its outcome may fence the queue,
+  # which must still find subsequent entries even with identical deadlines.
+  def expire_head(%__MODULE__{} = requests, queue, now) when is_integer(now) do
+    case :queue.out(Map.get(requests.pending, queue, :queue.new())) do
+      {{:value, %{deadline: deadline} = entry}, fifo} when deadline <= now ->
+        pending =
+          if :queue.is_empty(fifo),
+            do: Map.delete(requests.pending, queue),
+            else: Map.put(requests.pending, queue, fifo)
+
+        {entry, wait(%{requests | pending: pending}, [entry])}
+
+      _ ->
+        :none
+    end
+  end
+
   # Due head entries, oldest first. They wait for their late reply.
   def expire(%__MODULE__{} = requests, queue, now) when is_integer(now) do
     {expired, rest} = Enum.split_while(entries(requests, queue), &(&1.deadline <= now))

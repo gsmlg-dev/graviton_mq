@@ -112,6 +112,110 @@ defmodule GravitonMQ.MQTTBroker.PersistenceTest do
     subscription
   end
 
+  # The operation task sends its result before termination. Suspend the
+  # broker until both tasks have exited so batching depends on mailbox order,
+  # never on a sleep or on scheduler luck.
+  def observe_group([:graviton_mq, :mqtt, :transition], %{count: count}, metadata, test)
+      when count > 1,
+      do: send(test, {:group, self(), count, metadata})
+
+  def observe_group(_, _, _, _), do: :ok
+
+  test "two publication decisions share one durable boundary before either completes", context do
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:graviton_mq, :mqtt, :transition],
+        &__MODULE__.observe_group/4,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    {instance, _} =
+      broker(context,
+        auth: {BarrierPolicy, observer: self()},
+        listeners: [],
+        tick_interval: 3_000
+      )
+
+    owner = status(instance).owner
+
+    operations =
+      for body <- ["one", "two"] do
+        assert {:ok, reference} =
+                 GravitonMQ.publish(instance, "barrier", body, qos: 1, retain: true)
+
+        assert_receive {:authorizing, callback}, 2_000
+        {reference, callback}
+      end
+
+    boundary = status(instance).durable_through
+    :ok = :sys.suspend(owner)
+
+    try do
+      jobs = :sys.get_state(owner).jobs
+      assert map_size(jobs) == 2
+      monitors = for {_, job} <- jobs, do: Process.monitor(job.pid)
+
+      :ets.insert(context.table, {:fault, {:hold, :directory_sync}})
+      for {_, callback} <- operations, do: send(callback, :allow)
+
+      for monitor <- monitors do
+        assert_receive {:DOWN, ^monitor, :process, _, :normal}, 2_000
+      end
+    after
+      :ok = :sys.resume(owner)
+    end
+
+    assert_receive {:sync_barrier, wal}, 2_000
+
+    try do
+      refute_receive {:graviton_mq, _, {:operation, _, _}}, 0
+    after
+      :ets.insert(context.table, {:fault, :none})
+      send(wal, :release)
+    end
+
+    references =
+      for {op, _} <- operations do
+        assert_receive {:graviton_mq, _, {:operation, ^op, {:ok, {:accepted_durable, ref}}}},
+                       2_000
+
+        ref
+      end
+
+    assert [committed, committed] = references
+    assert committed.position == boundary.position + 1
+
+    assert_receive {:group, ^owner, 2,
+                    %{operation: :auth_result, storage: :durable, status: :ok}},
+                   2_000
+  end
+
+  test "anonymous dispatch and publisher ack both wait for durable publication", context do
+    {instance, _} = broker(context)
+    port = hd(status(instance).listeners).port
+    reader = connected(port, "reader")
+    :ok = :gen_tcp.send(reader, <<0x82, 7, 0, 1, 0, 0, 1, "a", 1>>)
+    assert %GravitonMQ.MQTT.Packet.Suback{reason_codes: [1]} = receive_packet(reader)
+    writer = connected(port, "writer")
+    :ets.insert(context.table, {:fault, {:hold, :directory_sync}})
+    send_packet(writer, %Publish{topic: "a", payload: "held", qos: 1, packet_id: 2})
+    assert_receive {:sync_barrier, wal}, 2000
+    assert {:error, :timeout} = :gen_tcp.recv(writer, 0, 50)
+    assert {:error, :timeout} = :gen_tcp.recv(reader, 0, 50)
+    :ets.insert(context.table, {:fault, :none})
+    send(wal, :release)
+    assert %Puback{packet_id: 2} = receive_packet(writer)
+    assert %Publish{payload: "held", packet_id: id} = receive_packet(reader)
+    send_packet(reader, %Puback{packet_id: id})
+    :gen_tcp.close(reader)
+    :gen_tcp.close(writer)
+  end
+
   test "durable host completion and deliveries follow the final directory synchronization",
        context do
     {instance, _} = broker(context, auth: {BarrierPolicy, observer: self()})
@@ -277,6 +381,37 @@ defmodule GravitonMQ.MQTTBroker.PersistenceTest do
 
     assert %{storage: :failed, retained: 0} = status(instance)
     refute_receive {:graviton_mq, _, {:operation, ^reference, {:ok, _}}}, 30
+  end
+
+  test "a single large retained snapshot survives repeated restarts at the same log cap",
+       context do
+    options = [
+      persistence: [
+        directory: context.path,
+        stream_id: "recheck",
+        max_snapshot_bytes: 65_536,
+        max_log_bytes: 70_000
+      ],
+      listeners: []
+    ]
+
+    {first, id} = broker(context, options)
+    payload = :binary.copy("m", 20 * 1024)
+    committed = publish(first, "a", payload, qos: 1, retain: true)
+    assert :ok = stop_supervised(id)
+
+    for _ <- 1..2 do
+      {reopened, id} = broker(context, options)
+      assert %{retained: 1, durable_through: durable} = status(reopened)
+      assert durable.position > committed.position
+      sub = subscribe(reopened, "a", qos: 1)
+      assert :ok = GravitonMQ.request(reopened, sub, 1)
+
+      assert_receive {:graviton_mq, _, {:delivery, ^sub, _, %{payload: ^payload, retain: true}}},
+                     2_000
+
+      assert :ok = stop_supervised(id)
+    end
   end
 
   test "different durable instances preserve independent retained states", context do

@@ -1,6 +1,25 @@
 # Capability and qualification matrix
 
-## Current status (2026-11-12)
+## [0.4.0 GitHub source release](releases/0.4.0.md)
+
+These changes build on `6e935b85`. The following rows
+supersede earlier limitations for this release. See the
+[first qualification](qualification/2026-12-26-stabilization.md),
+[recovery and group commit checks](qualification/2026-12-26-recovery.md) and
+[durable Source qualification](qualification/2026-12-26-durable.md)
+for test conditions, gaps and deployment cautions.
+
+| Area | Available | Boundary |
+| --- | --- | --- |
+| MQTT QoS 2 | Recovery before and after PUBREC, matching retransmission phase | Requires the peer to retain the Session |
+| Local storage | WAL group commit, AMQP queue enqueue groups, recovery capacity checks and snapshot replacement | [Native Linux flock](qualification/2026-12-26-linux-locks.md) verified on ext4. Dual-mode success and hardware power loss still need qualification here |
+| Scheduling | Bounded ACK processing and receiver rotation, [measurements](qualification/2026-12-26-consumer-fairness.md) | Short runs on a shared host |
+| Observability | [Client, runtime and WAL events](TELEMETRY.md) | Synchronous handlers |
+| AMQP 1.0 | TTL and absolute expiry, same-Session reattachment, reconnect credit and [receiver recovery](AMQP10_CLIENT.md#receiver-link-recovery) | Up to 16 tags on a static Source, optional broker WAL recovery, live client process, complete maps only |
+| MQTT 3.1.1 | [Client](MQTT_CLIENT.md) and [broker](MQTT_BROKER.md), QoS 0/1/2 | Opt-in, no MQTT 3.1 |
+| MQTT WebSocket | Optional WS/WSS client and Gaoxy HTTP Plug | HTTP host owns broker TLS and origin checks |
+
+## Earlier qualification (2026-11-12)
 
 Latest release: **0.3.0**, published from release commit `e63f29a`, whose
 library code is `438acf4`; hosted CI run 42501601934 for `438acf4` passed
@@ -26,7 +45,7 @@ cases and the installed-consumer TLS check (MQTT5/AMQP1 broker rows). S3
 (AMQP client reconnect and the asynchronous broker Manager) is complete: the
 same runs include Artemis 2.41.0 reconnect cases R1–R6 and F1–F3 (AMQP1
 client row) and the broker fault-injection tests B1–B8 (AMQP1 broker row).
-S5, S6 and S7 are pending. See [active scope](ACTIVE_SCOPE.md).
+S5, S6 and S7 were pending at that point. See [active scope](ACTIVE_SCOPE.md).
 
 The published `0.2.1` maintenance release corrects AMQP transient send-capacity
 handling and rejects shared subscriptions before persistent MQTT-client admission.

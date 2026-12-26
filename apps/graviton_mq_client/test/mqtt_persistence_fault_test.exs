@@ -169,6 +169,40 @@ defmodule GravitonMQ.MQTTClient.PersistenceFaultTest do
     Store.close(recovered)
   end
 
+  test "a level 4 client checkpoint cannot resume under a different protocol", context do
+    Process.flag(:trap_exit, true)
+    directory = Path.join(context.tmp_dir, "store")
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}, active: false])
+    {:ok, port} = :inet.port(listener)
+
+    opts = [
+      client_id: "level4",
+      clean_start: false,
+      host: "127.0.0.1",
+      port: port,
+      observer: self(),
+      persistence: [directory: directory]
+    ]
+
+    {:ok, client} = Client.start_link([version: :v3_1_1] ++ opts)
+    {:ok, peer} = :gen_tcp.accept(listener, 2000)
+    {:ok, <<16, _, 0, 4, "MQTT", 4, 0, _::binary>>} = :gen_tcp.recv(peer, 0, 2000)
+    :ok = :gen_tcp.send(peer, <<32, 2, 0, 0>>)
+    assert_receive {:graviton_mq, ^client, {:connected, _}}, 2000
+    Process.unlink(client)
+    GenServer.stop(client)
+    :gen_tcp.close(peer)
+    assert {:error, {:persistence, :protocol_version_mismatch}} = Client.start_link(opts)
+    {:ok, restored} = Client.start_link([version: :v3_1_1] ++ opts)
+    {:ok, peer} = :gen_tcp.accept(listener, 2000)
+    {:ok, <<16, _, 0, 4, "MQTT", 4, 0, _::binary>>} = :gen_tcp.recv(peer, 0, 2000)
+    :ok = :gen_tcp.send(peer, <<32, 2, 1, 0>>)
+    assert_receive {:graviton_mq, ^restored, {:connected, _}}, 2000
+    GenServer.stop(restored)
+    :gen_tcp.close(peer)
+    :gen_tcp.close(listener)
+  end
+
   test "an idle persistent client does not rewrite an unchanged checkpoint on every tick",
        context do
     counter = :counters.new(1, [])

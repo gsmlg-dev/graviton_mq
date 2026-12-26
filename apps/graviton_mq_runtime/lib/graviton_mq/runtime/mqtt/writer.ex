@@ -105,6 +105,19 @@ defmodule GravitonMQ.Runtime.MQTT.Writer do
   def format_status(status),
     do: Map.merge(status, %{state: :redacted, message: :redacted, reason: :redacted, log: []})
 
+  defp socket_send(:ws, {socket, timeout}, bytes) do
+    token = make_ref()
+    send(socket, {:mqtt_ws_write, self(), token, bytes})
+
+    # Keep the packet charged until the host confirms its actual push.
+    receive do
+      {:gaoxy_websocket_written, ^token, :ok} -> :ok
+      {:gaoxy_websocket_written, ^token, _} -> {:error, :closed}
+    after
+      timeout -> {:error, :timeout}
+    end
+  end
+
   defp socket_send(:tcp, socket, bytes), do: :gen_tcp.send(socket, bytes)
   defp socket_send(:tls, socket, bytes), do: SSL.send(socket, bytes)
 

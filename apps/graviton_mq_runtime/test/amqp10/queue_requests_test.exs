@@ -61,6 +61,18 @@ defmodule GravitonMQ.Runtime.AMQP10.QueueRequestsTest do
     assert {[], _requests} = QueueRequests.abandon_all(requests, :a)
   end
 
+  test "a fence triggered by an expired settle can still release an equally overdue enqueue" do
+    {first, requests} = add!(QueueRequests.new(), :a, :settle, 100)
+    {second, requests} = add!(requests, :a, :enqueue, 100)
+    assert :none = QueueRequests.expire_head(requests, :a, 99)
+    assert {^first, requests} = QueueRequests.expire_head(requests, :a, 101)
+    assert {[^second], requests} = QueueRequests.abandon_all(requests, :a)
+    assert :none = QueueRequests.expire_head(requests, :a, 101)
+    assert {:waiting, ^first, requests} = QueueRequests.resolve(requests, :a, first.id)
+    assert {:waiting, ^second, requests} = QueueRequests.resolve(requests, :a, second.id)
+    assert QueueRequests.size(requests) == 0
+  end
+
   test "the cap counts pending and waiting entries" do
     {first, requests} = add!(QueueRequests.new(2), :a, :status, 10)
     {_second, requests} = add!(requests, :b, :status, 10)

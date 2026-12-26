@@ -78,10 +78,12 @@ defmodule GravitonMQ.MQTT.Codec.QoS2Test do
       assert {:error, %Error{reason: :invalid_fixed_header}} =
                Packet.decode(<<Bitwise.bxor(header, 1), 2, 0, 1>>, :v5)
 
-      assert {:error, %Error{class: :unsupported}} = Packet.decode(<<header, 2, 0, 1>>, :v3_1_1)
+      assert {:ok, %{version: :v3_1_1, packet_id: 1}, <<>>} =
+               Packet.decode(<<header, 2, 0, 1>>, :v3_1_1)
+
       assert {:error, %Error{reason: :version_required}} = Packet.decode(<<header, 2, 0, 1>>)
 
-      assert {:error, %Error{reason: :invalid_version}} =
+      assert {:ok, <<^header, 2, 0, 1>>} =
                Packet.encode(struct!(module, packet_id: 1, version: :v3_1_1))
     end
   end

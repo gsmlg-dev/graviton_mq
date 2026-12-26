@@ -29,8 +29,9 @@ defmodule GravitonMQ.Runtime.MQTT.ConfigTest do
 
   test "rejects invalid resources, callbacks, version and listener configuration" do
     for options <- [
-          [versions: [:v3_1_1]],
-          [versions: [:v5, :v3_1_1]],
+          [versions: [:v3_1]],
+          [versions: [:v5, :v5]],
+          [versions: []],
           [typo: true],
           [auth: nil],
           [auth: {__MODULE__, []}],

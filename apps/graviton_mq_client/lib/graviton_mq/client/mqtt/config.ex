@@ -3,9 +3,10 @@ defmodule GravitonMQ.Client.MQTT.Config do
 
   alias GravitonMQ.MQTT.Codec.Limits
   alias GravitonMQ.MQTT.Packet.{Connect, Will}
+  alias GravitonMQ.Client.MQTT.WebSocket
   alias GravitonMQ.Client.Transport
 
-  @keys ~w(id name host port transport tls_options observer client_id version username password
+  @keys ~w(id name host port transport websocket_path tls_options observer client_id version username password
     keep_alive clean_start session_expiry_interval properties will max_inflight max_operations
     max_deliveries max_subscriptions receive_maximum max_packet_size connect_timeout handshake_timeout
     operation_timeout send_timeout tick_interval reconnect persistence topic_alias_maximum
@@ -34,9 +35,15 @@ defmodule GravitonMQ.Client.MQTT.Config do
     aliases = Keyword.get(options, :topic_alias_maximum, 0)
     outbound_aliases = Keyword.get(options, :max_outbound_topic_aliases, 0)
 
+    version = Keyword.get(options, :version, :v5)
+    clean = Keyword.get(options, :clean_start, true)
+
     config = %{
+      version: version,
       host: host,
-      port: Keyword.get(options, :port, if(transport == :tls, do: 8883, else: 1883)),
+      port:
+        Keyword.get(options, :port, Map.get(%{tcp: 1883, tls: 8883, ws: 80, wss: 443}, transport)),
+      websocket_path: Keyword.get(options, :websocket_path, "/mqtt"),
       transport: transport,
       tls_options: Keyword.get(options, :tls_options, []),
       observer: Keyword.get(options, :observer),
@@ -64,7 +71,16 @@ defmodule GravitonMQ.Client.MQTT.Config do
     receive_maximum = Keyword.get(options, :receive_maximum, deliveries)
 
     valid =
-      transport in [:tcp, :tls] and valid_host?(host) and
+      (version == :v5 or
+         (version == :v3_1_1 and is_boolean(clean) and
+            Keyword.get(options, :client_id, "") != "" and properties == [] and
+            aliases == 0 and outbound_aliases == 0 and (will == nil or will.properties == []) and
+            not Keyword.has_key?(options, :session_expiry_interval) and
+            not Keyword.has_key?(options, :receive_maximum) and
+            not (Keyword.has_key?(options, :password) and is_nil(options[:username])))) and
+        valid_host?(host) and
+        ((transport in [:tcp, :tls] and not Keyword.has_key?(options, :websocket_path)) or
+           (transport in [:ws, :wss] and WebSocket.valid_endpoint?(host, config.websocket_path))) and
         is_integer(config.port) and config.port in 1..65_535 and
         is_pid(config.observer) and valid_name?(config.name) and
         persistence?(config.persistence, Keyword.get(options, :client_id, "")) and
@@ -98,11 +114,14 @@ defmodule GravitonMQ.Client.MQTT.Config do
         |> Keyword.put(:topic_alias_maximum, aliases)
         |> Keyword.put_new(
           :session_expiry_interval,
-          Keyword.get(options, :session_expiry_interval, 60)
+          if(version == :v3_1_1,
+            do: GravitonMQ.MQTT.Legacy.expiry(clean),
+            else: Keyword.get(options, :session_expiry_interval, 60)
+          )
         )
 
       connect = %Connect{
-        version: Keyword.get(options, :version, :v5),
+        version: :v5,
         client_id: Keyword.get(options, :client_id, ""),
         clean_start: Keyword.get(options, :clean_start, true),
         keep_alive: Keyword.get(options, :keep_alive, 30),

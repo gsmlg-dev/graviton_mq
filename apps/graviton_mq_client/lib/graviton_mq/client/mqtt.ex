@@ -3,6 +3,7 @@ defmodule GravitonMQ.Client.MQTT do
   use GenServer
 
   alias GravitonMQ.Client.MQTT.{Config, Store, Checkpoint}
+  alias GravitonMQ.Client.MQTT.WebSocket
   alias GravitonMQ.Client.Transport
   alias GravitonMQ.MQTT.Client, as: Machine
   alias GravitonMQ.MQTT.Codec.Packet
@@ -10,6 +11,7 @@ defmodule GravitonMQ.Client.MQTT do
 
   def start_link(options) do
     with {:ok, config} <- Config.build(options),
+         :ok <- WebSocket.available(config.transport),
          {:ok, machine} <- Machine.new(config.connect, config.machine_options) do
       registration = if config.name, do: [name: config.name], else: []
       GenServer.start_link(__MODULE__, {config, machine}, registration)
@@ -161,6 +163,36 @@ defmodule GravitonMQ.Client.MQTT do
 
   defp info(:persistence_stop, state), do: {:stop, :normal, state}
 
+  defp info(
+         {HTTP.WebSocket, socket,
+          %{
+            __struct__: HTTP.WebSocket.Event.Message,
+            data: %{__struct__: HTTP.WebSocket.ArrayBuffer, data: bytes}
+          }, ref},
+         %{socket: %{socket: socket}} = state
+       )
+       when is_binary(bytes) do
+    # WebSocket boundaries and MQTT packet boundaries are independent.
+    state = parse(%{state | buffer: state.buffer <> bytes})
+
+    if state.socket && WebSocket.acknowledge(socket, ref) != :ok,
+      do: {:noreply, lost(state, :websocket_ack_failed)},
+      else: {:noreply, state}
+  end
+
+  defp info(
+         {HTTP.WebSocket, socket, %{__struct__: HTTP.WebSocket.Event.Message}, _},
+         %{socket: %{socket: socket}} = state
+       ),
+       do: {:noreply, lost(state, :websocket_binary_required)}
+
+  defp info({HTTP.WebSocket, socket, %{__struct__: event}}, %{socket: %{socket: socket}} = state)
+       when event in [HTTP.WebSocket.Event.Close, HTTP.WebSocket.Event.Error],
+       do: {:noreply, lost(state, :closed)}
+
+  defp info({:DOWN, monitor, :process, _pid, _reason}, %{socket: %{monitor: monitor}} = state),
+    do: {:noreply, lost(state, :closed)}
+
   defp info({:tcp, socket, bytes}, %{socket: socket, config: %{transport: :tcp}} = state),
     do: received(state, bytes)
 
@@ -216,7 +248,7 @@ defmodule GravitonMQ.Client.MQTT do
 
     if !state.poisoned && connected? &&
          (reason in [:normal, :shutdown] or match?({:shutdown, _}, reason)) do
-      case Packet.encode(%Disconnect{}, state.config.limits) do
+      case Packet.encode(%Disconnect{version: state.config.version}, state.config.limits) do
         {:ok, bytes} when byte_size(bytes) <= state.machine.peer.maximum_packet_size ->
           socket_send(state, bytes)
 
@@ -240,6 +272,18 @@ defmodule GravitonMQ.Client.MQTT do
   @impl true
   def format_status(status),
     do: Map.merge(status, %{state: :redacted, message: :redacted, reason: :redacted, log: []})
+
+  defp operation(%{config: %{version: :v3_1_1}} = state, _from, _kind, %{properties: props})
+       when props != [],
+       do: {:reply, {:error, :unsupported_property}, state}
+
+  defp operation(%{config: %{version: :v3_1_1}} = state, _from, :subscribe, %Subscribe{
+         subscriptions: [
+           {_, %{no_local: no_local, retain_as_published: rap, retain_handling: rh}}
+         ]
+       })
+       when no_local != false or rap != false or rh != 0,
+       do: {:reply, {:error, :unsupported_option}, state}
 
   defp operation(state, {caller, _tag}, kind, packet) do
     ref = make_ref()
@@ -326,7 +370,7 @@ defmodule GravitonMQ.Client.MQTT do
       if is_nil(snapshot) do
         {:ok, %{state | store: store}}
       else
-        case Checkpoint.restore(snapshot, state.machine, now(), wall_now()) do
+        case restore(snapshot, state) do
           {:ok, machine, meta} ->
             operations =
               machine.outbound
@@ -358,6 +402,20 @@ defmodule GravitonMQ.Client.MQTT do
     end
   end
 
+  # An existing v1 checkpoint is a v5 session. Keep that encoding untouched.
+  # A level 4 store cannot be replayed under a different wire protocol.
+  defp restore(%{wire_version: :v3_1_1} = snapshot, %{config: %{version: :v3_1_1}} = state),
+    do: Checkpoint.restore(Map.delete(snapshot, :wire_version), state.machine, now(), wall_now())
+
+  defp restore(snapshot, %{config: %{version: :v5}} = state)
+       when not is_map_key(snapshot, :wire_version),
+       do: Checkpoint.restore(snapshot, state.machine, now(), wall_now())
+
+  defp restore(_, _), do: {:error, :protocol_version_mismatch}
+
+  defp wire_snapshot(snapshot, :v3_1_1), do: Map.put(snapshot, :wire_version, :v3_1_1)
+  defp wire_snapshot(snapshot, :v5), do: snapshot
+
   defp recovered_events(%{store: nil} = state), do: state
 
   defp recovered_events(state) do
@@ -371,7 +429,11 @@ defmodule GravitonMQ.Client.MQTT do
 
     Enum.each(state.machine.deliveries, fn {id, entry} ->
       if entry.delivered do
-        notify(state, {:recovered_delivery, {self(), id}, entry.packet, entry.qos2_phase})
+        notify(
+          state,
+          {:recovered_delivery, {self(), id}, %{entry.packet | version: state.config.version},
+           entry.qos2_phase}
+        )
       end
     end)
 
@@ -408,7 +470,7 @@ defmodule GravitonMQ.Client.MQTT do
     # commit already made exactly this content durable.
     with false <- content == state.saved,
          {:ok, snapshot} <- Checkpoint.capture(state.machine, meta, now(), wall_now()),
-         {:ok, store} <- Store.commit(state.store, snapshot) do
+         {:ok, store} <- Store.commit(state.store, wire_snapshot(snapshot, state.config.version)) do
       %{state | store: store, results: results, saved: content}
     else
       true -> %{state | results: results}
@@ -430,7 +492,25 @@ defmodule GravitonMQ.Client.MQTT do
     %{state | operations: %{}}
   end
 
-  defp notify(state, event), do: send(state.config.observer, {:graviton_mq, self(), event})
+  defp notify(state, event) do
+    kind =
+      case event do
+        {name, _} when name in [:connected, :disconnected, :storage_error] ->
+          name
+
+        {:delivery, _, _} ->
+          :delivery
+
+        {result, _, _} when result in [:protocol_result, :recovered_protocol_result] ->
+          :protocol_complete
+
+        _ ->
+          nil
+      end
+
+    if kind, do: :telemetry.execute([:graviton_mq, :mqtt, :client], %{count: 1}, %{event: kind})
+    send(state.config.observer, {:graviton_mq, self(), event})
+  end
 
   defp cancel_operation_timer(%{timer: timer}) when is_reference(timer),
     do: Process.cancel_timer(timer)
@@ -471,7 +551,15 @@ defmodule GravitonMQ.Client.MQTT do
   defp effect({:send, packet, token}, state) do
     generation = state.machine.generation
 
-    case Packet.encode(packet, state.config.limits) do
+    wire =
+      if state.config.version == :v3_1_1,
+        do: GravitonMQ.MQTT.Legacy.outgoing(packet, :client),
+        else: packet
+
+    case if(wire == :close, do: :close, else: Packet.encode(wire, state.config.limits)) do
+      :close ->
+        close(state)
+
       {:ok, bytes} ->
         step(state, {:sent, generation, token, socket_send(state, bytes), now()})
 
@@ -489,6 +577,7 @@ defmodule GravitonMQ.Client.MQTT do
         state.config.reconnect.delay * Integer.pow(2, min(attempt - 1, 20))
       )
 
+    :telemetry.execute([:graviton_mq, :mqtt, :client], %{count: 1}, %{event: :reconnecting})
     schedule(state, :retry, delay, nil)
   end
 
@@ -505,7 +594,7 @@ defmodule GravitonMQ.Client.MQTT do
   end
 
   defp effect({:notify, {:delivery, id, packet}}, state) do
-    send(state.config.observer, {:graviton_mq, self(), {:delivery, {self(), id}, packet}})
+    notify(state, {:delivery, {self(), id}, %{packet | version: state.config.version}})
     state
   end
 
@@ -518,12 +607,12 @@ defmodule GravitonMQ.Client.MQTT do
   end
 
   defp effect({:notify, {:connected, _peer} = event}, state) do
-    send(state.config.observer, {:graviton_mq, self(), event})
+    notify(state, event)
     cancel(state, :handshake)
   end
 
   defp effect({:notify, event}, state) do
-    send(state.config.observer, {:graviton_mq, self(), event})
+    notify(state, event)
     state
   end
 
@@ -535,12 +624,12 @@ defmodule GravitonMQ.Client.MQTT do
   defp parse(%{buffer: <<>>} = state), do: state
 
   defp parse(state) do
-    case Packet.decode(state.buffer, :v5, state.config.limits) do
+    case Packet.decode(state.buffer, state.config.version, state.config.limits) do
       {:ok, packet, rest} ->
         state =
           step(
             %{state | buffer: rest},
-            {:packet, state.machine.generation, packet, now()}
+            {:packet, state.machine.generation, GravitonMQ.MQTT.Legacy.incoming(packet), now()}
           )
 
         if state.socket && state.machine.phase in [:awaiting_connack, :connected],
@@ -551,10 +640,8 @@ defmodule GravitonMQ.Client.MQTT do
         state
 
       {:error, error} ->
-        step(
-          state,
-          {:protocol_error, state.machine.generation, {:decode, error.class, error.reason}, now()}
-        )
+        {class, reason} = GravitonMQ.MQTT.Codec.Error.protocol_reason(error)
+        step(state, {:protocol_error, state.machine.generation, {:decode, class, reason}, now()})
     end
   end
 
@@ -562,7 +649,7 @@ defmodule GravitonMQ.Client.MQTT do
   # keeps its retry timer; the machine emits no close effect for this loss.
   defp lost(state, reason) do
     generation = state.machine.generation
-    Transport.close(state.config.transport, state.socket)
+    close_socket(state)
 
     %{state | socket: nil, buffer: <<>>}
     |> cancel(:tick)
@@ -570,10 +657,24 @@ defmodule GravitonMQ.Client.MQTT do
     |> step({:transport_down, generation, reason, now()})
   end
 
+  defp close_socket(%{socket: nil}), do: :ok
+
+  defp close_socket(%{config: %{transport: t}, socket: socket}) when t in [:ws, :wss],
+    do: WebSocket.close(socket)
+
+  defp close_socket(state), do: Transport.close(state.config.transport, state.socket)
+
+  defp connect(%{transport: t} = config) when t in [:ws, :wss], do: WebSocket.connect(config)
   defp connect(config), do: Transport.connect(config)
+
+  defp socket_send(%{config: %{transport: t} = config, socket: socket}, bytes)
+       when t in [:ws, :wss],
+       do: WebSocket.write(socket, bytes, config.send_timeout)
 
   defp socket_send(%{config: config, socket: socket}, bytes),
     do: Transport.send(config.transport, socket, bytes)
+
+  defp arm_socket(%{config: %{transport: t}} = state) when t in [:ws, :wss], do: state
 
   defp arm_socket(%{config: config, socket: socket} = state) do
     case Transport.active_once(config.transport, socket) do
@@ -583,7 +684,7 @@ defmodule GravitonMQ.Client.MQTT do
   end
 
   defp close(state) do
-    Transport.close(state.config.transport, state.socket)
+    close_socket(state)
 
     state
     |> Map.merge(%{socket: nil, buffer: <<>>})

@@ -236,6 +236,14 @@ defmodule GravitonMQ.AMQP10.AvailabilityTest do
     orders = child(supervisor, {Queue, "orders"})
     publisher = client!(broker)
     sender = attach!(publisher, "orders-publisher", :sender, "orders")
+    # Attach can complete before the queue status used to grant credit.
+    # Suspend only once Flow arrived, so this exercises an abandoned enqueue
+    # and does not accidentally time out the preceding status request.
+    eventually!(fn ->
+      endpoint = :sys.get_state(publisher).endpoint
+      GravitonMQ.AMQP10.Endpoint.send_capacity(endpoint, 0, sender).messages > 0
+    end)
+
     :sys.suspend(orders)
 
     try do

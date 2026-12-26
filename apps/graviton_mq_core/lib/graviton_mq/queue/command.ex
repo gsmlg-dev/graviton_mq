@@ -14,7 +14,9 @@ defmodule GravitonMQ.Queue.Command do
   @type generation :: non_neg_integer()
   @type t ::
           {:enqueue, term(), GravitonMQ.Core.Message.t()}
+          | {:expire, term(), integer()}
           | {:register_consumer, term(), binary(), generation()}
+          | {:lease_deadline, term(), binary(), generation(), non_neg_integer() | nil}
           | {:claim, term(), binary(), generation(), pos_integer(), pos_integer()}
           | {:settle, term(), binary(), generation(), GravitonMQ.Core.DeliveryRef.t(),
              GravitonMQ.Core.Outcome.t()}

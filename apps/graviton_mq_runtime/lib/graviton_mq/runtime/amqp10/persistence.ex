@@ -7,12 +7,18 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
   # delivery and generation counters, so later events still verify against the
   # machine. Compaction runs before an append when the log has passed half its
   # limit (and has at least doubled since its base), when an append is rejected
-  # by the log limit, and on open. Only the durable machine is ever compacted.
+  # by the log limit, and on open. Recovery can atomically checkpoint the
+  # post-release machine if there is no room for the release records.
 
   alias GravitonMQ.Core.{CommitRef, DeliveryRef, Message, MessageId, NodeId, Outcome}
   alias GravitonMQ.Queue.{Event, EventId, Machine, State}
+  alias GravitonMQ.Runtime.AMQP10.Terminus
   alias GravitonMQ.Storage.WAL
 
+  # A release names at most five 1,024-byte identities (node, event,
+  # delivery, consumer and message), plus a fixed event envelope.
+  @release_bound 6144
+  @max_retained_claims 16
   @snapshot "queue_snapshot/v1"
   @max_counter 18_446_744_073_709_551_615
 
@@ -40,6 +46,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
       stream_id: node,
       max_record_bytes: config.max_record_bytes,
       max_log_bytes: config.max_log_bytes,
+      on_event: &GravitonMQ.Runtime.Telemetry.wal/3,
       fault_injector: config.fault_injector
     ]
 
@@ -58,11 +65,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
           {:ok, durable} = WAL.durable_through(owner)
           persistence = %{persistence | durable: durable}
 
-          # The recovered machine is exactly the durable state, so a log left at
-          # or over the threshold (possibly at its hard limit) compacts first.
-          with {:ok, persistence} <- maybe_compact(persistence, recovered),
+          with :ok <- validate_retained(recovered),
                {:ok, machine, events} <- release_leases(recovered),
-               {:ok, persistence} <- commit(persistence, events, recovered) do
+               {:ok, persistence} <- recover_leases(persistence, machine, events) do
             {:ok, persistence, machine}
           else
             error ->
@@ -77,30 +82,124 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
     end
   end
 
+  defp recover_leases(persistence, machine, []), do: maybe_compact(persistence, machine)
+
+  defp recover_leases(persistence, machine, events) do
+    # A cleanly replayed log may have no room to append disconnect events.
+    # Preflight the whole release, including multi-batch claims. A replacement
+    # generation then includes all releases or none, even after a crash.
+    with {:ok, %{bytes: bytes, limit: limit}} <- WAL.usage(persistence.owner),
+         {:ok, size} <- measure(events, persistence.max_record_bytes) do
+      if bytes + size > limit do
+        compact(persistence, machine)
+      else
+        with {:ok, saved} <- commit(persistence, events), do: maybe_compact(saved, machine)
+      end
+    else
+      {:error, :record_limit} -> compact(persistence, machine)
+      {:error, reason} -> {:error, failure(reason)}
+    end
+  end
+
+  # In addition to the eventual disconnect and claim releases, an active
+  # retained lease needs a synced deadline on crash recovery. Count every
+  # retained lease to keep normal group admission constant time.
+  defp cleanup_bound(machine),
+    do: map_size(machine.consumers) + map_size(machine.claims) + map_size(machine.lease_deadlines)
+
+  # Do not make an earlier admission depend on the next one's need for
+  # compaction. Near either limit, use the normal single-request path,
+  # which can size the exact lease cleanup or install a fresh generation.
+  def group_budget(persistence, machine) do
+    releases = cleanup_bound(machine)
+
+    with true <- releases == 0 or persistence.max_record_bytes >= @release_bound,
+         {:ok, usage} <- WAL.usage(persistence.owner) do
+      usage.limit - usage.bytes - releases * @release_bound
+    else
+      _ -> 0
+    end
+  catch
+    :exit, _ -> 0
+  end
+
+  def event_size(persistence, event),
+    do: WAL.Codec.measure(event, :events, persistence.max_record_bytes)
+
   def commit(persistence, events), do: persistence |> write(events) |> full_log()
 
-  # `durable` is the machine state before `events`, i.e. what the log holds
-  # once every earlier commit succeeded. It is the only state ever compacted.
-  def commit(nil, _events, _durable), do: {:ok, nil}
-  def commit(persistence, [], _durable), do: {:ok, persistence}
+  def commit(nil, _events, _durable, _next), do: {:ok, nil}
+  def commit(persistence, [], _durable, _next), do: {:ok, persistence}
 
-  def commit(persistence, events, durable) do
-    with {:ok, persistence} <- maybe_compact(persistence, durable) do
+  def commit(persistence, events, durable, next) do
+    with {:ok, usage} <- WAL.usage(persistence.owner),
+         :ok <- recoverable(persistence, usage, events, next),
+         {:ok, persistence} <- maybe_compact(persistence, durable, usage) do
       case write(persistence, events) do
         {:error, :log_limit} ->
-          with {:ok, persistence} <- compact(persistence, durable),
-               do: persistence |> write(events) |> full_log()
+          # No bytes were written. Install the complete transition atomically
+          # when retaining the previous base plus the new events cannot fit.
+          compact(persistence, next)
 
         result ->
-          full_log(result)
+          result
       end
+    else
+      {:error, reason} -> {:error, failure(reason)}
     end
   catch
     :exit, _ -> {:error, :unknown_outcome}
   end
 
+  # A valid log can be replayed without compacting. Active leases additionally
+  # need either space for disconnect/release records or a new base containing
+  # their result. Use only counts on the ordinary path. Measure the exact
+  # fallback only when even a worst-case record budget approaches the cap.
+  defp recoverable(persistence, usage, events, next) do
+    releases = cleanup_bound(next)
+
+    bound =
+      usage.bytes + length(events) * persistence.max_record_bytes + releases * @release_bound
+
+    if releases == 0 or
+         (persistence.max_record_bytes >= @release_bound and bound <= usage.limit) do
+      :ok
+    else
+      # A retained consumer may survive the first open and release all of
+      # its claims on a later one. Reserve both transitions before admission.
+      with {:ok, suspended, startup} <- release_leases(next),
+           {:ok, released, cleanup} <- transition_leases(suspended, :disconnect_all) do
+        case measure(events ++ startup ++ cleanup, persistence.max_record_bytes) do
+          {:ok, size} when usage.bytes + size <= usage.limit ->
+            :ok
+
+          _ ->
+            with :ok <- snapshot_fits(persistence, suspended, usage.limit) do
+              if cleanup == [], do: :ok, else: snapshot_fits(persistence, released, usage.limit)
+            end
+        end
+      end
+    end
+  end
+
+  defp snapshot_fits(persistence, machine, limit) do
+    with {:ok, _base, size} <- base(persistence, machine) do
+      if size <= limit, do: :ok, else: {:error, :log_limit}
+    end
+  end
+
   defp write(nil, _events), do: {:ok, nil}
   defp write(persistence, []), do: {:ok, persistence}
+
+  defp write(persistence, events) when length(events) <= 1024 do
+    case WAL.commit(persistence.owner, events) do
+      {:ok, %CommitRef{} = durable} -> {:ok, %{persistence | durable: durable}}
+      {:error, :log_limit} -> {:error, :log_limit}
+      {:error, reason} -> {:error, failure(reason)}
+    end
+  catch
+    :exit, _ -> {:error, :unknown_outcome}
+  end
 
   defp write(persistence, events) do
     case append_batches(persistence.owner, events) do
@@ -126,24 +225,49 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
 
   defp maybe_compact(persistence, durable) do
     case WAL.usage(persistence.owner) do
-      {:ok, %{bytes: bytes, base_bytes: base, limit: limit}} ->
-        if bytes >= div(limit, 2) and bytes >= 2 * base,
-          do: compact(persistence, durable),
-          else: {:ok, persistence}
-
-      {:error, reason} ->
-        {:error, failure(reason)}
+      {:ok, usage} -> maybe_compact(persistence, durable, usage)
+      {:error, reason} -> {:error, failure(reason)}
     end
   end
 
-  defp compact(persistence, durable) do
+  defp maybe_compact(persistence, durable, %{bytes: bytes, base_bytes: base, limit: limit}) do
+    if bytes >= div(limit, 2) and bytes >= 2 * base,
+      do: compact(persistence, durable, bytes),
+      else: {:ok, persistence}
+  end
+
+  defp base(persistence, machine) do
     with {:ok, events} <-
-           compaction_events(durable, persistence.address, persistence.max_record_bytes),
-         {:ok, %CommitRef{} = ref} <- WAL.compact(persistence.owner, events) do
-      {:ok, %{persistence | durable: ref}}
+           compaction_events(machine, persistence.address, persistence.max_record_bytes),
+         {:ok, size} <- measure(events, persistence.max_record_bytes) do
+      {:ok, events, WAL.Codec.compacted_header_size(machine.node_id.value) + size}
+    end
+  end
+
+  defp compact(persistence, machine, current_bytes \\ nil) do
+    with {:ok, events, size} <- base(persistence, machine) do
+      # A short, valid event history can be smaller than its ETF snapshot.
+      # Never expand it in an opportunistic compaction or reject it on open.
+      if current_bytes && size >= current_bytes do
+        {:ok, persistence}
+      else
+        case WAL.compact(persistence.owner, events) do
+          {:ok, %CommitRef{} = ref} -> {:ok, %{persistence | durable: ref}}
+          {:error, reason} -> {:error, failure(reason)}
+        end
+      end
     else
       {:error, reason} -> {:error, failure(reason)}
     end
+  end
+
+  defp measure(events, max_record_bytes) do
+    Enum.reduce_while(events, {:ok, 0}, fn event, {:ok, sum} ->
+      case WAL.Codec.measure(event, :events, max_record_bytes) do
+        {:ok, bytes} -> {:cont, {:ok, sum + bytes}}
+        error -> {:halt, error}
+      end
+    end)
   end
 
   defp failure(:unknown_outcome), do: :unknown_outcome
@@ -281,8 +405,19 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
   defp command(%Event{type: "message_enqueued", data: data}, _machine),
     do: {:ok, {:enqueue, :recovery, message(data)}}
 
+  defp command(%Event{type: "messages_expired/v1", data: data}, _machine),
+    do: {:ok, {:expire, :recovery, data["through"]}}
+
   defp command(%Event{type: "consumer_registered", data: data}, _),
     do: {:ok, {:register_consumer, :recovery, data["consumer_id"], data["generation"]}}
+
+  defp command(%Event{type: "lease_deadline/v1", data: data}, _) do
+    %{"consumer_id" => consumer, "generation" => generation, "expires_at_ms" => deadline} = data
+
+    if Terminus.decode(consumer),
+      do: {:ok, {:lease_deadline, :recovery, consumer, generation, deadline}},
+      else: {:error, :invalid_terminus}
+  end
 
   defp command(%Event{type: "consumer_disconnected", data: data}, _),
     do: {:ok, {:disconnect, :recovery, data["consumer_id"], data["generation"]}}
@@ -347,6 +482,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
       }
     } = data
 
+    true = is_nil(expiry) or expiry in -9_223_372_036_854_775_808..9_223_372_036_854_775_807
+
     %Message{
       id: MessageId.new(id),
       encoded_content: raw,
@@ -377,19 +514,53 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
 
   defp equivalent?(generated, event), do: generated == event
 
-  defp release_leases(machine) do
+  # Validate the recovered set before mutating the WAL, even for a lease
+  # whose deadline has elapsed. Ownership must be unambiguous.
+  defp validate_retained(%{lease_deadlines: deadlines}) when map_size(deadlines) == 0, do: :ok
+
+  defp validate_retained(machine) do
+    counts = Enum.frequencies_by(machine.claims, fn {_, claim} -> claim.consumer_id end)
+
+    ids =
+      for {consumer, _} <- machine.lease_deadlines,
+          %{id: id} <- [Terminus.decode(consumer)],
+          Map.has_key?(machine.consumers, consumer),
+          Map.get(counts, consumer, 0) <= @max_retained_claims,
+          into: MapSet.new(),
+          do: id
+
+    if MapSet.size(ids) == map_size(machine.lease_deadlines),
+      do: :ok,
+      else: {:error, :invalid_queue_history}
+  end
+
+  defp release_leases(machine), do: transition_leases(machine, System.system_time(:millisecond))
+
+  defp transition_leases(machine, mode) do
     result =
       machine.consumers
       |> Enum.sort()
       |> Enum.reduce_while({:ok, machine, []}, fn {consumer, generation},
                                                   {:ok, machine, batches} ->
-        {machine, effects} =
-          Machine.apply(machine, {:disconnect, :recovery, consumer, generation})
+        deadline = Map.get(machine.lease_deadlines, consumer, :volatile)
 
-        if {:operation, :recovery, {:ok, :disconnected}} in effects do
-          {:cont, {:ok, machine, [for({:event, event} <- effects, do: event) | batches]}}
-        else
-          {:halt, {:error, :queue_recovery_failed}}
+        case recovery_command(consumer, generation, deadline, mode) do
+          :keep ->
+            {:cont, {:ok, machine, batches}}
+
+          :invalid ->
+            {:halt, {:error, :invalid_queue_history}}
+
+          command ->
+            {machine, effects} = Machine.apply(machine, command)
+
+            case List.last(effects) do
+              {:operation, :recovery, {:ok, _}} ->
+                {:cont, {:ok, machine, [for({:event, event} <- effects, do: event) | batches]}}
+
+              _ ->
+                {:halt, {:error, :queue_recovery_failed}}
+            end
         end
       end)
 
@@ -398,6 +569,25 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
       error -> error
     end
   end
+
+  defp recovery_command(consumer, generation, deadline, mode)
+       when mode == :disconnect_all or deadline == :volatile or
+              (is_integer(deadline) and deadline <= mode),
+       do: {:disconnect, :recovery, consumer, generation}
+
+  defp recovery_command(consumer, generation, nil, now) do
+    case Terminus.decode(consumer) do
+      %{seconds: seconds} ->
+        {:lease_deadline, :recovery, consumer, generation, now + seconds * 1_000}
+
+      nil ->
+        :invalid
+    end
+  end
+
+  # An already-suspended lease keeps the absolute deadline from its first
+  # disconnect. Repeated restarts must not renew the retention interval.
+  defp recovery_command(_, _, deadline, _) when is_integer(deadline), do: :keep
 
   @doc false
   def compaction_events(%State{} = machine, address, max_record_bytes) do
@@ -454,7 +644,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
   defp pristine?(machine) do
     machine.event_sequence == 0 and machine.delivery_sequence == 0 and
       machine.last_registration_generation == -1 and map_size(machine.messages) == 0 and
-      map_size(machine.consumers) == 0
+      map_size(machine.consumers) == 0 and map_size(machine.lease_deadlines) == 0
   end
 
   # Ready messages first in ready order, then claimed messages by identity.
@@ -479,6 +669,16 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
           entry_data(Map.fetch!(machine.messages, id))
         end)
     }
+    |> snapshot_leases(machine.lease_deadlines)
+  end
+
+  # Preserve the exact v1 base when no leases are retained. Older readers
+  # must refuse a base with retained claims instead of silently releasing them.
+  defp snapshot_leases(data, deadlines) when map_size(deadlines) == 0, do: data
+
+  defp snapshot_leases(data, deadlines) do
+    leases = for {consumer, deadline} <- Enum.sort(deadlines), do: [consumer, deadline]
+    Map.merge(data, %{"version" => 2, "lease_deadlines" => leases})
   end
 
   defp entry_data(entry) do
@@ -523,7 +723,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
     true = used == byte_size(bytes)
 
     %{
-      "version" => 1,
+      "version" => version,
       "event_sequence" => events,
       "delivery_sequence" => deliveries,
       "last_registration_generation" => generation,
@@ -540,6 +740,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
         {id, g}
       end)
 
+    lease_deadlines = restore_leases(version, term, consumers)
     entries = Enum.map(entry_data, &entry(&1, consumers))
     messages = Map.new(entries, &{&1.message.id, &1})
     ready = for %{status: :ready} = entry <- entries, do: entry.message.id
@@ -572,17 +773,34 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
          ready_count: length(ready),
          claims: claims,
          consumers: consumers,
+         lease_deadlines: lease_deadlines,
          message_count: map_size(messages),
          bytes: bytes,
          event_sequence: events,
          delivery_sequence: deliveries,
          last_registration_generation: generation
-     }}
+     }
+     |> Machine.restore_deadlines()}
   rescue
     _ -> {:error, :invalid_queue_history}
   end
 
   defp restore(_template, _bytes), do: {:error, :invalid_queue_history}
+
+  defp restore_leases(1, term, _) when not is_map_key(term, "lease_deadlines"), do: %{}
+
+  defp restore_leases(2, %{"lease_deadlines" => [_ | _] = entries}, consumers)
+       when length(entries) <= map_size(consumers) do
+    deadlines =
+      Map.new(entries, fn [consumer, deadline] ->
+        true = Map.has_key?(consumers, consumer) and not is_nil(Terminus.decode(consumer))
+        true = is_nil(deadline) or uint?(deadline)
+        {consumer, deadline}
+      end)
+
+    true = map_size(deadlines) == length(entries)
+    deadlines
+  end
 
   defp entry(data, consumers) do
     %{

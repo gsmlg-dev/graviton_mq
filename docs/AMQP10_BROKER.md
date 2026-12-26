@@ -124,13 +124,100 @@ and `authorize/3` still receives `:anonymous`; peers that default to SASL
 ANONYMOUS, such as Proton with `sasl_enabled=True`, now connect too.
 
 The default broker sends Accepted after the queue takes memory responsibility.
-It rejects durable messages in memory mode. Both profiles reject Header TTL
-and absolute-expiry-time with an explicit precondition error while expiry is
-unimplemented. Memory Accepted is neither disk durability nor business processing.
+It rejects durable messages in memory mode. Memory Accepted does not imply
+disk durability or consumer processing.
 Accepted by a receiving peer retires responsibility; Released requeues;
 Rejected discards under this profile. Dead-letter action is unsupported.
 Modified retains ordered annotation deltas, delivery-failed and per-consumer
 undeliverable-here exclusions. Exclusions end with that consumer lease.
+
+Both memory and durable queues enforce Header `ttl` and Properties
+`absolute-expiry-time`. The first deadline wins. A relative TTL starts when
+the Connection receives the complete message, before the broker queues its
+work. Expiry is inclusive, so a zero TTL can be Accepted and discarded without
+delivery. Ready messages expire regardless of queue position. The broker checks
+the deadline again before handing a delivery to the sending Endpoint and
+reduces an existing TTL to the remaining milliseconds. Expiry while waiting
+for writer capacity retires the message without consuming receiver credit.
+An already started transfer can settle normally. Release or loss of its lease
+preserves the original deadline for any redelivery.
+
+Durable replay and compaction preserve absolute Unix millisecond deadlines.
+The queue sweeps overdue entries after reclaiming lost leases on startup.
+Keep the host clock synchronized as wall clock changes affect these deadlines.
+Older builds cannot replay the new `messages_expired/v1` records.
+
+The broker supports non-closing Detach and reattachment of a quiescent Link
+on its original live Session. A suspended Link retains its identity and sender
+delivery count within the configured Link bound. Detach releases its handles,
+queue lease and credit. Reattachment verifies the same termini and authorizes
+access again. For recovery by name and direction (AMQP Transport §2.6.3
+Figure 2.36), the broker supplies the suspended Target when the sender
+omits it or the suspended Source when the receiver omits it. It authorizes
+the recovered queue address before responding. Unknown identities, an
+omitted peer-owned terminus or a conflicting address cause refusal.
+The default profile releases claims on disconnect. It only supports
+suspending a quiescent Link within the original Session.
+
+### Recoverable Links
+
+Set `max_recoverable_links` in the AMQP options to enable receiver-initiated
+resumption. The default is zero and the maximum is 1024. Active and parked
+Links share this admission limit. Each occupies one queue consumer lease and
+up to 16 claims. Queue count and byte limits still apply. The Manager retains
+references and deadlines for these deliveries and prepares only one pending
+outbound view at a time. `amqp10_status/1` reports `suspended_links`.
+
+The [receiver](AMQP10_CLIENT.md#receiver-link-recovery) selects a static
+Source with `link-detach` expiry and a timeout of 1–300 seconds. End or
+transport loss starts retention. A closing Detach releases the lease.
+Recoverable Links exclude same-Session suspension. On Attach the Manager
+checks both containers, name, direction, queue, principal, durability and
+timeout and invokes authorization again. A plain Attach cannot take over a
+reserved name. Use verified TLS and stable, distinct authenticated principals
+on untrusted networks. Anonymous peers share a principal. A container ID
+alone cannot authenticate a peer.
+
+| Requested Source | Required broker profile | Owner loss |
+| --- | --- | --- |
+| Volatile, timeout set | Memory or local durable | The Manager can resume it while alive. Owner loss releases its claims. |
+| `durable=2` (unsettled-state) | Local durable and recoverable Links enabled | Queue WAL replay restores the lease, including an empty Source. |
+
+A complete unsettled map can contain 0–16 unique binary tags with null state.
+The queue releases unmatched local claims and ignores peer-only tags.
+Common claims replay in original claim order, each with its own tag, a new
+delivery ID and `resume=true` on the first Transfer. Grant fresh credit.
+An expired parked message is retired independently of other claims. Expiry
+of the Source releases any remaining claims for ordinary queue processing.
+If a common tag expires after Attach but before replay, the sender uses a
+zero-payload resumed, aborted Transfer on fresh credit and retires that
+claim. Other tags on the Link remain eligible.
+There is no sender-initiated recovery, partial offset, configuration-only
+durability, durable Target, incomplete map or transaction support.
+
+The queue WAL is the only persistence boundary. The opaque consumer ID
+contains a versioned identity digest, principal digest, timeout and nonce.
+A synchronized lease event makes this registration durable before successful
+Attach. The 16-byte tag derives from that ID and a stable queue claim
+reference. A settled claim disappears from the next inventory. Original
+bytes stay in the queue. A full replay keeps the original attempt count.
+Only a new claim gets a new tag.
+
+Recorded park deadlines are absolute Unix milliseconds. If the VM dies
+before recording a disconnect, the first successful recovery starts the
+interval and records its deadline before admission. This can extend retention
+by offline time after abrupt loss. A subsequent restart keeps a recorded
+deadline. Keep the clock synchronized. If the configured cap shrinks,
+existing leases still occupy slots until expiry or closure. Setting the cap
+to zero refuses reattachments and leaves expired leases to cleanup.
+
+Keep the same store, queues, stream ID, container ID and stable principal
+representation across restarts. A version 1 snapshot still loads. Retained
+leases require the new `lease_deadline/v1` event and snapshot format 2.
+Do not roll old binaries back onto upgraded histories. Keep a pre-upgrade
+backup. See [qualification and migration](qualification/2026-12-26-durable.md).
+
+### Outbound delivery and failure handling
 
 Authoritative encoded message content remains unchanged in the queue.
 Outbound views remove delivery annotations, update Header delivery-count for
@@ -139,7 +226,7 @@ Modified message annotations. The conservative false first-acquirer value
 allows acquisition by another Link without promising otherwise. Original bare
 message bytes, including noncanonical encodings, are retained verbatim.
 
-Connection/Session/Link closure returns unresolved claims. The instance Manager
+Outside the retention window, closure returns unresolved claims. The instance Manager
 serializes final known outcomes before processing Connection DOWN; each queue
 monitors a per-queue lease anchor that lives exactly as long as that settlement
 coordinator, rather than racing its own independent Connection DOWN against a
@@ -175,9 +262,9 @@ request goes to the queue through `:gen_server.send_request/2` and a
 Manager-owned exchange table, with a **5-second request deadline** per
 request, tracked per queue in FIFO order with one timer for the head entry.
 An unresponsive queue therefore delays only its own Links; other queues,
-attaches, deliveries and settlements continue. The only remaining blocking
-call is the boot `watch`, which runs once before the Manager serves messages.
-Each route has at most one outstanding queue request, and a global cap of
+attaches, deliveries and settlements continue. Only the initial watch and
+durable lease inventory block at boot. Each route has at most one ordinary
+queue request plus up to 16 independent settlements. A global cap of
 4,096 pending requests refuses new Link admission
 (`amqp:resource-limit-exceeded`) and defers pump work while full.
 
@@ -191,13 +278,13 @@ classified the same way.
 | --- | --- | --- |
 | `enqueue` (publish) | the Transfer is settled `Released`; the Connection survives and the sender may resend | close the publishing Connection without a disposition (unknown outcome, as before); no fence |
 | `register` (attach) | reject the Link and fence the queue | reject the Link and fence the queue |
-| `settle`, `claim`, pump `status`, unfit `settle`, cleanup `disconnect`, `watch_ack` | fence the queue | fence the queue |
+| `park`, `resume`, `settle`, `claim`, pump `status`, unfit `settle`, cleanup `disconnect`, `watch_ack` | fence the queue | fence the queue |
 | restore `watch`/`watch_ack` of a fenced queue | re-probe | re-probe |
 
-Fencing works as since 2026-11-08 (lease anchor killed so every claim
-returns, Links detached with `amqp:internal-error`, attaches refused,
-`:unavailable` in status, probe and restore), and now also abandons the
-queue's pending requests. Abandoned `enqueue` entries are settled first: a
+Fencing kills the lease anchor, releases volatile claims, parks durable
+leases, detaches Links with `amqp:internal-error` and refuses new attaches.
+Status reports `:unavailable` until probe and restoration complete.
+Fencing also abandons the queue's pending requests. Abandoned `enqueue` entries are settled first: a
 definitively not-executed publication receives its `Released` disposition
 **before** the publisher Link's Detach. Late replies from a fenced queue are
 ignored. A late `register` reply for a route that is gone issues a
@@ -239,6 +326,8 @@ exclusive broker ownership and its stable stream identity. Each preconfigured
 queue has a hashed child directory and its own logical-event WAL. Directory
 aliases and a second broker with a different queue list cannot share ownership.
 The profile is local Linux with actual file and directory synchronization.
+Follow the [native build and lock migration guide](qualification/2026-12-26-linux-locks.md)
+before opening an existing store.
 
 Durable-header messages are admitted in this mode. Queue transitions append
 real protocol-independent Queue.Event values and synchronize their selected
@@ -248,10 +337,28 @@ sending publisher Accepted. The internal queue receipt is
 incarnation/identities and exact retirement/rejection/release/Modified decisions
 are retained. Append ordering alone never establishes successful acceptance.
 
+A queue batches consecutive enqueues already in its mailbox. The group stops
+at 16 requests, 8 MiB of encoded WAL frames or the space reserved for lease
+recovery. A self-message caps waiting without a batching delay. A read, claim,
+settlement, disconnect, timer or monitor flushes staged writes first. Large
+single events still use the configured record limit. All members of a group
+share the last durable CommitRef. No reply or watcher notification escapes
+before synchronization. An uncertain write freezes that queue and closes the
+publishing Connection without sending an outcome. Group commit changes the
+sync boundary and does not promise atomic application of a batch on replay.
+
+While a durable consumer makes progress, the Manager also limits new
+publication credit when eight grants per registered consumer are already in
+flight. It counts demand through settlement using one counter per queue and
+releases the slot on abort or teardown. The existing progress timeout and
+one-second per-publisher deferral limit still apply. This soft window never
+revokes credit or imposes a hard queue capacity limit.
+
 Startup streams and validates history, reconstructs bounded queue state and
-releases lost consumer leases through new synchronized events before serving
-traffic. A broker owner or whole BEAM failure can therefore redeliver an
-unsettled claim without losing authoritative bytes or Modified failure counts
+releases volatile and expired leases through synchronized events before serving
+traffic. Live durable Sources follow the recovery rules above. A broker owner
+or whole BEAM failure can redeliver an unsettled claim without losing
+authoritative bytes or Modified failure counts
 and annotation deltas. Unknown writes/synchronization poison the queue and
 suppress successful effects; a timed-out possible operation remains unknown.
 Only an incomplete or invalid tail beyond the confirmed prefix is truncated; a
@@ -259,20 +366,28 @@ log with no checkpoint that holds at most a (partial) header is reinitialized.
 Durable-prefix corruption, any other log without a checkpoint, or an
 incompatible queue identity/configuration rejects startup.
 
-`:max_record_bytes` defaults to 1 MiB and `:max_log_bytes` to 1 GiB per queue.
+`:max_record_bytes` defaults to 2 MiB and `:max_log_bytes` to 1 GiB per queue.
 They are finite admission bounds; size a record for the logical event framing
 as well as the message bytes. Since 2026-11-08 the queue WAL is compacted, so
-`:max_log_bytes` is no longer a lifetime cap. Before an append, when the log is
-at least half its limit and at least twice its compacted base, on open, and
-once after an append rejected by the log limit, the durable machine state is
-rewritten as the identity event followed by `queue_snapshot/v1` chunk events
-(deterministic ETF, decoded with `:safe`, compressed ETF refused). Replay
-restores the exact state and counters. The compacted live state must still fit
-the limit; otherwise admission fails closed, and a failed compaction poisons
-the queue. See [ADR 0008](adr/0008-local-durability-profiles.md) for the commit
+`:max_log_bytes` is no longer a lifetime cap. On open and before an append,
+a log occupying at least half its limit and at least twice its compacted
+base is a candidate for compaction. The new base contains the identity
+event followed by `queue_snapshot/v1` chunks (deterministic ETF, decoded
+with `:safe`, compressed ETF refused). Replay restores state and counters.
+Opportunistic compaction skips a snapshot that would grow the log. A valid
+short history can therefore still reopen even when its snapshot is too
+large. If the append does not fit, the complete next state can replace
+the previous generation atomically.
+
+Before confirming a transition with active leases, the queue budgets for
+crash deadlines and eventual claim and consumer releases. Near the limit,
+it measures the events or checks that both suspended and released states
+can be installed as new bases. If neither fits, admission fails. An old full log can still
+require increasing `:max_log_bytes` to release leases or resume consumption.
+A failed compaction poisons the queue. See [ADR 0008](adr/0008-local-durability-profiles.md) for the commit
 design. Evidence: `queue_compaction_test.exs` (platform-independent) and
 `durable_queue_test.exs` plus the storage WAL tests, which are Linux-only and
-passed for `696dca0` on a local NixOS Linux host on 2026-11-08. TTL/absolute expiry, dead-letter actions, distributed
+passed for `696dca0` on a local NixOS Linux host on 2026-11-08. Dead-letter actions, distributed
 durability and hardware power-loss qualification remain outside this increment.
 G6 integrated gates and installed consumers are recorded separately from
 focused Proton/process/VM recovery evidence.

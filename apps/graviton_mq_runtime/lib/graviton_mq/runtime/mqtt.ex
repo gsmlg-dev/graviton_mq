@@ -11,6 +11,27 @@ defmodule GravitonMQ.Runtime.MQTT do
   def ack(instance, delivery), do: host(instance, {:ack, delivery})
   def unsubscribe(instance, subscription), do: host(instance, {:unsubscribe, subscription})
 
+  @doc false
+  def web_socket(instance, peer) do
+    with {:ok, mqtt} <- mqtt(instance),
+         {:ok, broker} <- child(mqtt, Broker),
+         {:ok, supervisor} <- child(mqtt, :connections),
+         config <- GenServer.call(broker, :web_socket_config),
+         {:ok, reader} <-
+           DynamicSupervisor.start_child(
+             supervisor,
+             {GravitonMQ.Runtime.MQTT.Connection, {Map.put(config, :peer, peer), broker, :ws}}
+           ) do
+      monitor = Process.monitor(reader)
+      send(reader, {:accepted, self()})
+      {:ok, %{reader: reader, monitor: monitor}}
+    else
+      _ -> {:error, :unavailable}
+    end
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
   def status(instance) do
     with {:ok, mqtt} <- mqtt(instance),
          {:ok, broker} <- child(mqtt, Broker),

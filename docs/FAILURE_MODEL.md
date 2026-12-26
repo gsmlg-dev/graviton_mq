@@ -7,6 +7,19 @@ the [capability matrix](CAPABILITIES.md) and role guides record actual failure
 and recovery evidence. Future-tense and empty-supervisor statements below
 describe Milestone 0.
 
+## Working tree amendments (2026-12-26)
+
+Linux writers take an exclusive directory lock. See the
+[build and migration guide](qualification/2026-12-26-linux-locks.md) for
+compatibility with older, socket-only writers. The Manager inventories
+durable Sources at boot after registering the queue watch. Later probes
+and lease recovery use asynchronous requests. After fencing, volatile
+claims return to the queue and durable Sources wait for reconciliation or
+expiry. A storage error suppresses admission and recovery on that queue.
+[Receiver recovery](AMQP10_BROKER.md#recoverable-links) defines the limits
+on replay, client lifetime and deadlines. These amendments supersede the
+earlier lease release and startup rules below.
+
 ## Status
 
 Milestone 0 establishes fault-domain boundaries without starting operational

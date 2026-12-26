@@ -53,16 +53,57 @@ defmodule GravitonMQ.Queue.MachineTest do
     for {:event, event} <- effects, do: assert(event_data?(event))
   end
 
-  test "memory profile refuses durability and expiry without changing state" do
+  test "memory profile refuses durability and invalid deadlines without changing state" do
     state = new()
 
     for {msg, reason} <- [
           {%{message("durable") | durable?: true}, :durability_unsupported},
-          {%{message("expired") | index: %Message.Index{expires_at: 1}}, :expiry_unsupported}
+          {%{message("invalid") | index: %Message.Index{expires_at: :later}}, :invalid_message},
+          {%{message("overflow") | index: %Message.Index{expires_at: 0x8000_0000_0000_0000}},
+           :invalid_message}
         ] do
       assert {^state, [{:operation, :put, {:error, ^reason}}]} =
                Machine.apply(state, {:enqueue, :put, msg})
     end
+  end
+
+  test "expiry sweeps the whole ready queue, preserves FIFO and never revokes a claim" do
+    due = fn id, at -> %{message(id) | index: %Message.Index{expires_at: at}} end
+
+    {state, effects} =
+      run(new(), [
+        {:enqueue, :a, due.("in-flight", 10)},
+        {:enqueue, :b, message("live")},
+        {:enqueue, :c, due.("later", 20)},
+        {:enqueue, :d, due.("expired", 10)},
+        {:enqueue, :e, due.("earlier", 5)},
+        {:register_consumer, :register, "reader", 1},
+        {:claim, :pull, "reader", 1, 1, 4096}
+      ])
+
+    [{:delivery, first, _, _}] = deliveries(effects)
+    assert Machine.next_expiry(state) == 5
+
+    assert {^state, [{:operation, :sweep, {:ok, 0}}]} =
+             Machine.apply(state, {:expire, :sweep, 4})
+
+    {swept, effects} = Machine.apply(state, {:expire, :sweep, 10})
+    assert event_types(effects) == ["messages_expired/v1"]
+    assert {:operation, :sweep, {:ok, 2}} in effects
+    assert Machine.next_expiry(swept) == 20
+    assert swept.message_count == 3 and swept.ready_count == 2
+    assert Enum.map(:queue.to_list(swept.ready), & &1.value) == ["live", "later"]
+    assert swept.bytes == Enum.sum(for {_, e} <- swept.messages, do: e.cost)
+    assert map_size(swept.claims) == 1
+
+    {state, _} =
+      Machine.apply(swept, {:settle, :settle, "reader", 1, first.id, %Outcome.MakeAvailable{}})
+
+    assert Machine.next_expiry(state) == 10
+    {state, _} = Machine.apply(state, {:expire, :sweep, 20})
+    assert Machine.next_expiry(state) == nil
+    assert state.message_count == 1 and state.ready_count == 1
+    assert Map.keys(state.messages) == [MessageId.new("live")]
   end
 
   test "admission validates bounded pure message data before storing or allocating events" do
@@ -146,6 +187,22 @@ defmodule GravitonMQ.Queue.MachineTest do
     {_state, effects} = Machine.apply(state, {:claim, :pull2, "c", 1, 1, 4096})
     assert [{:delivery, _, msg, _}] = deliveries(effects)
     assert msg.id == MessageId.new("b")
+  end
+
+  test "a single claim preserves the order of skipped messages and the untouched suffix" do
+    {state, _} =
+      run(new(), [
+        {:enqueue, :a, message("a", :binary.copy("a", 1024))},
+        {:enqueue, :b, message("b", :binary.copy("b", 1024))},
+        {:enqueue, :c, message("c")},
+        {:enqueue, :d, message("d")},
+        {:register_consumer, :register, "reader", 1}
+      ])
+
+    {state, effects} = Machine.apply(state, {:claim, :pull, "reader", 1, 1, 512})
+    assert [{:delivery, _, msg, _}] = deliveries(effects)
+    assert msg.id == MessageId.new("c")
+    assert :queue.to_list(state.ready) == Enum.map(~w(a b d), &MessageId.new/1)
   end
 
   test "successful retirement is terminal exactly once and releases every charge" do
@@ -359,6 +416,50 @@ defmodule GravitonMQ.Queue.MachineTest do
     {state, _} = Machine.apply(state, {:register_consumer, :reg, "c", 2})
     {_state, effects} = Machine.apply(state, {:claim, :pull, "c", 2, 1, 4096})
     assert length(deliveries(effects)) == 1
+  end
+
+  test "retained lease deadlines are generation-fenced and expire only on owner commands" do
+    {state, delivery, _} = claimed()
+    assert state.lease_deadlines == %{}
+    maximum = 18_446_744_073_709_551_615
+
+    state =
+      Enum.reduce([nil, 0, maximum, nil], state, fn deadline, state ->
+        {next, [{:event, event}, {:operation, :op, {:ok, :updated}}]} =
+          Machine.apply(state, {:lease_deadline, :op, "c", 1, deadline})
+
+        assert event.type == "lease_deadline/v1"
+
+        assert event.data == %{
+                 "consumer_id" => "c",
+                 "generation" => 1,
+                 "expires_at_ms" => deadline
+               }
+
+        assert event.sequence == state.event_sequence + 1
+        assert next.lease_deadlines == %{"c" => deadline}
+        assert next.claims == state.claims
+        next
+      end)
+
+    for value <- [-1, maximum + 1, 0.0, false, "1"] do
+      assert {^state, [{:operation, :op, {:error, :invalid_lease_deadline}}]} =
+               Machine.apply(state, {:lease_deadline, :op, "c", 1, value})
+    end
+
+    exhausted = %{state | event_sequence: maximum}
+
+    assert {^exhausted, [{:operation, :op, {:error, :counter_exhausted}}]} =
+             Machine.apply(exhausted, {:lease_deadline, :op, "c", 1, nil})
+
+    for command <- [{:disconnect, :op, "c", 1}, {:register_consumer, :op, "c", 2}] do
+      {next, _} = Machine.apply(state, command)
+      assert next.lease_deadlines == %{}
+      refute Map.has_key?(next.claims, delivery.id)
+
+      assert {^next, [{:operation, :op, {:error, :stale_consumer}}]} =
+               Machine.apply(next, {:lease_deadline, :op, "c", 1, nil})
+    end
   end
 
   test "counter exhaustion fails without allocating identities or losing responsibility" do

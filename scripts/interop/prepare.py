@@ -70,7 +70,8 @@ def main():
         build = directory / "mosquitto-build"
         checked(["cmake", "-S", source, "-B", build, "-DCMAKE_BUILD_TYPE=Release", f"-DCMAKE_INSTALL_PREFIX={prefix}",
                  "-DWITH_DOCS=OFF", "-DWITH_TESTS=OFF", "-DWITH_APPS=ON", "-DWITH_PLUGINS=OFF",
-                 "-DWITH_WEBSOCKETS=OFF", "-DWITH_CTRL_SHELL=OFF", "-DWITH_TLS=ON", "-DWITH_LTO=OFF"])
+                 "-DWITH_WEBSOCKETS=ON", "-DWITH_WEBSOCKETS_BUILTIN=ON",
+                 "-DWITH_CTRL_SHELL=OFF", "-DWITH_TLS=ON", "-DWITH_LTO=OFF"])
         checked(["cmake", "--build", build, "--parallel", "2"])
         checked(["cmake", "--install", build])
         # Tests intentionally locate CLI peers next to the broker executable.

@@ -60,15 +60,27 @@ defmodule GravitonMQ.MQTT.Codec.Operational do
 
   def decode(_frame, :auto, context), do: Wire.error(context, :unsupported, :version_required)
 
-  def decode(_frame, :v3_1_1, context),
-    do: Wire.error(context, :unsupported, :unsupported_packet_type)
+  def decode(frame, version, context) when version in [:v3_1_1, :v5] do
+    with {:ok, packet} <- read(frame, Map.put(context, :version, version)),
+         do: {:ok, %{packet | version: version}}
+  end
 
-  def decode(%{type: 3, flags: flags, body: bytes}, :v5, context) do
+  defp read(%{type: 11, body: bytes}, %{version: :v3_1_1} = context) do
+    with {:ok, packet_id, <<>>} <- decode_id(bytes, context) do
+      {:ok, %Data.Unsuback{packet_id: packet_id}}
+    else
+      {:ok, _, _} -> Wire.error(context, :malformed, :trailing_packet_data)
+      error -> error
+    end
+  end
+
+  defp read(%{type: 3, flags: flags, body: bytes}, context) do
     qos = flags >>> 1 &&& 3
 
     with {:ok, topic, rest} <- Wire.decode(:utf8, bytes, context, :topic),
          {:ok, packet_id, rest} <- decode_publish_id(rest, qos, context),
-         {:ok, properties, payload} <- Properties.decode(rest, :v5, :publish, context),
+         {:ok, properties, payload} <-
+           Properties.decode(rest, context.version, :publish, context),
          :ok <- publish_topic(topic, properties, context) do
       {:ok,
        %Data.Publish{
@@ -83,7 +95,7 @@ defmodule GravitonMQ.MQTT.Codec.Operational do
     end
   end
 
-  def decode(%{type: type, body: bytes}, :v5, context) when type in [4, 5, 6, 7] do
+  defp read(%{type: type, body: bytes}, context) when type in [4, 5, 6, 7] do
     {scope, module} = acknowledgement(type)
 
     with {:ok, packet_id, rest} <- decode_id(bytes, context),
@@ -93,66 +105,80 @@ defmodule GravitonMQ.MQTT.Codec.Operational do
     end
   end
 
-  def decode(%{type: 8, body: bytes}, :v5, context) do
+  defp read(%{type: 8, body: bytes}, context) do
     with {:ok, packet_id, rest} <- decode_id(bytes, context),
-         {:ok, properties, rest} <- Properties.decode(rest, :v5, :subscribe, context),
+         {:ok, properties, rest} <- Properties.decode(rest, context.version, :subscribe, context),
          {:ok, subscriptions} <- decode_subscriptions(rest, context, []) do
       {:ok,
        %Data.Subscribe{packet_id: packet_id, properties: properties, subscriptions: subscriptions}}
     end
   end
 
-  def decode(%{type: type, body: bytes}, :v5, context) when type in [9, 11] do
+  defp read(%{type: type, body: bytes}, context) when type in [9, 11] do
     scope = if type == 9, do: :suback, else: :unsuback
     module = if type == 9, do: Data.Suback, else: Data.Unsuback
 
     with {:ok, packet_id, rest} <- decode_id(bytes, context),
-         {:ok, properties, rest} <- Properties.decode(rest, :v5, scope, context),
+         {:ok, properties, rest} <- Properties.decode(rest, context.version, scope, context),
          {:ok, reason_codes} <- decode_reason_codes(rest, scope, context) do
       {:ok,
        struct!(module, packet_id: packet_id, properties: properties, reason_codes: reason_codes)}
     end
   end
 
-  def decode(%{type: 10, body: bytes}, :v5, context) do
+  defp read(%{type: 10, body: bytes}, context) do
     with {:ok, packet_id, rest} <- decode_id(bytes, context),
-         {:ok, properties, rest} <- Properties.decode(rest, :v5, :unsubscribe, context),
+         {:ok, properties, rest} <-
+           Properties.decode(rest, context.version, :unsubscribe, context),
          {:ok, filters} <- decode_filters(rest, context, []) do
       {:ok, %Data.Unsubscribe{packet_id: packet_id, properties: properties, filters: filters}}
     end
   end
 
-  def decode(%{type: 12, body: <<>>}, :v5, _context), do: {:ok, %Data.Pingreq{}}
-  def decode(%{type: 13, body: <<>>}, :v5, _context), do: {:ok, %Data.Pingresp{}}
+  defp read(%{type: 12, body: <<>>}, _context), do: {:ok, %Data.Pingreq{}}
+  defp read(%{type: 13, body: <<>>}, _context), do: {:ok, %Data.Pingresp{}}
 
-  def decode(%{type: 14, body: bytes}, :v5, context) do
+  defp read(%{type: 14, body: bytes}, context) do
     with {:ok, reason_code, properties} <- decode_reason_tail(bytes, :disconnect, context),
          do: {:ok, %Data.Disconnect{reason_code: reason_code, properties: properties}}
   end
 
-  def decode(%{type: type}, :v5, context) when type in [12, 13],
+  defp read(%{type: type}, context) when type in [12, 13],
     do: Wire.error(context, :malformed, :trailing_packet_data)
 
-  def decode(_frame, _version, context),
+  defp read(_frame, context),
     do: Wire.error(context, :unsupported, :unsupported_packet_type)
 
-  def encode(%{version: version}, context) when version != :v5,
-    do: Wire.error(context, :invalid_value, :invalid_version)
+  def encode(%{version: version} = packet, context) when version in [:v5, :v3_1_1],
+    do: write(packet, Map.put(context, :version, version))
 
-  def encode(%Data.Publish{} = packet, context) do
+  def encode(_packet, context), do: Wire.error(context, :invalid_value, :invalid_version)
+
+  defp write(
+         %Data.Unsuback{reason_codes: [], properties: [], packet_id: id},
+         %{version: :v3_1_1} = context
+       ) do
+    with {:ok, bytes} <- encode_id(id, context), do: {:ok, 11, 0, bytes}
+  end
+
+  defp write(%Data.Unsuback{}, %{version: :v3_1_1} = context),
+    do: Wire.error(context, :invalid_value, :unexpected_ack_data)
+
+  defp write(%Data.Publish{} = packet, context) do
     with :ok <- publish_flags(packet, context),
          :ok <- publish_topic(packet.topic, packet.properties, context),
          :ok <- binary_payload(packet.payload, context),
          {:ok, topic} <- Wire.encode(:utf8, packet.topic, context, :topic),
          {:ok, packet_id} <- encode_publish_id(packet.packet_id, packet.qos, context),
-         {:ok, properties} <- Properties.encode(packet.properties, :v5, :publish, context) do
+         {:ok, properties} <-
+           Properties.encode(packet.properties, context.version, :publish, context) do
       flags = flag(packet.dup, 8) ||| packet.qos <<< 1 ||| flag(packet.retain, 1)
       {:ok, 3, flags, [topic, packet_id, properties, packet.payload]}
     end
   end
 
-  def encode(%{__struct__: module} = packet, context)
-      when module in [Data.Puback, Data.Pubrec, Data.Pubrel, Data.Pubcomp] do
+  defp write(%{__struct__: module} = packet, context)
+       when module in [Data.Puback, Data.Pubrec, Data.Pubrel, Data.Pubcomp] do
     {type, scope, flags} =
       case module do
         Data.Puback -> {4, :puback, 0}
@@ -166,29 +192,31 @@ defmodule GravitonMQ.MQTT.Codec.Operational do
          do: {:ok, type, flags, [packet_id, tail]}
   end
 
-  def encode(%Data.Subscribe{} = packet, context) do
+  defp write(%Data.Subscribe{} = packet, context) do
     with {:ok, packet_id} <- encode_id(packet.packet_id, context),
-         {:ok, properties} <- Properties.encode(packet.properties, :v5, :subscribe, context),
+         {:ok, properties} <-
+           Properties.encode(packet.properties, context.version, :subscribe, context),
          {:ok, subscriptions} <- encode_subscriptions(packet.subscriptions, context, [], 0) do
       {:ok, 8, 2, [packet_id, properties, subscriptions]}
     end
   end
 
-  def encode(%Data.Suback{} = packet, context), do: encode_ack(packet, :suback, 9, context)
-  def encode(%Data.Unsuback{} = packet, context), do: encode_ack(packet, :unsuback, 11, context)
+  defp write(%Data.Suback{} = packet, context), do: encode_ack(packet, :suback, 9, context)
+  defp write(%Data.Unsuback{} = packet, context), do: encode_ack(packet, :unsuback, 11, context)
 
-  def encode(%Data.Unsubscribe{} = packet, context) do
+  defp write(%Data.Unsubscribe{} = packet, context) do
     with {:ok, packet_id} <- encode_id(packet.packet_id, context),
-         {:ok, properties} <- Properties.encode(packet.properties, :v5, :unsubscribe, context),
+         {:ok, properties} <-
+           Properties.encode(packet.properties, context.version, :unsubscribe, context),
          {:ok, filters} <- encode_filters(packet.filters, context, [], 0) do
       {:ok, 10, 2, [packet_id, properties, filters]}
     end
   end
 
-  def encode(%Data.Pingreq{}, _context), do: {:ok, 12, 0, <<>>}
-  def encode(%Data.Pingresp{}, _context), do: {:ok, 13, 0, <<>>}
+  defp write(%Data.Pingreq{}, _context), do: {:ok, 12, 0, <<>>}
+  defp write(%Data.Pingresp{}, _context), do: {:ok, 13, 0, <<>>}
 
-  def encode(%Data.Disconnect{} = packet, context) do
+  defp write(%Data.Disconnect{} = packet, context) do
     with {:ok, tail} <-
            encode_reason_tail(packet.reason_code, packet.properties, :disconnect, context),
          do: {:ok, 14, 0, tail}
@@ -201,7 +229,8 @@ defmodule GravitonMQ.MQTT.Codec.Operational do
 
   defp encode_ack(packet, scope, type, context) do
     with {:ok, packet_id} <- encode_id(packet.packet_id, context),
-         {:ok, properties} <- Properties.encode(packet.properties, :v5, scope, context),
+         {:ok, properties} <-
+           Properties.encode(packet.properties, context.version, scope, context),
          {:ok, codes} <- encode_reason_codes(packet.reason_codes, scope, context) do
       {:ok, type, 0, [packet_id, properties, codes]}
     end
@@ -234,6 +263,9 @@ defmodule GravitonMQ.MQTT.Codec.Operational do
 
   defp decode_reason_tail(<<>>, _scope, _context), do: {:ok, 0, []}
 
+  defp decode_reason_tail(_, _, %{version: :v3_1_1} = context),
+    do: Wire.error(context, :malformed, :trailing_packet_data)
+
   defp decode_reason_tail(<<code>>, scope, context) do
     with :ok <- reason_code(code, scope, context), do: {:ok, code, []}
   end
@@ -247,6 +279,11 @@ defmodule GravitonMQ.MQTT.Codec.Operational do
       {:error, _} = error -> error
     end
   end
+
+  defp encode_reason_tail(0, [], _, %{version: :v3_1_1}), do: {:ok, <<>>}
+
+  defp encode_reason_tail(_, _, _, %{version: :v3_1_1} = context),
+    do: Wire.error(context, :invalid_value, :unexpected_ack_data)
 
   defp encode_reason_tail(code, properties, scope, context) do
     with :ok <- reason_code(code, scope, context),
@@ -284,6 +321,12 @@ defmodule GravitonMQ.MQTT.Codec.Operational do
 
   defp validate_codes(_codes, _scope, context),
     do: Wire.error(context, Wire.value_class(context), :invalid_reason_code)
+
+  defp reason_code(code, :suback, %{version: :v3_1_1} = context) do
+    if code in [0, 1, 2, 0x80],
+      do: :ok,
+      else: Wire.error(context, Wire.value_class(context), :invalid_reason_code)
+  end
 
   defp reason_code(code, scope, context) do
     valid? =
@@ -337,6 +380,9 @@ defmodule GravitonMQ.MQTT.Codec.Operational do
     no_local = (flags &&& 4) != 0
 
     cond do
+      context.version == :v3_1_1 and flags > 2 ->
+        Wire.error(context, Wire.value_class(context), :invalid_subscription_options)
+
       flags >>> 6 != 0 or qos == 3 or retain_handling == 3 ->
         Wire.error(context, Wire.value_class(context), :invalid_subscription_options)
 
@@ -364,7 +410,8 @@ defmodule GravitonMQ.MQTT.Codec.Operational do
     rap = Map.get(options, :retain_as_published, false)
     rh = Map.get(options, :retain_handling, 0)
 
-    if is_integer(qos) and qos in 0..2 and is_boolean(no_local) and is_boolean(rap) and
+    if (context.version == :v5 or (no_local == false and rap == false and rh == 0)) and
+         is_integer(qos) and qos in 0..2 and is_boolean(no_local) and is_boolean(rap) and
          is_integer(rh) and rh in 0..2 and not (no_local and shared?(filter)) and
          Enum.all?(
            Map.keys(options),

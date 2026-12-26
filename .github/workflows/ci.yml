@@ -31,7 +31,7 @@ jobs:
           path: |
             deps
             _build
-          key: ${{ runner.os }}-mix-dev-${{ hashFiles('.tool-versions', '**/mix.exs', 'mix.lock', 'VERSION', 'build/project.exs') }}
+          key: ${{ runner.os }}-mix-dev-${{ hashFiles('.tool-versions', 'apps/graviton_mq_core/lib/native/*', '**/mix.exs', 'mix.lock', 'VERSION', 'build/project.exs') }}
 
       - name: Fetch dependencies
         run: mix deps.get
@@ -41,6 +41,15 @@ jobs:
 
       - name: Compile without warnings
         run: mix compile --warnings-as-errors
+
+      - name: Qualify native Linux locks across independent VMs and path aliases
+        timeout-minutes: 3
+        run: |
+          mix run --no-start scripts/qualification/native_locks.exs
+          GRAVITON_MQ_LINUX_LOCK=flock mix run --no-start scripts/qualification/native_locks.exs
+        env:
+          TMPDIR: ${{ runner.temp }}
+          ERL_FLAGS: "+S 2:2"
 
       - name: Unit and local runtime tests
         run: mix test

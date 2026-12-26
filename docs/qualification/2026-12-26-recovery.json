@@ -1,0 +1,841 @@
+{
+  "base": "6e935b85dd1e33169d911ea4586a6f395565c9f1",
+  "release": false,
+  "native_lock_probe": "blocked (AF_UNIX EPERM)",
+  "unmodified_source": {
+    "focused": 642,
+    "sasl_file_including_new_principal_test": 15,
+    "failures": 0,
+    "memory_soak_during_development": {
+      "cleanup": {
+        "broker_stopped": true,
+        "python_peers_stopped": true,
+        "workers_stopped": true
+      },
+      "duration_ms": 300072,
+      "final_broker": {
+        "amqp": {
+          "connections": 0,
+          "links": 0,
+          "operations": 0,
+          "queue": {
+            "bytes": 0,
+            "inflight": 0,
+            "messages": 0,
+            "ready": 0
+          }
+        },
+        "mqtt": {
+          "connections": 0,
+          "pending_deliveries": 0,
+          "prepared": 0,
+          "retained": 0,
+          "sessions": 0
+        }
+      },
+      "roles": {
+        "amqp_broker": {
+          "duration_ms": 300036,
+          "event": "done",
+          "iterations": 2981,
+          "maximum_latency_us": 150571,
+          "qos1": 0,
+          "qos2": 0,
+          "received_bytes": 6105088,
+          "resources": {
+            "cpu_seconds": 11.811532,
+            "fds": 5,
+            "rss_bytes": 25796608
+          },
+          "sent_bytes": 6105088,
+          "sha256": "f8c216aa92475c10ed9a9534780dc4fc9153a0017e62bea4d86251fa0b0a628a"
+        },
+        "amqp_client": {
+          "duration_ms": 300001,
+          "iterations": 3000,
+          "maximum_latency_us": 162600,
+          "qos1": 0,
+          "qos2": 0,
+          "received_bytes": 6144000,
+          "sent_bytes": 6144000,
+          "sha256": "c07fbf29b35aad150cf82aed4cc48dca9d1dbf3a275cff267e713d569236981d"
+        },
+        "mqtt_broker": {
+          "duration_ms": 300045,
+          "event": "done",
+          "iterations": 2984,
+          "maximum_latency_us": 135802,
+          "qos1": 1492,
+          "qos2": 1492,
+          "received_bytes": 6111232,
+          "resources": {
+            "cpu_seconds": 5.944398,
+            "fds": 7,
+            "rss_bytes": 22282240
+          },
+          "sent_bytes": 6111232,
+          "sha256": "9f928d5eec0fb3199e77f12c1d02e1125e6c57fa4f13c3c8cf19ce1232992106"
+        },
+        "mqtt_client": {
+          "duration_ms": 300001,
+          "iterations": 3000,
+          "maximum_latency_us": 166789,
+          "qos1": 1500,
+          "qos2": 1500,
+          "received_bytes": 6144000,
+          "sent_bytes": 6144000,
+          "sha256": "c07fbf29b35aad150cf82aed4cc48dca9d1dbf3a275cff267e713d569236981d"
+        }
+      },
+      "status": "PASS"
+    }
+  },
+  "isolated_copy": {
+    "lock": "Test-only directory flock for WAL and MQTT client store. Production locks unverified.",
+    "peers": {
+      "artemis": "2.41.0",
+      "mosquitto": "2.1.2",
+      "paho": "2.1.0",
+      "proton": "0.40.0",
+      "command": [
+        "mix",
+        "test"
+      ],
+      "artemis_security_enabled": true,
+      "artemis_guest_credentials_invalidate": true,
+      "amqp_tls_verified": true,
+      "command_exit_code": 0,
+      "peers_stopped": true,
+      "instance_removed": true
+    },
+    "suite": {
+      "graviton_mq_core": {
+        "tests": 40,
+        "failures": 0
+      },
+      "graviton_mq_mqtt": {
+        "tests": 385,
+        "failures": 0
+      },
+      "graviton_mq_storage": {
+        "tests": 86,
+        "failures": 0
+      },
+      "graviton_mq_amqp10": {
+        "tests": 553,
+        "failures": 0
+      },
+      "graviton_mq_client": {
+        "tests": 191,
+        "failures": 0
+      },
+      "graviton_mq_runtime": {
+        "tests": 186,
+        "failures": 0
+      },
+      "graviton_mq": {
+        "tests": 297,
+        "failures": 0
+      }
+    },
+    "tests": 1738,
+    "note": "SASL mismatch case added and run separately after suite startup. Overlapping test sets must not be summed.",
+    "smoke": {
+      "accounting_version": 2,
+      "environment": {
+        "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+        "elixir": "1.18.4",
+        "filesystem": "ext4",
+        "logical_cores": 9,
+        "measure_ms": 3000,
+        "memory_bytes": 10451402752,
+        "otp": "28.5.0.1",
+        "payload_bytes": 256,
+        "schedulers_online": 4,
+        "warmup_ms": 1000
+      },
+      "profile": "smoke",
+      "results": [
+        {
+          "accept_latency_us": null,
+          "accepted_rate": null,
+          "consume_rate": 3013.7,
+          "delivered": 12501,
+          "delivered_rate": 3013.7,
+          "drain_us": 40642,
+          "duplicates": 0,
+          "e2e_latency_us": {
+            "count": 9041,
+            "max": 45564,
+            "p50": 284,
+            "p95": 437,
+            "p99": 1123,
+            "p999": 5110
+          },
+          "id": "mqtt_qos0_mem",
+          "n": 1,
+          "offered_rate": 3013.7,
+          "outstanding_at_window_end": 1,
+          "payload_bytes": 256,
+          "published": 12501,
+          "reason": null,
+          "status": "passed",
+          "subscriber_completion_rate": 3013.7,
+          "throughput": 3013.7
+        },
+        {
+          "accept_latency_us": null,
+          "accepted_rate": null,
+          "consume_rate": 4466.0,
+          "delivered": 15968,
+          "delivered_rate": 4466.0,
+          "drain_us": 119546,
+          "duplicates": 0,
+          "e2e_latency_us": {
+            "count": 13398,
+            "max": 59694,
+            "p50": 1236,
+            "p95": 4281,
+            "p99": 7611,
+            "p999": 46432
+          },
+          "id": "mqtt_qos0_mem",
+          "n": 8,
+          "offered_rate": 4466.0,
+          "outstanding_at_window_end": 8,
+          "payload_bytes": 256,
+          "published": 15968,
+          "reason": null,
+          "status": "passed",
+          "subscriber_completion_rate": 4466.0,
+          "throughput": 4466.0
+        },
+        {
+          "accept_latency_us": {
+            "count": 4320,
+            "max": 55797,
+            "p50": 388,
+            "p95": 2191,
+            "p99": 4236,
+            "p999": 29414
+          },
+          "accepted_rate": 1440.0,
+          "consume_rate": 1440.0,
+          "delivered": 5965,
+          "delivered_rate": 1440.0,
+          "drain_us": 9584,
+          "duplicates": 0,
+          "e2e_latency_us": {
+            "count": 4320,
+            "max": 73783,
+            "p50": 474,
+            "p95": 2399,
+            "p99": 4643,
+            "p999": 31383
+          },
+          "id": "mqtt_qos1_mem",
+          "n": 1,
+          "offered_rate": 1440.0,
+          "outstanding_at_window_end": 1,
+          "payload_bytes": 256,
+          "published": 5965,
+          "reason": null,
+          "status": "passed",
+          "subscriber_completion_rate": 1440.0,
+          "throughput": 1440.0
+        },
+        {
+          "accept_latency_us": {
+            "count": 8823,
+            "max": 102057,
+            "p50": 1946,
+            "p95": 6341,
+            "p99": 11525,
+            "p999": 81064
+          },
+          "accepted_rate": 2941.0,
+          "consume_rate": 2941.0,
+          "delivered": 12116,
+          "delivered_rate": 2941.0,
+          "drain_us": 112685,
+          "duplicates": 0,
+          "e2e_latency_us": {
+            "count": 8823,
+            "max": 105478,
+            "p50": 2276,
+            "p95": 7597,
+            "p99": 12805,
+            "p999": 84042
+          },
+          "id": "mqtt_qos1_mem",
+          "n": 8,
+          "offered_rate": 2941.0,
+          "outstanding_at_window_end": 9,
+          "payload_bytes": 256,
+          "published": 12116,
+          "reason": null,
+          "status": "passed",
+          "subscriber_completion_rate": 2941.3,
+          "throughput": 2941.0
+        },
+        {
+          "accept_latency_us": {
+            "count": 177,
+            "max": 131762,
+            "p50": 13809,
+            "p95": 32600,
+            "p99": 112686,
+            "p999": 131762
+          },
+          "accepted_rate": 59.0,
+          "consume_rate": 59.0,
+          "delivered": 227,
+          "delivered_rate": 59.0,
+          "drain_us": 12480,
+          "duplicates": 0,
+          "e2e_latency_us": {
+            "count": 177,
+            "max": 146468,
+            "p50": 13959,
+            "p95": 32880,
+            "p99": 112823,
+            "p999": 146468
+          },
+          "id": "mqtt_qos1_durable",
+          "n": 1,
+          "offered_rate": 59.0,
+          "outstanding_at_window_end": 1,
+          "payload_bytes": 256,
+          "published": 227,
+          "reason": null,
+          "status": "passed",
+          "subscriber_completion_rate": 59.0,
+          "throughput": 59.0
+        },
+        {
+          "accept_latency_us": {
+            "count": 225,
+            "max": 226258,
+            "p50": 98026,
+            "p95": 202946,
+            "p99": 223134,
+            "p999": 226258
+          },
+          "accepted_rate": 75.0,
+          "consume_rate": 75.0,
+          "delivered": 297,
+          "delivered_rate": 75.0,
+          "drain_us": 211235,
+          "duplicates": 0,
+          "e2e_latency_us": {
+            "count": 225,
+            "max": 226478,
+            "p50": 98027,
+            "p95": 204143,
+            "p99": 224868,
+            "p999": 226478
+          },
+          "id": "mqtt_qos1_durable",
+          "n": 8,
+          "offered_rate": 75.0,
+          "outstanding_at_window_end": 8,
+          "payload_bytes": 256,
+          "published": 297,
+          "reason": null,
+          "status": "passed",
+          "subscriber_completion_rate": 75.0,
+          "throughput": 75.0
+        },
+        {
+          "accept_latency_us": {
+            "count": 1774,
+            "max": 34743,
+            "p50": 1310,
+            "p95": 3662,
+            "p99": 6893,
+            "p999": 30269
+          },
+          "accepted_rate": 591.3,
+          "consume_rate": 591.7,
+          "delivered": 2087,
+          "delivered_rate": 591.7,
+          "drain_us": 2623,
+          "duplicates": 0,
+          "e2e_latency_us": {
+            "count": 1774,
+            "max": 38285,
+            "p50": 2671,
+            "p95": 6893,
+            "p99": 13038,
+            "p999": 37388
+          },
+          "id": "amqp_mem",
+          "n": 1,
+          "offered_rate": 591.3,
+          "outstanding_at_window_end": 1,
+          "payload_bytes": 256,
+          "published": 2087,
+          "reason": null,
+          "status": "passed",
+          "subscriber_completion_rate": 591.7,
+          "throughput": 591.3
+        },
+        {
+          "accept_latency_us": {
+            "count": 1560,
+            "max": 151146,
+            "p50": 13263,
+            "p95": 24290,
+            "p99": 79767,
+            "p999": 151050
+          },
+          "accepted_rate": 520.0,
+          "consume_rate": 520.0,
+          "delivered": 2057,
+          "delivered_rate": 520.0,
+          "drain_us": 21253,
+          "duplicates": 0,
+          "e2e_latency_us": {
+            "count": 1560,
+            "max": 171193,
+            "p50": 21395,
+            "p95": 38762,
+            "p99": 114715,
+            "p999": 168265
+          },
+          "id": "amqp_mem",
+          "n": 8,
+          "offered_rate": 520.0,
+          "outstanding_at_window_end": 12,
+          "payload_bytes": 256,
+          "published": 2057,
+          "reason": null,
+          "status": "passed",
+          "subscriber_completion_rate": 520.0,
+          "throughput": 520.0
+        },
+        {
+          "accept_latency_us": {
+            "count": 227,
+            "max": 116112,
+            "p50": 10761,
+            "p95": 22877,
+            "p99": 51478,
+            "p999": 116112
+          },
+          "accepted_rate": 75.7,
+          "consume_rate": 75.3,
+          "delivered": 304,
+          "delivered_rate": 75.3,
+          "drain_us": 29712,
+          "duplicates": 0,
+          "e2e_latency_us": {
+            "count": 227,
+            "max": 133361,
+            "p50": 18659,
+            "p95": 35116,
+            "p99": 80300,
+            "p999": 133361
+          },
+          "id": "amqp_durable",
+          "n": 1,
+          "offered_rate": 75.7,
+          "outstanding_at_window_end": 2,
+          "payload_bytes": 256,
+          "published": 304,
+          "reason": null,
+          "status": "passed",
+          "subscriber_completion_rate": 75.3,
+          "throughput": 75.7
+        },
+        {
+          "accept_latency_us": {
+            "count": 200,
+            "max": 311275,
+            "p50": 98524,
+            "p95": 271423,
+            "p99": 283167,
+            "p999": 311275
+          },
+          "accepted_rate": 66.7,
+          "consume_rate": 66.0,
+          "delivered": 296,
+          "delivered_rate": 66.0,
+          "drain_us": 113454,
+          "duplicates": 0,
+          "e2e_latency_us": {
+            "count": 200,
+            "max": 405254,
+            "p50": 158157,
+            "p95": 343385,
+            "p99": 385729,
+            "p999": 405254
+          },
+          "id": "amqp_durable",
+          "n": 8,
+          "offered_rate": 66.7,
+          "outstanding_at_window_end": 15,
+          "payload_bytes": 256,
+          "published": 296,
+          "reason": null,
+          "status": "passed",
+          "subscriber_completion_rate": 66.0,
+          "throughput": 66.7
+        }
+      ],
+      "spec": "docs/superpowers/specs/2026-11-13-s5a-performance-baseline-design.md"
+    },
+    "before_credit_window": [
+      {
+        "accounting_version": 2,
+        "environment": {
+          "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+          "elixir": "1.18.4",
+          "filesystem": "ext4",
+          "logical_cores": 9,
+          "measure_ms": 15000,
+          "memory_bytes": 10451402752,
+          "otp": "28.5.0.1",
+          "payload_bytes": 256,
+          "schedulers_online": 4,
+          "warmup_ms": 1000
+        },
+        "profile": "fanin",
+        "results": [
+          {
+            "accept_latency_us": {
+              "count": 2241,
+              "max": 826507,
+              "p50": 399239,
+              "p95": 729293,
+              "p99": 799686,
+              "p999": 805991
+            },
+            "accepted_rate": 149.4,
+            "consume_rate": 149.4,
+            "delivered": 2435,
+            "delivered_rate": 149.4,
+            "drain_us": 783573,
+            "duplicates": 0,
+            "e2e_latency_us": {
+              "count": 2241,
+              "max": 826508,
+              "p50": 400747,
+              "p95": 731416,
+              "p99": 800742,
+              "p999": 806346
+            },
+            "id": "mqtt_qos1_durable",
+            "n": 64,
+            "offered_rate": 149.4,
+            "outstanding_at_window_end": 64,
+            "payload_bytes": 256,
+            "published": 2435,
+            "reason": null,
+            "status": "passed",
+            "subscriber_completion_rate": 149.4,
+            "throughput": 149.4
+          },
+          {
+            "accept_latency_us": {
+              "count": 896,
+              "max": 1181644,
+              "p50": 1077853,
+              "p95": 1150365,
+              "p99": 1174019,
+              "p999": 1181644
+            },
+            "accepted_rate": 59.7,
+            "consume_rate": 58.1,
+            "delivered": 1076,
+            "delivered_rate": 58.1,
+            "drain_us": 1527862,
+            "duplicates": 0,
+            "e2e_latency_us": {
+              "count": 896,
+              "max": 2829533,
+              "p50": 1926323,
+              "p95": 2667393,
+              "p99": 2783726,
+              "p999": 2829533
+            },
+            "id": "amqp_durable",
+            "n": 64,
+            "offered_rate": 59.7,
+            "outstanding_at_window_end": 122,
+            "payload_bytes": 256,
+            "published": 1076,
+            "reason": null,
+            "status": "passed",
+            "subscriber_completion_rate": 58.1,
+            "throughput": 59.7
+          }
+        ],
+        "spec": "docs/superpowers/specs/2026-11-13-s5a-performance-baseline-design.md"
+      },
+      {
+        "accounting_version": 2,
+        "environment": {
+          "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+          "elixir": "1.18.4",
+          "filesystem": "ext4",
+          "logical_cores": 9,
+          "measure_ms": 15000,
+          "memory_bytes": 10451402752,
+          "otp": "28.5.0.1",
+          "payload_bytes": 256,
+          "schedulers_online": 4,
+          "warmup_ms": 1000
+        },
+        "profile": "fanin",
+        "results": [
+          {
+            "accept_latency_us": {
+              "count": 2690,
+              "max": 499065,
+              "p50": 340375,
+              "p95": 469996,
+              "p99": 497029,
+              "p999": 499015
+            },
+            "accepted_rate": 179.3,
+            "consume_rate": 179.3,
+            "delivered": 2946,
+            "delivered_rate": 179.3,
+            "drain_us": 529584,
+            "duplicates": 0,
+            "e2e_latency_us": {
+              "count": 2690,
+              "max": 500362,
+              "p50": 341126,
+              "p95": 470618,
+              "p99": 498553,
+              "p999": 500335
+            },
+            "id": "mqtt_qos1_durable",
+            "n": 64,
+            "offered_rate": 179.3,
+            "outstanding_at_window_end": 64,
+            "payload_bytes": 256,
+            "published": 2946,
+            "reason": null,
+            "status": "passed",
+            "subscriber_completion_rate": 179.3,
+            "throughput": 179.3
+          },
+          {
+            "accept_latency_us": {
+              "count": 1088,
+              "max": 1186840,
+              "p50": 868973,
+              "p95": 1120920,
+              "p99": 1138039,
+              "p999": 1159912
+            },
+            "accepted_rate": 72.5,
+            "consume_rate": 69.9,
+            "delivered": 1263,
+            "delivered_rate": 69.9,
+            "drain_us": 1216164,
+            "duplicates": 0,
+            "e2e_latency_us": {
+              "count": 1088,
+              "max": 2566208,
+              "p50": 1382581,
+              "p95": 2088470,
+              "p99": 2326094,
+              "p999": 2505169
+            },
+            "id": "amqp_durable",
+            "n": 64,
+            "offered_rate": 72.5,
+            "outstanding_at_window_end": 121,
+            "payload_bytes": 256,
+            "published": 1263,
+            "reason": null,
+            "status": "passed",
+            "subscriber_completion_rate": 69.9,
+            "throughput": 72.5
+          }
+        ],
+        "spec": "docs/superpowers/specs/2026-11-13-s5a-performance-baseline-design.md"
+      }
+    ],
+    "with_credit_window": [
+      {
+        "accounting_version": 2,
+        "environment": {
+          "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+          "elixir": "1.18.4",
+          "filesystem": "ext4",
+          "logical_cores": 9,
+          "measure_ms": 15000,
+          "memory_bytes": 10451402752,
+          "otp": "28.5.0.1",
+          "payload_bytes": 256,
+          "schedulers_online": 4,
+          "warmup_ms": 1000
+        },
+        "profile": "fanin",
+        "results": [
+          {
+            "accept_latency_us": {
+              "count": 2368,
+              "max": 608258,
+              "p50": 379869,
+              "p95": 553558,
+              "p99": 597856,
+              "p999": 608162
+            },
+            "accepted_rate": 157.9,
+            "consume_rate": 157.9,
+            "delivered": 2564,
+            "delivered_rate": 157.9,
+            "drain_us": 857523,
+            "duplicates": 0,
+            "e2e_latency_us": {
+              "count": 2368,
+              "max": 608434,
+              "p50": 380585,
+              "p95": 553622,
+              "p99": 601423,
+              "p999": 608350
+            },
+            "id": "mqtt_qos1_durable",
+            "n": 64,
+            "offered_rate": 157.9,
+            "outstanding_at_window_end": 64,
+            "payload_bytes": 256,
+            "published": 2564,
+            "reason": null,
+            "status": "passed",
+            "subscriber_completion_rate": 157.9,
+            "throughput": 157.9
+          },
+          {
+            "accept_latency_us": {
+              "count": 1048,
+              "max": 1348955,
+              "p50": 1029667,
+              "p95": 1205421,
+              "p99": 1265293,
+              "p999": 1348949
+            },
+            "accepted_rate": 69.9,
+            "consume_rate": 69.8,
+            "delivered": 1184,
+            "delivered_rate": 69.8,
+            "drain_us": 640398,
+            "duplicates": 0,
+            "e2e_latency_us": {
+              "count": 1048,
+              "max": 2891297,
+              "p50": 1411115,
+              "p95": 2451451,
+              "p99": 2774718,
+              "p999": 2882378
+            },
+            "id": "amqp_durable",
+            "n": 64,
+            "offered_rate": 69.9,
+            "outstanding_at_window_end": 69,
+            "payload_bytes": 256,
+            "published": 1184,
+            "reason": null,
+            "status": "passed",
+            "subscriber_completion_rate": 69.8,
+            "throughput": 69.9
+          }
+        ],
+        "spec": "docs/superpowers/specs/2026-11-13-s5a-performance-baseline-design.md"
+      },
+      {
+        "accounting_version": 2,
+        "environment": {
+          "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+          "elixir": "1.18.4",
+          "filesystem": "ext4",
+          "logical_cores": 9,
+          "measure_ms": 15000,
+          "memory_bytes": 10451402752,
+          "otp": "28.5.0.1",
+          "payload_bytes": 256,
+          "schedulers_online": 4,
+          "warmup_ms": 1000
+        },
+        "profile": "fanin",
+        "results": [
+          {
+            "accept_latency_us": {
+              "count": 2050,
+              "max": 993615,
+              "p50": 427681,
+              "p95": 674058,
+              "p99": 935709,
+              "p999": 993332
+            },
+            "accepted_rate": 136.7,
+            "consume_rate": 136.7,
+            "delivered": 2306,
+            "delivered_rate": 136.7,
+            "drain_us": 951885,
+            "duplicates": 0,
+            "e2e_latency_us": {
+              "count": 2050,
+              "max": 995069,
+              "p50": 428237,
+              "p95": 674323,
+              "p99": 941217,
+              "p999": 993098
+            },
+            "id": "mqtt_qos1_durable",
+            "n": 64,
+            "offered_rate": 136.7,
+            "outstanding_at_window_end": 64,
+            "payload_bytes": 256,
+            "published": 2306,
+            "reason": null,
+            "status": "passed",
+            "subscriber_completion_rate": 136.7,
+            "throughput": 136.7
+          },
+          {
+            "accept_latency_us": {
+              "count": 1160,
+              "max": 1108356,
+              "p50": 1028271,
+              "p95": 1070344,
+              "p99": 1095232,
+              "p999": 1107999
+            },
+            "accepted_rate": 77.3,
+            "consume_rate": 76.2,
+            "delivered": 1288,
+            "delivered_rate": 76.2,
+            "drain_us": 1327471,
+            "duplicates": 0,
+            "e2e_latency_us": {
+              "count": 1160,
+              "max": 1988790,
+              "p50": 1308830,
+              "p95": 1784861,
+              "p99": 1905712,
+              "p999": 1970092
+            },
+            "id": "amqp_durable",
+            "n": 64,
+            "offered_rate": 77.3,
+            "outstanding_at_window_end": 98,
+            "payload_bytes": 256,
+            "published": 1288,
+            "reason": null,
+            "status": "passed",
+            "subscriber_completion_rate": 76.2,
+            "throughput": 77.3
+          }
+        ],
+        "spec": "docs/superpowers/specs/2026-11-13-s5a-performance-baseline-design.md"
+      }
+    ]
+  }
+}

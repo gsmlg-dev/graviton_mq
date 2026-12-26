@@ -1,6 +1,10 @@
 defmodule GravitonMQ.MQTTClient do
   @moduledoc """
-  Host-supervised MQTT 5.0 network client, independent of a local broker.
+  Host-supervised MQTT 5.0 and 3.1.1 client, independent of a local broker.
+
+  Defaults to MQTT 5.0 over TCP. Set `:version` to `:v3_1_1` with a stable
+  nonempty Client ID for Clean Session semantics. Select `:ws` or `:wss`
+  with the optional HTTP.WebSocket driver. See the MQTT client guide.
 
   `publish/4`, `subscribe/3` and `unsubscribe/2` return local admission
   `{:ok, reference}`. The calling process receives

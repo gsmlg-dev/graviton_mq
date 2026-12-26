@@ -22,12 +22,14 @@ defmodule GravitonMQ.Runtime.MQTT.Config do
 
   def build(options) do
     with true <- keyword?(options, @keys),
-         true <- Keyword.get(options, :versions, [:v5]) == [:v5],
+         versions when versions in [[:v5], [:v3_1_1], [:v5, :v3_1_1], [:v3_1_1, :v5]] <-
+           Keyword.get(options, :versions, [:v5]),
          true <- valid_policy?(Keyword.get(options, :auth)),
          true <- valid_machine_limits?(options),
          {:ok, persistence} <- persistence(Keyword.get(options, :persistence)),
          {:ok, listeners} <- listeners(Keyword.get(options, :listeners, [])) do
       config = %{
+        versions: versions,
         auth: Keyword.fetch!(options, :auth),
         host_principal: Keyword.get(options, :host_principal),
         persistence: persistence,

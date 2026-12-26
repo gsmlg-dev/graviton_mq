@@ -27,7 +27,8 @@ defmodule GravitonMQRuntime.MixProject do
       {:graviton_mq_storage, in_umbrella: true},
       {:graviton_mq_amqp10, in_umbrella: true},
       {:graviton_mq_mqtt, in_umbrella: true},
-      {:hell, "== 1.0.0-rc.17"}
+      {:hell, "== 1.0.0-rc.17"},
+      {:telemetry, "~> 1.0"}
     ]
   end
 end

@@ -26,7 +26,7 @@ RabbitMQ source. This project implements AMQP 1.0, not AMQP 0-9-1; exchanges,
 bindings, AMQP 0-9-1 channels, `basic.publish`, and `basic.consume` are not its
 protocol foundation.
 
-## Current status: MQTT5 and AMQP1 brokers and independent clients
+## MQTT and AMQP 1.0 brokers and independent clients
 
 The repository recognizes the raw AMQP 1.0 protocol header, validates AMQP
 frame envelopes without interpreting their bodies, and encodes or decodes
@@ -43,13 +43,22 @@ profile has real Artemis/Proton send/receive and failure evidence. An opt-in
 AMQP memory broker adds named queues, bounded admission/credit/settlement,
 release/redelivery, peer-disconnect responsibility and TCP/TLS. Its independent
 Proton qualification and remaining limits are recorded in the matrix.
-AMQP client reconnect/resumption remains unavailable. The opt-in broker
+AMQP supports opt-in client reconnect, TTL and absolute expiry in broker
+queues, and reattachment of quiescent Links on their original Session.
+An opt-in [receiver recovery profile](docs/AMQP10_CLIENT.md#receiver-link-recovery)
+resumes up to 16 unsettled deliveries across Connections. A live client can
+also recover after a broker restart with an opt-in
+[durable Source](docs/AMQP10_BROKER.md#recoverable-links). Review
+[Linux locking and migration](docs/qualification/2026-12-26-linux-locks.md)
+before upgrading durable deployments.
+The opt-in broker
 `local_durable` profile adds queue event replay through the real WAL and sync
 boundary; see [ADR 0008](docs/adr/0008-local-durability-profiles.md).
 
 The separate MQTT library provides CONNECT/CONNACK, MQTT5 QoS0/1/2 packet
-schemas, topic matching and separate pure client/broker transitions. Historical MQTT3.1.1 CONNECT/CONNACK
-codec compatibility is retained; MQTT3.1 and legacy runtime are unsupported.
+schemas, topic matching and separate pure client/broker transitions.
+Both roles default to MQTT 5 and can opt into MQTT 3.1.1. MQTT 3.1 is
+unsupported. WebSocket support uses optional host-provided drivers.
 `graviton_mq_client` adds a host-supervised MQTT5 TCP/TLS client with bounded
 operations/deliveries, keep alive and controlled memory-session reconnect.
 An opt-in MQTT5 memory broker provides topics, sessions, retained publications,
@@ -60,7 +69,8 @@ documents admission, outcomes, credit and its bounded profile; the
 [AMQP broker guide](docs/AMQP10_BROKER.md) covers queue responsibility and embedding.
 Opt-in local persistence adds MQTT session/retained/Will/inflight recovery and
 client operation identities. Its sync and recovery evidence is tracked
-separately from memory behavior. The selected profiles and their actual
+separately from memory behavior. See [Telemetry](docs/TELEMETRY.md) for
+the event contract and benchmark accounting. The selected profiles and their actual
 qualification limits are recorded in the capability matrix.
 
 ## Supported toolchain
@@ -82,8 +92,8 @@ not claimed until it is tested.
 | `graviton_mq_core` | Protocol-independent messages, durable identities, outcomes, deterministic queue transitions, logical events, and the storage contract |
 | `graviton_mq_storage` | Bounded Linux WAL, checksums, explicit sync/durable-through, streaming recovery and physical records |
 | `graviton_mq_amqp10` | Exact AMQP 1.0 values, bounded pure codec operations, protocol data, and declarative directional state |
-| `graviton_mq_mqtt` | Pure MQTT packet codecs, limits, topics and role transitions; historical 3.1.1 CONNECT/CONNACK codec |
-| `graviton_mq_client` | Independent host-supervised AMQP1/MQTT5 network clients; no broker dependencies or Application callback |
+| `graviton_mq_mqtt` | Pure MQTT packet codecs, limits, topics and role transitions; MQTT 5 and 3.1.1 wire formats |
+| `graviton_mq_client` | Independent host-supervised AMQP1/MQTT network clients; no broker dependencies or Application callback |
 | `graviton_mq_runtime` | Instance-owned MQTT/AMQP brokers, memory/local durability profiles, queue owners, auth integration, bounded TCP/TLS connections and writers |
 | `graviton_mq` | Public startup and broker host APIs, configuration, composition, and sole Application callback |
 
@@ -101,8 +111,9 @@ graviton_mq_client  -> graviton_mq_core / graviton_mq_amqp10 / graviton_mq_mqtt
 Core has no GravitonMQ child dependency. Storage, AMQP 1.0, and MQTT depend only
 on core. Runtime composes core, storage, AMQP 1.0, and MQTT. The public application
 depends only on runtime. Only `GravitonMQ.Application` owns a product
-Application callback. The independent client library depends only on core and
-pure protocol libraries; using it never starts the broker product.
+Application callback. The independent client library uses core, the pure
+protocol libraries, `ex_ssl` and `telemetry`. Using it never starts the broker
+product.
 
 `mix graviton_mq.check_architecture` enforces actual source references, not
 only `mix.exs` declarations. It combines references from compiler xref
@@ -394,6 +405,10 @@ CI runs the same substantive checks with Elixir 1.18.4 and OTP 28.5.0.1.
 
 ## Releases and Hex packages
 
+[0.4.0](docs/releases/0.4.0.md) is a GitHub source release. Read the TLS,
+Linux lock and on-disk migration notes before upgrading. The separate Hex
+publication workflow described below was not used for this release.
+
 `VERSION` is the canonical version for the umbrella and all seven child
 applications. The manual **Release** workflow accepts a SemVer `version`
 (without a `v` prefix or build metadata) and a `git_ref` branch, defaulting to
@@ -450,8 +465,8 @@ Published package versions are never automatically replaced.
 - [Architecture](docs/ARCHITECTURE.md)
 - [AMQP 1.0 scope](docs/AMQP10_SCOPE.md)
 - [MQTT codec scope and client/broker stages](docs/MQTT_SCOPE.md)
-- [MQTT5 client guide](docs/MQTT_CLIENT.md)
-- [MQTT5 memory broker guide](docs/MQTT_BROKER.md)
+- [MQTT client guide](docs/MQTT_CLIENT.md)
+- [MQTT broker guide](docs/MQTT_BROKER.md)
 - [Delivery semantics](docs/DELIVERY_SEMANTICS.md)
 - [Failure model](docs/FAILURE_MODEL.md)
 - [Clean-room research notes](docs/RESEARCH_NOTES.md)
@@ -468,9 +483,9 @@ GravitonMQ.MQTT.Codec.Packet.encode(packet, limits)
 ```
 
 Limits default to `GravitonMQ.MQTT.Codec.Limits.default()`. `:auto` verifies
-CONNECT's protocol level is 5 or historical 3.1.1; CONNACK decoding requires
-an explicit version. Operational roles require MQTT5. CONNECT/CONNACK,
-PUBLISH/PUBACK, SUBSCRIBE/SUBACK, UNSUBSCRIBE/UNSUBACK, PINGREQ/PINGRESP and
+the CONNECT protocol level (5 or 4). For subsequent packets pass the
+negotiated version explicitly. CONNECT/CONNACK,
+PUBLISH/PUBACK/PUBREC/PUBREL/PUBCOMP, SUBSCRIBE/SUBACK, UNSUBSCRIBE/UNSUBACK, PINGREQ/PINGRESP and
 DISCONNECT have schemas. Envelope decoding
 keeps the body opaque and never invokes a schema decoder. Decode returns
 `{:ok, value, rest}`, `{:more, positive_count}`, or a structured codec error.
@@ -495,7 +510,7 @@ flow/drain, annotations and serial boundaries. G6 adds real WAL/sync/streaming
 recovery and the independent MQTT client store. G7 adds pinned independent
 peers, clause inventories, model/fuzz/resource checks, sustained traffic and
 clean installed consumers. The [qualification matrix](docs/CAPABILITIES.md)
-records the exact tested source and limits. Hosted CI for this uncommitted
-working tree is NOT RUN; no publication or deployment is inferred.
+records the exact tested source and limits. See [Actions](https://github.com/gsmlg-dev/graviton_mq/actions)
+for hosted checks on each revision.
 
 GravitonMQ is licensed under the [MIT License](LICENSE).

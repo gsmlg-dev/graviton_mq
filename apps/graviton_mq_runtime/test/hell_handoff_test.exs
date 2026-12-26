@@ -134,7 +134,7 @@ defmodule GravitonMQ.Runtime.HellHandoffTest do
         # After publication, handlers read the table and never call the listener.
         assert GenServer.call(owner, :calls) == 0
 
-        assert {:ok, [send_timeout: 4_321, send_timeout_close: true, nodelay: false]} =
+        assert {:ok, [send_timeout: 4_321, send_timeout_close: true, nodelay: true]} =
                  getopts(context, raw, [:send_timeout, :send_timeout_close, :nodelay])
 
         :ok = client_send(context, client, "hello")

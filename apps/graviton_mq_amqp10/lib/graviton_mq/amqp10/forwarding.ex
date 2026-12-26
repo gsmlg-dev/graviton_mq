@@ -34,6 +34,76 @@ defmodule GravitonMQ.AMQP10.Forwarding do
   @max_delivery_count 4_294_967_295
   @mutable [:header, :delivery_annotations, :message_annotations]
 
+  @doc """
+  Resolve the earlier of Header.ttl and Properties.absolute-expiry-time.
+
+  `arrived_at` is the broker's Unix millisecond timestamp for the complete
+  incoming message. Sections must already have passed the format-zero codec.
+  """
+  @spec deadline(list(), integer()) :: integer() | nil
+  def deadline(sections, arrived_at) do
+    relative =
+      case field(sections, :header, 2) do
+        %Value{type: :uint, value: ttl} -> arrived_at + ttl
+        _ -> nil
+      end
+
+    case field(sections, :properties, 8) do
+      %Value{type: :timestamp, value: absolute} when is_integer(relative) ->
+        min(relative, absolute)
+
+      %Value{type: :timestamp, value: absolute} ->
+        absolute
+
+      _ ->
+        relative
+    end
+  end
+
+  defp field(sections, name, index) do
+    case List.keyfind(sections, name, 0) do
+      {^name, %Value{type: :list, value: fields}} -> Enum.at(fields, index)
+      nil -> nil
+    end
+  end
+
+  @doc """
+  Check an already prepared view immediately before handing it to the sender.
+
+  Reduce an existing TTL without extending it if the wall clock moves back.
+  All remaining bytes, including the original absolute expiry, remain intact.
+  A reduced uint and canonical Header framing cannot increase the wire size.
+  """
+  @spec at_handoff(binary(), integer() | nil, integer()) ::
+          {:ok, binary()} | {:error, :expired | :malformed_message}
+  def at_handoff(bytes, nil, _now), do: {:ok, bytes}
+  def at_handoff(_bytes, deadline, now) when now >= deadline, do: {:error, :expired}
+
+  def at_handoff(bytes, deadline, now) do
+    remaining = deadline - now
+
+    case MessageCodec.decode_section(bytes) do
+      {:ok, {:header, %Value{value: [_, _, %Value{type: :uint, value: ttl} | _] = fields}}, tail}
+      when remaining < ttl ->
+        fields = List.replace_at(fields, 2, Value.uint(remaining))
+        header = Value.described(Value.ulong(0x70), Value.list(fields))
+
+        case WireValue.encode(header) do
+          {:ok, head} when byte_size(head) + byte_size(tail) <= byte_size(bytes) ->
+            {:ok, head <> tail}
+
+          _ ->
+            {:error, :malformed_message}
+        end
+
+      {:ok, _, _} ->
+        {:ok, bytes}
+
+      _ ->
+        {:error, :malformed_message}
+    end
+  end
+
   @spec prepare(binary(), map(), pos_integer()) :: {:ok, binary()} | {:error, atom()}
   def prepare(raw, metadata, max_bytes)
       when is_binary(raw) and is_integer(max_bytes) and max_bytes in 1..0xFFFF_FFFF do

@@ -3,8 +3,9 @@ defmodule GravitonMQ.Queue.Effect do
   Data returned by queue transitions for a running owner to interpret.
 
   Operations correlate local commands only. Enqueue returns `:enqueued`,
-  registration `:registered`, settlement `:settled`, disconnect `:disconnected`,
-  and claim the number of emitted delivery effects. Enqueue success is memory
+  registration `:registered`, a lease deadline update `:updated`, settlement
+  `:settled`, disconnect `:disconnected`, and claim the number of emitted
+  delivery effects. Enqueue success is memory
   acceptance, with no storage or disk durability claim.
 
   A delivery transfers local responsibility to the named consumer lease, not

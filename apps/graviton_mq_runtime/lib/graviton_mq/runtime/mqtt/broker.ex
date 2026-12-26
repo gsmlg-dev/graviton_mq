@@ -2,7 +2,9 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
   @moduledoc false
   use GenServer
 
+  alias GravitonMQ.Runtime.Telemetry
   alias GravitonMQ.MQTT.Broker, as: Machine
+  @group_limit 16
   alias GravitonMQ.MQTT.Codec.Packet
   alias GravitonMQ.MQTT.Packet.Publish
   alias GravitonMQ.Runtime.MQTT.{Auth, Persistence, Writer}
@@ -35,6 +37,7 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
         caller_ids: %{},
         host_operations: %{},
         jobs: %{},
+        group: [],
         connections: %{},
         next_caller: 1,
         caller_epoch: :crypto.strong_rand_bytes(16),
@@ -61,7 +64,16 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
   end
 
   @impl true
-  def handle_call(request, from, state), do: protect(fn -> call(request, from, state) end)
+  def handle_call(request, from, state),
+    do: protect(fn -> call(request, from, flush_group(state)) end)
+
+  defp call(:web_socket_config, _from, state) do
+    config =
+      state.config
+      |> Map.take([:limits, :send_timeout, :max_writer_packets, :max_writer_bytes])
+
+    {:reply, config, state}
+  end
 
   defp call(:status, _from, state) do
     deliveries =
@@ -104,6 +116,12 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
       limits: state.machine.limits
     }
 
+    :telemetry.execute(
+      [:graviton_mq, :mqtt, :status],
+      Map.take(status, [:connections, :sessions, :retained, :pending_deliveries, :prepared]),
+      %{}
+    )
+
     {:reply, status, state}
   end
 
@@ -135,6 +153,7 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
           host_operations: Map.put(state.host_operations, id, operation)
       }
 
+      started = System.monotonic_time()
       event = {:host_operation, caller_id, id, {:as, state.config.host_principal, command}, now()}
       {machine, effects} = Machine.transition(state.machine, event)
 
@@ -147,9 +166,12 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
       if mode == :async and rejection do
         state = %{state | host_operations: Map.delete(state.host_operations, id)}
         effects = Enum.reject(effects, &match?({:complete, ^id, _}, &1))
-        {:reply, rejection, commit_and_execute(state, machine, effects)}
+        next = commit_and_execute(state, machine, effects)
+        Telemetry.mqtt(event, next, started, 1)
+        {:reply, rejection, next}
       else
         state = commit_and_execute(state, machine, effects)
+        Telemetry.mqtt(event, state, started, 1)
 
         cond do
           state.storage_failure != nil and mode == :sync -> {:noreply, state}
@@ -177,6 +199,7 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
 
       connection = %{
         reader: reader,
+        version: nil,
         writer: writer,
         generation: generation,
         monitor: monitor,
@@ -212,7 +235,20 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
 
   defp call({:packet, id, generation, packet, encoded}, _from, state) do
     case Map.get(state.connections, id) do
-      %{generation: ^generation, closing: nil} ->
+      %{generation: ^generation, closing: nil} = connection ->
+        version = connection.version || packet.version
+
+        state =
+          if connection.version, do: state, else: put_in(state.connections[id].version, version)
+
+        packet =
+          if version in state.config.versions do
+            GravitonMQ.MQTT.Legacy.incoming(packet)
+          else
+            # Let the regular unsupported-version path reject CONNECT.
+            %{packet | version: :v3_1_1}
+          end
+
         {:reply, :ok, step(state, {:packet, id, generation, packet, encoded, now()})}
 
       _ ->
@@ -229,7 +265,20 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
     do: {:reply, :ok, step(state, {:protocol_error, id, generation, reason, now()})}
 
   @impl true
-  def handle_info(message, state), do: protect(fn -> info(message, state) end)
+  def handle_cast({:ack, id, generation, packet, encoded}, state) do
+    protect(fn ->
+      {:reply, _result, state} =
+        call({:packet, id, generation, packet, encoded}, nil, flush_group(state))
+
+      {:noreply, state}
+    end)
+  end
+
+  @impl true
+  def handle_info({:auth_result, _, _, _, _} = message, state),
+    do: protect(fn -> info(message, state) end)
+
+  def handle_info(message, state), do: protect(fn -> info(message, flush_group(state)) end)
 
   defp info({:tick, token}, %{timer: {_, token}} = state) do
     state = step(%{state | timer: nil}, {:tick, now()})
@@ -258,11 +307,17 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
       %{tag: ^tag, monitor: monitor} ->
         Process.demonitor(monitor, [:flush])
 
-        {:noreply,
-         step(
-           %{state | jobs: Map.delete(state.jobs, id)},
-           {:auth_result, id, generation, decision, now()}
-         )}
+        state = %{state | jobs: Map.delete(state.jobs, id)}
+        event = {:auth_result, id, generation, decision, now()}
+
+        if state.persistence != nil and is_nil(state.storage_failure) and
+             match?(%{kind: :publication}, state.machine.operations[id]) do
+          if state.group == [], do: send(self(), :flush_publications)
+          state = %{state | group: [event | state.group]}
+          {:noreply, if(length(state.group) == @group_limit, do: flush_group(state), else: state)}
+        else
+          {:noreply, step(flush_group(state), event)}
+        end
 
       _stale ->
         {:noreply, state}
@@ -366,11 +421,73 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
   defp step(%{storage_failure: failure} = state, _event) when not is_nil(failure), do: state
 
   defp step(state, event) do
+    started = System.monotonic_time()
     {machine, effects} = Machine.transition(state.machine, event)
-    commit_and_execute(state, machine, effects)
+    next = commit_and_execute(state, machine, effects)
+    Telemetry.mqtt(event, next, started, 1)
+    next
   end
 
+  # Coalesce only adjacent publication decisions, never selectively receive
+  # past connection loss, clocks, calls or supervisor messages. A marker at
+  # the mailbox tail bounds the wait even under light load. Interpret no
+  # effects until a single synchronized snapshot covers the whole group.
+  defp flush_group(%{group: []} = state), do: state
+
+  defp flush_group(state) do
+    started = System.monotonic_time()
+    events = Enum.reverse(state.group)
+
+    {chunks, machine} =
+      Enum.map_reduce(events, state.machine, fn event, machine ->
+        {next, effects} = Machine.transition(machine, event)
+        {effects, next}
+      end)
+
+    next = commit_and_execute(%{state | group: []}, machine, Enum.concat(chunks))
+    Telemetry.mqtt(hd(events), next, started, length(events))
+    next
+  end
+
+  # Keep anonymous network dispatch in the same durable batch as the
+  # publication. Never invoke an application policy or expose a send before
+  # the barrier. Leave the rest in FIFO order for the next turn.
+  defp prepare_sends(machine, [], _, acc), do: {machine, Enum.reverse(acc)}
+  defp prepare_sends(machine, rest, 0, acc), do: {machine, Enum.reverse(acc, rest)}
+
+  defp prepare_sends(machine, [{:authorize, id, request, deadline} = effect | rest], budget, acc) do
+    case machine.operations[id] do
+      %{kind: :dispatch, delivery_kind: :network, generation: generation} ->
+        started = System.monotonic_time()
+        decision = authorize(nil, :anonymous, request, deadline)
+        Telemetry.auth(:mqtt, :authorize, started, decision)
+
+        {machine, more} =
+          Machine.transition(machine, {:auth_result, id, generation, decision, now()})
+
+        prepare_sends(machine, more ++ rest, budget - 1, acc)
+
+      _ ->
+        prepare_sends(machine, rest, budget, [effect | acc])
+    end
+  end
+
+  defp prepare_sends(machine, [effect | rest], budget, acc),
+    do: prepare_sends(machine, rest, budget, [effect | acc])
+
   defp commit_and_execute(state, machine, effects) do
+    {machine, effects} =
+      if state.persistence && state.config.auth == :anonymous do
+        prepare_sends(
+          machine,
+          effects,
+          min(div(state.config.max_writer_packets, 2), @group_limit),
+          []
+        )
+      else
+        {machine, effects}
+      end
+
     case Persistence.commit(state.persistence, machine, now(), wall()) do
       {:ok, persistence} ->
         %{state | machine: machine, persistence: persistence} |> execute(effects) |> clean()
@@ -415,6 +532,22 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
       nil ->
         state
 
+      # For the built-in anonymous policy, dispatch is a single local decision.
+      # Give the consumer one turn here instead of queuing that decision behind
+      # every publisher. Yield any further deliveries through the usual task
+      # path. Host policy callbacks always run outside this process.
+      %{kind: :dispatch, generation: generation}
+      when state.config.auth == :anonymous and is_nil(state.persistence) and
+             not is_map_key(state, :dispatching) ->
+        started = System.monotonic_time()
+        decision = authorize(state.auth_supervisor, :anonymous, request, deadline)
+        Telemetry.auth(:mqtt, :authorize, started, decision)
+
+        state
+        |> Map.put(:dispatching, true)
+        |> step({:auth_result, id, generation, decision, now()})
+        |> Map.delete(:dispatching)
+
       operation ->
         owner = self()
         generation = operation.generation
@@ -438,7 +571,10 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
           end
 
         task = fn ->
+          started = System.monotonic_time()
           decision = authorize(auth, config.auth, request, deadline)
+          kind = if is_list(request), do: :authorize, else: :authenticate
+          Telemetry.auth(:mqtt, kind, started, decision)
           send(owner, {:auth_result, id, generation, tag, decision})
         end
 
@@ -515,8 +651,14 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
     limits = %{state.config.limits | max_packet_size: 268_435_460}
 
     result =
-      with %{generation: ^generation, writer: writer} <- Map.get(state.connections, id),
-           {:ok, encoded} <- Packet.encode(packet, limits) do
+      with %{generation: ^generation, writer: writer, version: version} <-
+             Map.get(state.connections, id),
+           wire when wire != :close <-
+             if(version == :v3_1_1,
+               do: GravitonMQ.MQTT.Legacy.outgoing(packet, :broker),
+               else: packet
+             ),
+           {:ok, encoded} <- Packet.encode(wire, limits) do
         Writer.enqueue(writer, send_id, encoded)
       else
         {:error, _} = error -> error
