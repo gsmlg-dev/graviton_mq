@@ -13,7 +13,7 @@ defmodule GravitonMQ.MQTT.Client do
   alias GravitonMQ.MQTT.Codec.{Limits, Packet}
   alias GravitonMQ.MQTT.Packet.{Connect, Connack, Disconnect, Pingreq, Pingresp, Puback, Publish}
   alias GravitonMQ.MQTT.Packet.{Pubrec, Pubrel, Pubcomp, Suback, Subscribe, Unsuback, Unsubscribe}
-  alias GravitonMQ.MQTT.TopicAlias
+  alias GravitonMQ.MQTT.{SendQuota, TopicAlias}
 
   defstruct [
     :connect,
@@ -41,6 +41,7 @@ defmodule GravitonMQ.MQTT.Client do
     receive_maximum: 32,
     send_quota: 0,
     initial_send_quota: 0,
+    sent_inflight: MapSet.new(),
     reconnect_max: 0,
     reconnect_attempts: 0,
     session_expiry_interval: 0,
@@ -464,26 +465,21 @@ defmodule GravitonMQ.MQTT.Client do
 
   defp receive_packet(state, %Pubrel{} = packet, _now) do
     if valid_packet?(packet, state) do
-      case Map.fetch(state.incoming, packet.packet_id) do
-        {:ok, id} ->
-          case state.deliveries[id] do
-            %{packet: %Publish{qos: 2}, qos2_phase: phase} = entry
-            when phase in [:await_pubrel, :completing] ->
-              entry = %{entry | qos2_phase: :completing}
-              state = %{state | deliveries: Map.put(state.deliveries, id, entry)}
+      with {:ok, id} <- Map.fetch(state.incoming, packet.packet_id),
+           %{packet: %Publish{qos: 2}, qos2_phase: :await_pubrel} <- state.deliveries[id] do
+        reply = %Pubcomp{packet_id: packet.packet_id}
 
-              qos2_response(
-                state,
-                %Pubcomp{packet_id: packet.packet_id},
-                {:qos2_pubcomp, packet.packet_id, id}
-              )
-
-            _ ->
-              unknown_release(state, packet.packet_id)
-          end
-
-        :error ->
-          unknown_release(state, packet.packet_id)
+        if peer_fits?(state, reply) do
+          # MQTT-4.3.3-11/12 and §4.9. Commit retirement before the send.
+          # The peer can immediately use its credit with any identifier. A
+          # lost PUBCOMP triggers another PUBREL, answered without delivery.
+          state = retire_delivery(state, packet.packet_id, id)
+          {state, [{:send, reply, {:qos2_pubcomp, packet.packet_id, id}}]}
+        else
+          terminal(state, :peer_packet_size, nil)
+        end
+      else
+        _ -> unknown_release(state, packet.packet_id)
       end
     else
       terminal(state, :invalid_pubrel, 0x82)
@@ -609,8 +605,6 @@ defmodule GravitonMQ.MQTT.Client do
               ever_connected: true,
               reconnect_attempts: 0,
               disconnected_at: nil,
-              initial_send_quota: min(state.max_inflight, peer.receive_maximum),
-              send_quota: min(state.max_inflight, peer.receive_maximum),
               received_inflight: MapSet.new(),
               puback_order: :queue.new(),
               aliases:
@@ -619,6 +613,8 @@ defmodule GravitonMQ.MQTT.Client do
                   min(peer.topic_alias_maximum, state.max_outbound_topic_aliases)
                 )
           }
+
+          state = SendQuota.reset(state, min(state.max_inflight, peer.receive_maximum))
 
           {state, resumed_effects} =
             if packet.session_present, do: resume(state, now), else: reset_session(state)
@@ -691,15 +687,11 @@ defmodule GravitonMQ.MQTT.Client do
           {state, more} = send_release(state, ref, entry)
           {state, effects ++ more}
 
-        state.send_quota > 0 and state.phase == :connected ->
+        state.phase == :connected and SendQuota.available?(state) ->
           packet = remaining_expiry(entry, now)
           entry = %{entry | resend: false, packet: packet}
 
-          state = %{
-            state
-            | outbound: Map.put(state.outbound, ref, entry),
-              send_quota: state.send_quota - 1
-          }
+          state = SendQuota.sent(%{state | outbound: Map.put(state.outbound, ref, entry)}, packet)
 
           {state, wire} = outbound_wire(state, packet)
           {state, effects ++ [{:send, wire, publication_token(ref, entry)}]}
@@ -808,7 +800,7 @@ defmodule GravitonMQ.MQTT.Client do
         reject(state, ref, :topic_aliases_unsupported)
 
       packet.qos > 0 and
-          (publication_count(state) >= state.max_inflight or state.send_quota == 0) ->
+          (not SendQuota.available?(state) or publication_count(state) >= state.max_inflight) ->
         reject(state, ref, :inflight_full)
 
       true ->
@@ -889,20 +881,14 @@ defmodule GravitonMQ.MQTT.Client do
             do: Map.put(entry, :qos2_phase, :await_pubrec),
             else: entry
 
-        quota =
-          if match?(%Publish{qos: qos} when qos > 0, packet),
-            do: state.send_quota - 1,
-            else: state.send_quota
-
         state = %{
           state
           | outbound: Map.put(state.outbound, ref, entry),
             next_packet_id: next_packet_id,
-            next_order: state.next_order + 1,
-            send_quota: quota
+            next_order: state.next_order + 1
         }
 
-        {state, wire} = outbound_wire(state, packet)
+        {state, wire} = outbound_wire(SendQuota.sent(state, packet), packet)
         {state, [{:send, wire, publication_token(ref, entry)}]}
 
       {:error, error} ->
@@ -966,10 +952,6 @@ defmodule GravitonMQ.MQTT.Client do
   defp requested_qos(_options), do: nil
 
   defp incoming_publication(state, %Publish{qos: qos} = packet, now) when qos > 0 do
-    # A peer may already have received PUBCOMP before its local write receipt.
-    # Retire only that incarnation; old receipts cannot erase the next delivery.
-    state = retire_completed_identifier(state, packet.packet_id)
-
     case Map.fetch(state.incoming, packet.packet_id) do
       {:ok, id} ->
         entry = state.deliveries[id]
@@ -1015,23 +997,13 @@ defmodule GravitonMQ.MQTT.Client do
 
   defp incoming_publication(state, packet, now), do: store_publication(state, packet, now)
 
-  defp retire_completed_identifier(state, packet_id) do
-    case Map.fetch(state.incoming, packet_id) do
-      {:ok, id} ->
-        if state.deliveries[id].qos2_phase == :completing do
-          %{
-            state
-            | incoming: Map.delete(state.incoming, packet_id),
-              deliveries: Map.delete(state.deliveries, id),
-              received_inflight: MapSet.delete(state.received_inflight, id)
-          }
-        else
-          state
-        end
-
-      :error ->
-        state
-    end
+  defp retire_delivery(state, packet_id, id) do
+    %{
+      state
+      | incoming: Map.delete(state.incoming, packet_id),
+        deliveries: Map.delete(state.deliveries, id),
+        received_inflight: MapSet.delete(state.received_inflight, id)
+    }
   end
 
   defp reserve_received(state, id, qos) do
@@ -1147,7 +1119,7 @@ defmodule GravitonMQ.MQTT.Client do
         state.phase != :connected ->
           {:halt, {state, effects}}
 
-        entry.qos2_phase == :completing or entry.ack_sent ->
+        entry.ack_sent ->
           {:cont, {state, effects}}
 
         not entry.ack_pending or not MapSet.member?(state.received_inflight, id) ->
@@ -1179,14 +1151,7 @@ defmodule GravitonMQ.MQTT.Client do
         # Retire before emitting PUBACK. After a crash either the sender can
         # reuse this ID, or a lost ACK leads to a fresh at-least-once delivery.
         # A local write receipt cannot distinguish those cases.
-        state = %{
-          state
-          | incoming: Map.delete(state.incoming, packet_id),
-            deliveries: Map.delete(state.deliveries, id),
-            received_inflight: MapSet.delete(state.received_inflight, id),
-            puback_order: order
-        }
-
+        state = retire_delivery(%{state | puback_order: order}, packet_id, id)
         flush_pubacks(state, [{:send, packet, {:ack, packet_id}} | effects])
       else
         {state, failure} = terminal(state, :peer_packet_size, nil)
@@ -1288,19 +1253,8 @@ defmodule GravitonMQ.MQTT.Client do
       else: {state, []}
   end
 
-  defp sent(state, {:qos2_pubcomp, packet_id, id}, :ok, now) do
-    if Map.get(state.incoming, packet_id) == id and state.deliveries[id].qos2_phase == :completing do
-      {%{
-         state
-         | last_sent: now,
-           incoming: Map.delete(state.incoming, packet_id),
-           deliveries: Map.delete(state.deliveries, id),
-           received_inflight: MapSet.delete(state.received_inflight, id)
-       }, []}
-    else
-      {state, []}
-    end
-  end
+  defp sent(state, {:qos2_pubcomp, _packet_id, _id}, :ok, now),
+    do: {%{state | last_sent: now}, []}
 
   defp sent(state, :qos2_unknown_pubcomp, :ok, now), do: {%{state | last_sent: now}, []}
 
@@ -1415,7 +1369,7 @@ defmodule GravitonMQ.MQTT.Client do
       end)
 
   defp complete_publication(state, ref, result, now) do
-    state = %{state | send_quota: min(state.initial_send_quota, state.send_quota + 1)}
+    state = SendQuota.acknowledged(state, state.outbound[ref].packet.packet_id)
     complete(state, ref, result, now)
   end
 

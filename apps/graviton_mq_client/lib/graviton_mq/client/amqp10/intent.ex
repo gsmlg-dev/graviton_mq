@@ -9,7 +9,14 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
   # An entry is added only for a declaration the live Endpoint completed with
   # {:ok, _}, so it is bounded by the Endpoint's max_sessions x max_links.
 
-  defstruct sessions: %{}, queue: [], outstanding: 0, active: false, restored: 0, failed: 0
+  defstruct sessions: %{},
+            queue: [],
+            outstanding: 0,
+            active: false,
+            restored: 0,
+            failed: 0,
+            ending: nil,
+            replacement: nil
 
   def new, do: %__MODULE__{}
 
@@ -96,15 +103,28 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
     end)
   end
 
+  # Swap a single declaration before End leaves the client. The replacement
+  # reserves exactly the same slots. No Begin can run until the peer's End.
+  def replace_session(intent, old, new) do
+    session = Map.fetch!(intent.sessions, old)
+    sessions = intent.sessions |> Map.delete(old) |> Map.put(new, pending(session))
+    %__MODULE__{sessions: sessions, ending: old, replacement: new, active: true, outstanding: 1}
+  end
+
+  def replacement_ready(%{replacement: sid} = intent),
+    do: %{intent | ending: nil, queue: [{:session, sid}], outstanding: 0}
+
+  defp pending(session) do
+    links =
+      Enum.map(session.links, fn {identity, options, _} -> {identity, options, :pending} end)
+
+    %{session | status: :pending, links: links}
+  end
+
   # After a new Open every entry waits again; Sessions go first, ascending.
   def start(intent) do
     sessions =
-      Map.new(intent.sessions, fn {sid, session} ->
-        links =
-          Enum.map(session.links, fn {identity, options, _} -> {identity, options, :pending} end)
-
-        {sid, %{session | status: :pending, links: links}}
-      end)
+      Map.new(intent.sessions, fn {sid, session} -> {sid, pending(session)} end)
 
     queue = sessions |> Map.keys() |> Enum.sort() |> Enum.map(&{:session, &1})
 
@@ -113,6 +133,8 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
       | sessions: sessions,
         queue: queue,
         outstanding: 0,
+        replacement: nil,
+        ending: nil,
         active: true,
         restored: 0,
         failed: 0
@@ -120,7 +142,8 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
   end
 
   # Another loss interrupted restoration; entries stay declared (D13).
-  def stop(intent), do: %{intent | queue: [], outstanding: 0, active: false}
+  def stop(intent),
+    do: %{intent | queue: [], outstanding: 0, active: false, ending: nil, replacement: nil}
 
   def pending?(intent, sid, identity) do
     case Map.fetch(intent.sessions, sid) do
@@ -140,7 +163,9 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
   def finished?(intent), do: intent.active and intent.queue == [] and intent.outstanding == 0
 
   def finish(intent),
-    do: {%{restored: intent.restored, failed: intent.failed}, %{intent | active: false}}
+    do:
+      {%{restored: intent.restored, failed: intent.failed},
+       %{intent | active: false, ending: nil, replacement: nil}}
 
   def take(intent, count) when count <= 0, do: {[], intent}
 

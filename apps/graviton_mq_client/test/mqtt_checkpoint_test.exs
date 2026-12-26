@@ -96,6 +96,64 @@ defmodule GravitonMQ.MQTTClient.CheckpointTest do
     assert restored.next_delivery_id == 3
   end
 
+  test "v1 QoS2 in-doubt PUBCOMP retires on restore while uncompleted PUBREC survives" do
+    alias GravitonMQ.MQTT.Packet.{Connack, Pubcomp, Pubrel}
+
+    {:ok, fresh} =
+      Machine.new(
+        %Connect{
+          version: :v5,
+          clean_start: true,
+          client_id: "persistent",
+          properties: [session_expiry_interval: 60]
+        },
+        max_deliveries: 2
+      )
+
+    old = %{
+      packet: %Publish{qos: 2, packet_id: 7, topic: "a", payload: "old"},
+      delivered: true,
+      ack_pending: true,
+      ack_sent: true,
+      received_at: 0,
+      qos2_phase: :completing
+    }
+
+    waiting = %{old | qos2_phase: :await_pubrel, packet: %{old.packet | packet_id: 8}}
+
+    machine = %{
+      fresh
+      | session_available: true,
+        ever_connected: true,
+        incoming: %{7 => 1, 8 => 2},
+        deliveries: %{1 => old, 2 => waiting},
+        next_delivery_id: 3
+    }
+
+    meta = %{next_operation: 1, deadlines: %{}, results: %{}}
+    {:ok, snapshot} = Checkpoint.capture(machine, meta, 0, 0)
+    {:ok, restored, _} = Checkpoint.restore(snapshot, fresh, 0, 0)
+    assert restored.incoming == %{8 => 2}
+    assert restored.deliveries == %{2 => waiting}
+
+    {state, _} = Machine.transition(restored, :start)
+
+    {state, [{:send, %Connect{clean_start: false}, _}]} =
+      Machine.transition(state, {:transport_up, 1, 1})
+
+    connack = %Connack{version: :v5, session_present: true, reason_code: 0}
+    {state, _} = Machine.transition(state, {:packet, 1, connack, 2})
+
+    {state, [{:send, %Pubcomp{packet_id: 7, reason_code: 0x92}, _}]} =
+      Machine.transition(state, {:packet, 1, %Pubrel{packet_id: 7}, 3})
+
+    {state, [{:send, %Pubcomp{packet_id: 8, reason_code: 0}, _}]} =
+      Machine.transition(state, {:packet, 1, %Pubrel{packet_id: 8}, 4})
+
+    assert state.incoming == %{}
+    assert state.deliveries == %{}
+  end
+
   test "checkpoint rejects runtime operation identities and mismatched client ownership" do
     assert Code.ensure_loaded?(Checkpoint)
     {:ok, fresh} = Machine.new(%Connect{version: :v5, clean_start: true, client_id: "one"})

@@ -63,6 +63,7 @@ defmodule GravitonMQ.AMQP10.Endpoint do
     operations: %{},
     deadlines: %{},
     session_controls: %{},
+    reserved_session_ids: MapSet.new(),
     link_name_conflicts: MapSet.new()
   ]
 
@@ -216,12 +217,13 @@ defmodule GravitonMQ.AMQP10.Endpoint do
           %{
             state
             | now_ms: now,
+              reserved_session_ids: Map.get(facts, :reserved_session_ids, MapSet.new()),
               link_name_conflicts: Map.get(facts, :link_name_conflicts, MapSet.new())
           },
           event
         )
 
-      {%{state | link_name_conflicts: MapSet.new()}, effects}
+      {%{state | reserved_session_ids: MapSet.new(), link_name_conflicts: MapSet.new()}, effects}
     end
   end
 
@@ -547,7 +549,9 @@ defmodule GravitonMQ.AMQP10.Endpoint do
   end
 
   defp remote_begin(state, remote_channel, pdu) do
-    id = available_id(state.connection.sessions_by_identity, state.next_session_id)
+    # A locally declared Session may be waiting for End or a restoration
+    # slot. Peer-initiated Begins must not consume its reserved identity.
+    id = available_id(state, state.next_session_id)
 
     with {:ok, local_channel} <- allocate_channel(state),
          {:ok, session} <-
@@ -978,7 +982,9 @@ defmodule GravitonMQ.AMQP10.Endpoint do
 
         {state, effects} = complete_operation(state, op, result)
 
-        if data.session != nil do
+        # The End already has its own session-close deadline. Timing out the
+        # caller must neither send a second End nor restart that deadline.
+        if data.session != nil and data.kind != :end do
           {state, ending} = request_end(state, data.session, :operation_timeout, nil)
           {state, effects ++ ending}
         else
@@ -1216,9 +1222,13 @@ defmodule GravitonMQ.AMQP10.Endpoint do
     end
   end
 
-  defp available_id(sessions, id) do
+  defp available_id(state, id) do
     id = rem(id, 0x1_0000_0000)
-    if Map.has_key?(sessions, id), do: available_id(sessions, id + 1), else: id
+
+    if Map.has_key?(state.connection.sessions_by_identity, id) or
+         MapSet.member?(state.reserved_session_ids, id),
+       do: available_id(state, id + 1),
+       else: id
   end
 
   defp operation_error(state, op, reason), do: {state, [{:operation, op, {:error, reason}}]}

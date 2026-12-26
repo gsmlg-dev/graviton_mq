@@ -2013,11 +2013,34 @@ defmodule GravitonMQ.AMQP10.SessionEngineTest do
           %{reply | source: %Source{address: Value.string("q")}},
           %{reply | unsettled: nil},
           %{reply | incomplete_unsettled: Value.boolean(true)},
-          %{reply | unsettled: Value.map([{Value.binary("x"), Value.null()}])},
+          %{
+            reply
+            | unsettled: Value.map(for n <- 1..17, do: {Value.binary(<<n>>), Value.null()})
+          },
           %{reply | unsettled: Value.map([{tag, accepted}])}
         ] do
       {_, effects} = SessionEngine.step(client, {:peer, bad, <<>>}, ctx())
       assert {:complete, :attach, {:error, :unsupported_link}} in effects
+    end
+  end
+
+  test "a receiver reconciles independent complete maps without admitting sender-only replay" do
+    ours = for n <- 1..16, do: Value.binary(<<n>>)
+
+    for offset <- [15, 16] do
+      theirs = for n <- 1..16, do: {Value.binary(<<n + offset>>), Value.null()}
+      {client, receiver, request} = resume_request(ours)
+      reply = %{peer_attach(receiver, 9) | source: request.source, unsettled: Value.map(theirs)}
+      {client, effects} = SessionEngine.step(client, {:peer, reply, <<>>}, ctx())
+      assert {:complete, :attach, {:ok, receiver}} in effects
+      assert client.links_by_identity[receiver].resume_tags == Enum.drop(ours, offset)
+
+      {client, _} =
+        SessionEngine.step(client, {:command, :demand, {:demand, receiver, 1, 1_048_576}}, ctx())
+
+      bad = %{transfer(9, 1, <<17>>, false) | resume: Value.boolean(true)}
+      {_, effects} = SessionEngine.step(client, {:peer, bad, "unknown"}, ctx())
+      assert {:link_event, {:refused, receiver, :unsupported_transfer}} in effects
     end
   end
 

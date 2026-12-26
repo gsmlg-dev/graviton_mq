@@ -82,10 +82,11 @@ def receive(sock, mode, tag):
     # Use a new channel and local handle. Only the container and link name persist.
     channel = 1 if resuming else 0
     handle = uint(3 if resuming else 1)
-    sock.sendall(HEADER)
-    assert read(sock, 8) == HEADER
-    send(sock, 0, OPEN, ["proton-resume", None, uint(16384), ushort(8)])
-    expect(sock, OPEN, 0)
+    if mode != "replace" or not resuming:
+        sock.sendall(HEADER)
+        assert read(sock, 8) == HEADER
+        send(sock, 0, OPEN, ["proton-resume", None, uint(16384), ushort(8)])
+        expect(sock, OPEN, 0)
     remote, begin = begin_session(sock, channel)
     source = Described(ulong(0x28), ["orders", uint(0), symbol("link-detach"), uint(30)])
     target = Described(ulong(0x29), [])
@@ -127,10 +128,13 @@ def receive(sock, mode, tag):
         if mode == "detach":
             detach_link(sock, channel, remote, handle, attach[1])
         else:
-            assert mode == "end"
+            assert mode in ("end", "replace")
             send(sock, channel, END, [])
             _, end, _ = expect(sock, END, remote)
             assert not any(end), end
+            if mode == "replace":
+                # Begin a new Session without another protocol header or Open.
+                return receive(sock, mode, fields[2])
         # An ambiguous outcome must not tear down the whole connection.
         begin_session(sock, 2)
         close_connection(sock)

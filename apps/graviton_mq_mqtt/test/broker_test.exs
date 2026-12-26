@@ -8,6 +8,8 @@ defmodule GravitonMQ.MQTT.BrokerTest do
     Publish,
     Subscribe,
     Suback,
+    Unsubscribe,
+    Unsuback,
     Puback,
     Disconnect,
     Will
@@ -751,6 +753,23 @@ defmodule GravitonMQ.MQTT.BrokerTest do
 
     assert [%Suback{}, %GravitonMQ.MQTT.Packet.Unsuback{}] =
              for({:send, :one, _, _, packet} <- effects, do: packet)
+  end
+
+  test "late SUBACK and UNSUBACK receipts cannot interfere with a reused identifier" do
+    {state, _} = attach(new(), :one)
+    subscribe = %Subscribe{packet_id: 7, subscriptions: [{"a", 1}]}
+    unsubscribe = %Unsubscribe{packet_id: 7, filters: ["a"]}
+
+    {state, [{:send, :one, 1, sub, %Suback{packet_id: 7}}]} = packet(state, :one, subscribe)
+    {state, [{:send, :one, 1, unsub, %Unsuback{packet_id: 7}}]} = packet(state, :one, unsubscribe)
+
+    {state, [{:authorize, _, _, _}]} =
+      Broker.transition(state, {:packet, :one, 1, subscribe, <<1>>, 2})
+
+    {state, []} = Broker.transition(state, {:write_result, :one, 1, sub, :ok, 3})
+    {state, []} = Broker.transition(state, {:write_result, :one, 1, unsub, :ok, 4})
+    {_, effects} = packet(state, :one, unsubscribe, 5)
+    assert {:close, :one, 1, :packet_identifier_in_use} in effects
   end
 
   test "pending client packet identifiers cannot be reused for a different request" do

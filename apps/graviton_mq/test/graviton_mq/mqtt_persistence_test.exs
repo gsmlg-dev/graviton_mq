@@ -205,6 +205,99 @@ defmodule GravitonMQ.MQTTBroker.PersistenceTest do
 
   def hold_owner(_, _, _, _), do: :ok
 
+  # Feed the same small ACK casts as Connection.submit/3 into the suspended
+  # owner. A status request from that sender must flush the group before it
+  # can reply, regardless of scheduler or TCP segmentation.
+  defp queued_acks(owner, packets) do
+    :ok = :sys.suspend(owner)
+
+    try do
+      [{id, %{generation: generation}}] = Map.to_list(:sys.get_state(owner).connections)
+
+      for packet <- packets do
+        {:ok, encoded} = Packet.encode(packet)
+        GenServer.cast(owner, {:ack, id, generation, packet, encoded})
+      end
+
+      :gen_server.send_request(owner, :status)
+    after
+      :ok = :sys.resume(owner)
+    end
+  end
+
+  defp pending_reader(instance, qos) do
+    reader = connected(hd(status(instance).listeners).port, "drain")
+    :ok = :gen_tcp.send(reader, <<0x82, 7, 0, 1, 0, 0, 1, "a", qos>>)
+    assert %GravitonMQ.MQTT.Packet.Suback{reason_codes: [^qos]} = receive_packet(reader)
+
+    acks =
+      for body <- ["one", "two"] do
+        publish(instance, "a", body, qos: qos)
+        assert %Publish{payload: ^body, qos: ^qos, packet_id: id} = receive_packet(reader)
+
+        if qos == 2 do
+          send_packet(reader, %Pubrec{packet_id: id})
+          assert %Pubrel{packet_id: ^id} = receive_packet(reader)
+          %Pubcomp{packet_id: id}
+        else
+          %Puback{packet_id: id}
+        end
+      end
+
+    publish(instance, "a", "three", qos: qos)
+    assert %{pending_deliveries: 3} = status(instance)
+    {reader, acks}
+  end
+
+  for qos <- [1, 2] do
+    test "QoS#{qos} terminal subscriber ACKs share one snapshot before more dispatch", context do
+      {instance, id} = broker(context, max_inflight: 2, tick_interval: 3_000)
+      {reader, acks} = pending_reader(instance, unquote(qos))
+      %{owner: owner, durable_through: before} = status(instance)
+      :ets.insert(context.table, {:fault, {:hold, :directory_sync}})
+      request = queued_acks(owner, acks)
+      assert_receive {:sync_barrier, wal}, 2_000
+
+      try do
+        assert :timeout = :gen_server.wait_response(request, 0)
+        assert {:error, :timeout} = :gen_tcp.recv(reader, 0, 50)
+      after
+        :ets.insert(context.table, {:fault, :none})
+        send(wal, :release)
+      end
+
+      assert {:reply, %{pending_deliveries: 1, durable_through: committed}} =
+               :gen_server.receive_response(request, 2_000)
+
+      assert committed.position == before.position + 1
+      assert %Publish{payload: "three"} = receive_packet(reader)
+      assert :ok = stop_supervised(id)
+      {reopened, _} = broker(context)
+      assert %{pending_deliveries: 1} = status(reopened)
+    end
+  end
+
+  # An unknown directory sync performs the switch but hides its result.
+  # No new credit can escape. Reopen must use the checkpoint on disk.
+  for {stage, fault, recovered} <- [{:append_write, :fail, 3}, {:directory_sync, :unknown, 1}] do
+    test "an ACK group with #{stage} failure stops dispatch and reopens from disk", context do
+      {instance, id} = broker(context, max_inflight: 2, tick_interval: 3_000)
+      {reader, acks} = pending_reader(instance, 1)
+      %{owner: owner, durable_through: before} = status(instance)
+      :ets.insert(context.table, {:fault, {unquote(fault), unquote(stage)}})
+      request = queued_acks(owner, acks)
+
+      assert {:reply, %{storage: :failed, durable_through: ^before, pending_deliveries: 3}} =
+               :gen_server.receive_response(request, 2_000)
+
+      assert {:error, :closed} = :gen_tcp.recv(reader, 0, 2_000)
+      :ets.insert(context.table, {:fault, :none})
+      assert :ok = stop_supervised(id)
+      {reopened, _} = broker(context)
+      assert %{pending_deliveries: unquote(recovered)} = status(reopened)
+    end
+  end
+
   test "owner backlog cannot turn an anonymous decision into a callback timeout", context do
     {instance, _} = broker(context, auth_timeout: 5)
     %{owner: owner, listeners: [listener]} = status(instance)
@@ -367,6 +460,7 @@ defmodule GravitonMQ.MQTTBroker.PersistenceTest do
 
       assert {:error, :closed} = :gen_tcp.recv(socket, 0, 2_000)
       assert %{storage: :failed, connections: 0} = status(instance)
+      assert %{status: :degraded, mqtt: :storage_error} = GravitonMQ.health(instance)
       assert {:error, :persistence_failed} = GravitonMQ.publish(instance, "a", "cannot-succeed")
     end
   end

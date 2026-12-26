@@ -66,6 +66,7 @@ defmodule GravitonMQ.AMQP10.AvailabilityTest do
       assert {:ok, %{queues: %{"orders" => :unresponsive, "other" => %{}}} = status_map} = status
       assert status_map.queue_requests >= 1
       assert status_map.queue_fences == 0
+      assert %{status: :degraded, amqp10: :timeout} = GravitonMQ.health(broker, 2_000)
 
       assert child(supervisor, Broker) == manager
       refute_received {:graviton_mq, ^consumer, {:session, 0, {:detached, ^link, _}}}
@@ -77,6 +78,7 @@ defmodule GravitonMQ.AMQP10.AvailabilityTest do
       assert {:ok, %{queues: %{"orders" => :unavailable}, queue_fences: 1}} =
                within!(1_000, fn -> GravitonMQ.amqp10_status(broker) end)
 
+      assert %{status: :degraded, amqp10: :unavailable} = GravitonMQ.health(broker)
       assert child(supervisor, Broker) == manager
       assert DynamicSupervisor.count_children(connections).active == connection_count
 
@@ -102,6 +104,7 @@ defmodule GravitonMQ.AMQP10.AvailabilityTest do
       5_000
     )
 
+    assert %{status: :ready, amqp10: :ready} = GravitonMQ.health(broker)
     link = attach!(consumer, "orders-again", :receiver, "orders")
     assert {:ok, 1} = operation(Client.request(consumer, 0, link, 1, 1_048_576), consumer)
     assert_receive {:graviton_mq, ^consumer, {:delivery, _, 0, ^link, _, _}}, 2_000

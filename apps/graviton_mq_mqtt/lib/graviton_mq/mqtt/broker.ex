@@ -12,7 +12,7 @@ defmodule GravitonMQ.MQTT.Broker do
   alias GravitonMQ.MQTT.Packet.{Connect, Connack, Publish, Puback, Subscribe, Suback}
   alias GravitonMQ.MQTT.Packet.{Unsubscribe, Unsuback, Pingreq, Pingresp, Disconnect}
   alias GravitonMQ.MQTT.Packet.{Pubrec, Pubrel, Pubcomp}
-  alias GravitonMQ.MQTT.{Topic, TopicAlias}
+  alias GravitonMQ.MQTT.{SendQuota, Topic, TopicAlias}
 
   @defaults %{
     max_connections: 128,
@@ -134,7 +134,9 @@ defmodule GravitonMQ.MQTT.Broker do
           keep_alive: 0,
           peer_maximum: 268_435_460,
           receive_maximum: 65_535,
-          send_quota: state.limits.max_inflight,
+          initial_send_quota: 0,
+          send_quota: 0,
+          sent_inflight: MapSet.new(),
           incoming: %{},
           requests: %{},
           held: [],
@@ -337,14 +339,10 @@ defmodule GravitonMQ.MQTT.Broker do
           | phase: :authenticating,
             peer_maximum: Keyword.get(packet.properties, :maximum_packet_size, 268_435_460),
             receive_maximum: Keyword.get(packet.properties, :receive_maximum, 65_535),
-            send_quota:
-              min(
-                state.limits.max_inflight,
-                Keyword.get(packet.properties, :receive_maximum, 65_535)
-              ),
             keep_alive: packet.keep_alive
         }
 
+        conn = SendQuota.reset(conn, min(state.limits.max_inflight, conn.receive_maximum))
         state = put_conn(state, id, conn)
 
         credentials = %{
@@ -613,6 +611,15 @@ defmodule GravitonMQ.MQTT.Broker do
          {:ok, put_conn(state, id, %{conn | requests: Map.put(conn.requests, packet_id, true)})}
   end
 
+  # MQTT 5 §2.2.1 and MQTT 3.1.1 §2.3.1. The peer can reuse the ID as soon
+  # as it receives the ACK, before the asynchronous writer reports success.
+  # The write receipt owns no part of a subsequent request with that ID.
+  defp send_request_ack(state, id, packet, now) do
+    conn = state.connections[id]
+    state = put_conn(state, id, %{conn | requests: Map.delete(conn.requests, packet.packet_id)})
+    send_packet(state, id, packet, :control, now)
+  end
+
   defp commit_unsubscribe(state, id, packet, now) do
     conn = state.connections[id]
     session = state.sessions[conn.client_id]
@@ -634,11 +641,10 @@ defmodule GravitonMQ.MQTT.Broker do
         else: redistribute(state, conn.client_id, {:unsubscribe, removed}, now)
 
     {state, effects} =
-      send_packet(
+      send_request_ack(
         state,
         id,
         %Unsuback{packet_id: packet.packet_id, reason_codes: codes},
-        {:request_ack, packet.packet_id},
         now
       )
 
@@ -656,10 +662,10 @@ defmodule GravitonMQ.MQTT.Broker do
         | deliveries: Enum.reject(session.deliveries, &(&1.packet_id == packet.packet_id))
       }
 
-      state = put_session(state, conn.client_id, session) |> replenish_quota(id)
+      state = put_session(state, conn.client_id, session) |> replenish_quota(id, packet.packet_id)
       pump_session(state, conn.client_id, now)
     else
-      disconnect(state, id, :unknown_packet_identifier, 0x92, now)
+      disconnect(state, id, :unknown_packet_identifier, 0x82, now)
     end
   end
 
@@ -675,7 +681,10 @@ defmodule GravitonMQ.MQTT.Broker do
         send_packet(state, id, %Pubrel{packet_id: packet.packet_id}, :control, now)
 
       entry when packet.reason_code >= 0x80 ->
-        state = remove_delivery(state, :network, conn.client_id, entry.id) |> replenish_quota(id)
+        state =
+          remove_delivery(state, :network, conn.client_id, entry.id)
+          |> replenish_quota(id, packet.packet_id)
+
         pump_session(state, conn.client_id, now)
 
       entry ->
@@ -698,32 +707,33 @@ defmodule GravitonMQ.MQTT.Broker do
         disconnect(state, id, :unknown_packet_identifier, 0x82, now)
 
       entry ->
-        state = remove_delivery(state, :network, conn.client_id, entry.id) |> replenish_quota(id)
+        state =
+          remove_delivery(state, :network, conn.client_id, entry.id)
+          |> replenish_quota(id, packet.packet_id)
+
         pump_session(state, conn.client_id, now)
     end
   end
 
-  defp replenish_quota(state, id) do
-    conn = state.connections[id]
-
-    put_conn(state, id, %{
-      conn
-      | send_quota: min(conn.send_quota + 1, min(conn.receive_maximum, state.limits.max_inflight))
-    })
+  defp replenish_quota(state, id, packet_id) do
+    put_conn(state, id, SendQuota.acknowledged(state.connections[id], packet_id))
   end
 
   defp incoming_pubrel(state, id, packet, now) do
     conn = state.connections[id]
     session = state.sessions[conn.client_id]
-    code = if Map.has_key?(session.incoming_qos2, packet.packet_id), do: 0, else: 0x92
+    # MQTT-4.3.3-11 requires PUBCOMP even for an unknown release. Only a
+    # session-owned QoS 2 marker entitles it to free a receive slot. A pending
+    # PUBLISH with that ID may still be waiting for authorization.
+    {state, code} =
+      case Map.pop(session.incoming_qos2, packet.packet_id) do
+        {nil, _} ->
+          {state, 0x92}
 
-    state =
-      put_session(state, conn.client_id, %{
-        session
-        | incoming_qos2: Map.delete(session.incoming_qos2, packet.packet_id)
-      })
-
-    state = release_incoming(state, id, packet.packet_id)
+        {true, remaining} ->
+          state = put_session(state, conn.client_id, %{session | incoming_qos2: remaining})
+          {release_incoming(state, id, packet.packet_id), 0}
+      end
 
     send_packet(
       state,
@@ -1391,7 +1401,7 @@ defmodule GravitonMQ.MQTT.Broker do
             cond do
               not fits -> {:cont, {nil, connected, ctx}}
               min(message.qos, sub.options.qos) == 0 -> {:halt, {member, connected, ctx}}
-              conn.send_quota > 0 -> {:halt, {member, connected, ctx}}
+              SendQuota.available?(conn) -> {:halt, {member, connected, ctx}}
               true -> {:cont, {nil, connected || member, ctx}}
             end
         end
@@ -1648,7 +1658,7 @@ defmodule GravitonMQ.MQTT.Broker do
                     {state, more} = pump_session(state, client_id, now)
                     {state, effects ++ more}
 
-                  entry.qos > 0 and conn.send_quota == 0 ->
+                  entry.qos > 0 and not SendQuota.available?(conn) ->
                     {state, []}
 
                   true ->
@@ -1735,11 +1745,6 @@ defmodule GravitonMQ.MQTT.Broker do
             disconnect(state, id, :peer_packet_size, nil, now)
         end
     end
-  end
-
-  defp wrote(state, id, {:request_ack, packet_id}, _now) do
-    conn = state.connections[id]
-    {put_conn(state, id, %{conn | requests: Map.delete(conn.requests, packet_id)}), []}
   end
 
   defp wrote(state, _id, {:delivery, client_id, delivery_id, 0}, now) do
@@ -2457,25 +2462,23 @@ defmodule GravitonMQ.MQTT.Broker do
           state = install_targets(prospective, targets)
 
           {state, effects} =
-            send_packet(
+            send_request_ack(
               state,
               id,
               %Suback{packet_id: op.packet_id, reason_codes: codes},
-              {:request_ack, op.packet_id},
               now
             )
 
           {state, more} = pump_session(state, op.client_id, now)
           {state, effects ++ more}
         else
-          send_packet(
+          send_request_ack(
             state,
             id,
             %Suback{
               packet_id: op.packet_id,
               reason_codes: Enum.map(codes, fn code -> if code < 0x80, do: 0x97, else: code end)
             },
-            {:request_ack, op.packet_id},
             now
           )
         end
@@ -2790,7 +2793,7 @@ defmodule GravitonMQ.MQTT.Broker do
         state = remove_delivery(state, :network, op.recipient, entry.id)
         pump_recipient(state, op, now)
 
-      entry.qos > 0 and conn.send_quota == 0 ->
+      entry.qos > 0 and not SendQuota.available?(conn) ->
         retry_dispatch(state, op, now)
 
       true ->
@@ -2822,8 +2825,7 @@ defmodule GravitonMQ.MQTT.Broker do
             state = put_delivery(state, :network, op.recipient, entry)
             session = state.sessions[op.recipient]
             conn = state.connections[id]
-            quota = if entry.qos > 0, do: conn.send_quota - 1, else: conn.send_quota
-            state = put_conn(state, id, %{conn | send_quota: quota, aliases: aliases})
+            state = put_conn(state, id, SendQuota.sent(%{conn | aliases: aliases}, packet))
 
             state =
               put_session(state, op.recipient, %{

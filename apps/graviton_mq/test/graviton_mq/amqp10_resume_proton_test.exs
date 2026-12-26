@@ -32,6 +32,12 @@ defmodule GravitonMQ.AMQP10.ResumeProtonTest do
     resume_after(ctx, "end")
   end
 
+  test "Proton replaces the Session on the same TCP connection and grants fresh credit",
+       %{broker: broker, port: port} do
+    assert peer([port, "replace"]) == "PASS resumed=1 accepted=1"
+    await_disconnected(broker, 0, 0)
+  end
+
   test "closed Detach with an unsettled transfer preserves the connection and releases the claim",
        %{broker: broker, port: port} do
     assert peer([port, "detach"]) =~ ~r/^[0-9a-f]+$/

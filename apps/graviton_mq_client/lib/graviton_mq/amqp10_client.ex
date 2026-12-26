@@ -164,6 +164,19 @@ defmodule GravitonMQ.AMQP10Client do
   def detach(client, session, link_identity),
     do: command(client, {:session, session, {:detach, link_identity}})
 
+  @doc """
+  End a Session and restore its resumable receivers under a new, unused
+  Session identity on the same Connection. The Session must contain only
+  active resumable receivers and have no outstanding operations.
+
+  The operation reports the old Session's End result. On success, inspect
+  the observer's separate `{:restored, ...}` results for the new Session and
+  its Links, then grant fresh credit. Transfer replay starts at byte zero.
+  A loss during End leaves the replacement identity in reconnect intent.
+  """
+  def replace_session(client, session, replacement),
+    do: GenServer.call(client, {:replace_session, session, replacement})
+
   def end_session(client, session), do: command(client, {:end_session, session})
   def close(client), do: command(client, :close)
   def status(client), do: GenServer.call(client, :status)

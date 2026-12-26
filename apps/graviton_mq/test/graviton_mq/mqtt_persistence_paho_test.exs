@@ -58,6 +58,7 @@ defmodule GravitonMQ.MQTTBroker.PersistencePahoTest do
     end)
   end
 
+  @tag timeout: 65_000
   test "independent Paho resumes subscriptions and exact offline content after BEAM SIGKILL",
        context do
     {vm, pid, port} = vm!(context.path)
@@ -162,7 +163,9 @@ defmodule GravitonMQ.MQTTBroker.PersistencePahoTest do
       end)
 
       {:ok, %{listeners: [%{port: restarted_port}]}} = GravitonMQ.status(instance)
-      File.write!(control, Integer.to_string(restarted_port))
+      # The Python peer waits for file existence. Publish only complete digits.
+      File.write!(control <> ".tmp", Integer.to_string(restarted_port))
+      File.rename!(control <> ".tmp", control)
 
       Mosquitto.eventually!(fn -> Mosquitto.snapshot(peer).exit_status != nil end, fn ->
         Mosquitto.snapshot(peer)
@@ -222,9 +225,18 @@ defmodule GravitonMQ.MQTTBroker.PersistencePahoTest do
         paths ++ [Path.expand("../support/mqtt_persistence_vm.exs", __DIR__), path]
       )
 
-    Mosquitto.eventually!(fn -> Mosquitto.snapshot(vm).output =~ "READY " end, fn ->
-      Mosquitto.snapshot(vm)
-    end)
+    # A fresh BEAM must boot, open its WAL and bind a listener. Give that
+    # step a separate budget without relaxing any message or ACK deadlines.
+    Mosquitto.eventually!(
+      fn ->
+        case Mosquitto.snapshot(vm) do
+          %{exit_status: nil, output: output} -> Regex.match?(~r/READY \d+ \d+\n/, output)
+          %{exit_status: status} -> flunk("broker VM exited during startup with status #{status}")
+        end
+      end,
+      fn -> Mosquitto.snapshot(vm) end,
+      20_000
+    )
 
     [_, pid, port] = Regex.run(~r/READY (\d+) (\d+)/, Mosquitto.snapshot(vm).output)
     {vm, pid, String.to_integer(port)}

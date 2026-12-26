@@ -4,7 +4,7 @@ defmodule GravitonMQ.Client.AMQP10 do
 
   @restore_window 8
 
-  alias GravitonMQ.AMQP10.{Endpoint, Frame}
+  alias GravitonMQ.AMQP10.{Endpoint, Frame, SessionEngine}
   alias GravitonMQ.AMQP10.Codec.{Error, Performative, Stream}
   alias GravitonMQ.AMQP10.Codec.Frame, as: FrameCodec
   alias GravitonMQ.AMQP10.SASL.{Machine, Plain}
@@ -125,6 +125,33 @@ defmodule GravitonMQ.Client.AMQP10 do
   defp call({:settle_delivery, _reference, _outcome}, _from, state),
     do: {:reply, {:error, :invalid_delivery}, state}
 
+  defp call({:replace_session, old, new}, {caller, _tag}, state) do
+    cond do
+      offline?(state) ->
+        {:reply, {:error, :disconnected}, state}
+
+      state.intent.active ->
+        {:reply, {:error, :restoring}, state}
+
+      not is_integer(new) or new not in 0..0xFFFF_FFFF ->
+        {:reply, {:error, :invalid_session_identity}, state}
+
+      Map.has_key?(state.endpoint.session_controls, new) ->
+        {:reply, {:error, :duplicate_session_identity}, state}
+
+      not replaceable?(state, old) ->
+        {:reply, {:error, :replacement_not_admitted}, state}
+
+      true ->
+        operation = %{caller: caller, declare: {:replace_session, old, new}, recovery_id: nil}
+
+        case admit(state, {:end_session, old}, operation) do
+          {:ok, reference, state} -> {:reply, {:ok, reference}, state}
+          {:error, reason, state} -> {:reply, {:error, reason}, state}
+        end
+    end
+  end
+
   defp call({:command, command}, {caller, _tag}, state) do
     cond do
       offline?(state) ->
@@ -168,6 +195,29 @@ defmodule GravitonMQ.Client.AMQP10 do
   end
 
   defp call(_request, _from, state), do: {:reply, {:error, :unsupported_command}, state}
+
+  # Never discard senders, suspended Links, peer-initiated Links, or a
+  # settlement still in progress as a side effect of moving receivers.
+  defp replaceable?(state, sid) do
+    with %{phase: :active} <- state.endpoint.session_controls[sid],
+         %{links: [_ | _] = links, resume: resume} <- state.intent.sessions[sid],
+         session = state.endpoint.connection.sessions_by_identity[sid],
+         true <- map_size(session.operations) == 0,
+         true <- map_size(session.links_by_identity) == length(links) do
+      limit = state.endpoint.peer_max_frame_size
+
+      Enum.with_index(links)
+      |> Enum.all?(fn {{identity, _, status}, handle} ->
+        link = session.links_by_identity[identity]
+
+        status == :live and Map.has_key?(resume, identity) and
+          match?(%{phase: :attached, role: :receiver, peer_initiated?: false}, link) and
+          SessionEngine.resume_fits?(link, resume[identity].tags, handle, limit)
+      end)
+    else
+      _ -> false
+    end
+  end
 
   # A host correlation ID is local only. It cannot become a protocol tag.
   defp publication(state, {:session, sid, {:send, link, raw, options}} = command) do
@@ -227,14 +277,24 @@ defmodule GravitonMQ.Client.AMQP10 do
   defp owner(state), do: state.owner
 
   # A later restoration batch already owns slots in the durable intent.
-  # The live Endpoint cannot see those reservations until it admits the
-  # batch. Keep new declarations out until both views agree.
-  defp restoring_target?(%{store: store, intent: %{active: true}}, {:open_session, _, _})
-       when not is_nil(store),
+  # Session replacement also reserves slots between End and Attach on
+  # memory-only clients. Existing unrelated Links remain usable.
+  defp restoring_target?(%{intent: %{replacement: id}}, {:end_session, id})
+       when not is_nil(id),
        do: true
 
-  defp restoring_target?(%{store: store, intent: %{active: true}}, {:session, _, command})
-       when not is_nil(store) and elem(command, 0) in [:attach, :recover_link],
+  defp restoring_target?(
+         %{store: store, intent: %{active: true, replacement: id}},
+         {:open_session, _, _}
+       )
+       when not is_nil(store) or not is_nil(id),
+       do: true
+
+  defp restoring_target?(
+         %{store: store, intent: %{active: true, replacement: id}},
+         {:session, _, command}
+       )
+       when (not is_nil(store) or not is_nil(id)) and elem(command, 0) in [:attach, :recover_link],
        do: true
 
   # A command on a Session or Link still waiting for restoration (spec §3.4).
@@ -328,6 +388,9 @@ defmodule GravitonMQ.Client.AMQP10 do
     end
   end
 
+  defp prepare(state, _command, %{declare: {:replace_session, old, new}}),
+    do: persist(%{state | intent: Intent.replace_session(state.intent, old, new)})
+
   defp prepare(state, _command, %{recovery_id: id}) when is_binary(id),
     do: persist(%{state | publications: Map.put(state.publications, id, :in_progress)})
 
@@ -344,8 +407,13 @@ defmodule GravitonMQ.Client.AMQP10 do
   end
 
   # An incoming delivery token is {generation, sid, incarnation, n, id}.
-  defp stale_delivery?(state, token) when is_tuple(token) and tuple_size(token) == 5,
-    do: is_integer(elem(token, 0)) and elem(token, 0) != state.endpoint.generation
+  defp stale_delivery?(state, {generation, sid, incarnation, _, _}) when is_integer(generation) do
+    generation != state.endpoint.generation or
+      not match?(
+        %{incarnation: ^incarnation, phase: :active},
+        state.endpoint.connection.sessions_by_identity[sid]
+      )
+  end
 
   defp stale_delivery?(_state, _token), do: false
 
@@ -489,6 +557,12 @@ defmodule GravitonMQ.Client.AMQP10 do
 
   defp transition(state, event) do
     facts = %{generation: state.endpoint.generation, now_ms: now(), event: event}
+
+    facts =
+      if state.intent.active and match?({:frame, _}, event),
+        do: Map.put(facts, :reserved_session_ids, MapSet.new(Map.keys(state.intent.sessions))),
+        else: facts
+
     {endpoint, effects} = Endpoint.step(state.endpoint, facts)
 
     case reserve_link_names(endpoint, state.link_locks) do
@@ -912,7 +986,8 @@ defmodule GravitonMQ.Client.AMQP10 do
           state
       end
 
-    {intent, reports} = Intent.complete(state.intent, key, result, state.config.reconnect_credit)
+    credit = if is_nil(state.intent.replacement), do: state.config.reconnect_credit
+    {intent, reports} = Intent.complete(state.intent, key, result, credit)
     state = persist(%{state | intent: intent})
     Enum.each(reports, fn {key, result} -> notify(state, {:restored, key, result}) end)
     state |> schedule_restore() |> finish_restore()
@@ -932,6 +1007,14 @@ defmodule GravitonMQ.Client.AMQP10 do
 
   defp complete_publication(state, id, result),
     do: %{state | publications: Map.put(state.publications, id, Checkpoint.result(result))}
+
+  defp declare(state, {:replace_session, old, _}, {:ok, old}),
+    do: %{state | intent: Intent.replacement_ready(state.intent)}
+
+  # An operation timeout is inconclusive, even when the Connection is
+  # active. Keep the reservation for a late End or the next Connection.
+  defp declare(state, {:replace_session, _, new}, {:error, {:peer_end, _}}),
+    do: %{state | intent: state.intent |> Intent.stop() |> Intent.drop_session(new)}
 
   defp declare(state, {:session, sid, options}, {:ok, _}) do
     # SessionEngine resolves duplicate options through Map.new/1. Keep
@@ -969,6 +1052,15 @@ defmodule GravitonMQ.Client.AMQP10 do
   defp observe(state, {:session, sid, {kind, identity, _reason}})
        when kind in [:detached, :refused, :suspended],
        do: %{state | intent: Intent.drop_link(state.intent, sid, identity)}
+
+  # After an End timeout there is no operation left to complete. A late
+  # peer End still decides the replacement without replying twice to the host.
+  defp observe(%{intent: %{ending: sid, replacement: new}} = state, {:session_ended, sid, error})
+       when not is_nil(new) do
+    if is_nil(error),
+      do: %{state | intent: Intent.replacement_ready(state.intent)} |> schedule_restore(),
+      else: %{state | intent: state.intent |> Intent.stop() |> Intent.drop_session(new)}
+  end
 
   defp observe(state, {:session_ended, sid, _error}),
     do: %{state | intent: Intent.drop_session(state.intent, sid)}

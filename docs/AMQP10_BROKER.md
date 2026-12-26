@@ -183,7 +183,14 @@ alone cannot authenticate a peer.
 | Volatile, timeout set | Memory or local durable | The Manager can resume it while alive. Owner loss releases its claims. |
 | `durable=2` (unsettled-state) | Local durable and recoverable Links enabled | Queue WAL replay restores the lease, including an empty Source. |
 
-A complete unsettled map can contain 0–16 unique binary tags with null state.
+The client can [replace a receiver Session](AMQP10_CLIENT.md#replacing-a-receiver-session)
+without reconnecting. End parks the old Session's recoverable Sources.
+The replacement Begin and Attach use fresh Session state. Reusing a channel
+number does not preserve credit or delivery IDs. Authorization and the
+original lease deadline still apply. An unfinished Transfer is replayed
+from byte zero only if the receiver reports its tag and the claim survives.
+
+Each complete unsettled map can contain 0–16 unique binary tags with null state.
 The queue releases unmatched local claims and ignores peer-only tags.
 Common claims replay in original claim order, each with its own tag, a new
 delivery ID and `resume=true` on the first Transfer. Grant fresh credit.
@@ -354,15 +361,18 @@ group. Applications must reconcile uncertain outcomes.
 
 While consumers make progress, the Manager defers new publisher credit at
 two ready messages per registered consumer. A durable queue also defers at
-eight grants in flight per consumer. The count spans demand through settlement
-and releases a slot on abort or teardown. The first durable claim request
+four combined ready messages and outstanding grants per consumer, or when
+outstanding grants cover the free message slots in the current status reply.
+The count spans demand through settlement and releases a slot on abort or
+teardown. Later publishers in a wave see grants made earlier in that wave. The first durable claim request
 starts a 500 ms grace period. A successful claim or retirement renews it.
 Empty retries cannot extend it, even if all claim slots are full. A memory
 queue uses 100 ms following retirement.
 
 A deferred publisher becomes eligible for a probe after one second. Under
 sustained pressure a durable queue allows one such grant per 100 ms across
-all publishers, considering older deadlines first. A one-second wait therefore
+all publishers, considering older deadlines first. A monotonic sequence
+at first deferral breaks ties within a millisecond. A one-second wait therefore
 does not guarantee a grant. This prevents a burst when many deadlines expire
 together. Memory queues keep the per-publisher fallback. Normal grants resume
 when pressure eases, progress expires or the last consumer leaves. Existing

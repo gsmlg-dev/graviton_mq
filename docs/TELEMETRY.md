@@ -14,6 +14,7 @@ client IDs, topics, reason strings, payloads or raw exception details.
 
 | Event suffix | Measurements | Metadata |
 | --- | --- | --- |
+| `[:health]` | duration | status, mqtt, amqp10 |
 | `[:mqtt, :transition]` | duration, count, connections, sessions, prepared, writes | operation, storage, status |
 | `[:mqtt, :status]` | connections, sessions, retained, pending_deliveries, prepared | empty |
 | `[:amqp10, :transition]` | duration, count | operation, phase |
@@ -23,8 +24,23 @@ client IDs, topics, reason strings, payloads or raw exception details.
 | `[:mqtt, :client]` and `[:amqp10, :client]` | count | event |
 | `[:wal, :append]`, `[:wal, :sync]`, `[:wal, :compact]` | duration, bytes, records, requests | mode, status |
 
+`GravitonMQ.health(instance, timeout_ms)` probes both local status paths in
+parallel. The default shared budget is 1,000 ms. Callers may choose 1–60,000
+ms. An owner or listener failure can end the probe earlier. The emitted
+metadata is exactly the returned map. `status` is `:disabled` when neither
+protocol is enabled, `:ready` when every enabled protocol reports ready,
+and `:degraded` otherwise. Each protocol reports one of `:ready`, `:disabled`,
+`:timeout`, `:storage_error` or `:unavailable`. For AMQP, failed queue storage
+takes precedence over fenced queues and unresponsive queues if status
+returns before the budget. Expiry stops only probe tasks. This samples
+local owners, configured listeners and AMQP queues. Remote reachability,
+client authentication and a future disk write require separate checks.
+The budget excludes the caller's synchronous health telemetry handlers.
+A probe also emits the existing MQTT status event when enabled.
+
 MQTT transition timing includes persistence and effect dispatch. A grouped
-authorization result carries the number of decisions. Individual publication
+authorization result carries the number of decisions. A subscriber ACK group
+uses `:control` with the number of packets in the group. Individual publication
 events are classified by incoming QoS. Storage is `:memory` or `:durable`.
 Status here reports the owner's storage health. For an application decision,
 use the operation result or protocol acknowledgement. The status event is

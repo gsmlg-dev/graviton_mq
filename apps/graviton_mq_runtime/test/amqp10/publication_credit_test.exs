@@ -4,12 +4,12 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCreditTest do
 
   @busy %{
     config: %{profile: :local_durable},
-    publications: %{q: 8},
+    publications: %{q: 4},
     consumer_progress: %{q: 500},
     next_grant: %{}
   }
   @due %{queue: :q, credit_due: 0}
-  @queue %{consumers: 1, ready: 0}
+  @queue %{consumers: 1, ready: 0, free_messages: 100}
 
   test "empty claim retries cannot hold up producers without actual progress" do
     state = %{@busy | consumer_progress: %{}}
@@ -45,12 +45,12 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCreditTest do
     assert :defer = PublicationCredit.decide(state, @due, @queue, 99)
     assert {:probe, 200} = PublicationCredit.decide(state, @due, @queue, 100)
     assert :grant = PublicationCredit.decide(state, @due, @queue, 500)
-    assert :grant = PublicationCredit.decide(state, @due, %{consumers: 0, ready: 100}, 1)
+    assert :grant = PublicationCredit.decide(state, @due, %{@queue | consumers: 0, ready: 100}, 1)
   end
 
   test "available slots need a low backlog, idle and memory queues keep their existing fallback" do
     waiting = %{@due | credit_due: nil}
-    state = put_in(@busy.publications.q, 7)
+    state = put_in(@busy.publications.q, 3)
     assert :grant = PublicationCredit.decide(state, waiting, @queue, 0)
     assert :defer = PublicationCredit.decide(state, waiting, %{@queue | ready: 2}, 0)
     assert :grant = PublicationCredit.decide(@busy, waiting, %{@queue | consumers: 2}, 0)
@@ -65,5 +65,33 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCreditTest do
 
     assert :grant =
              PublicationCredit.decide(%{@busy | consumer_progress: %{}}, waiting, @queue, -1)
+  end
+
+  test "a status wave shares its remaining slots across ready messages and in-flight grants" do
+    waiting = %{@due | credit_due: nil}
+
+    for {ready, free, expected} <- [{0, 100, 4}, {1, 100, 3}, {1, 2, 2}, {0, 1, 1}, {2, 100, 0}] do
+      queue = %{@queue | ready: ready, free_messages: free}
+
+      state =
+        Enum.reduce(1..64, put_in(@busy.publications.q, 0), fn _, state ->
+          case PublicationCredit.decide(state, waiting, queue, 0) do
+            :grant -> update_in(state.publications.q, &(&1 + 1))
+            :defer -> state
+          end
+        end)
+
+      assert state.publications.q == expected
+    end
+  end
+
+  test "equal deadlines preserve first deferral order before newcomers" do
+    a = %{credit_due: -1, credit_order: -2}
+    b = %{credit_due: -1, credit_order: -1}
+    c = %{credit_due: 0, credit_order: 1}
+    newcomer = %{credit_due: nil, credit_order: nil}
+
+    assert [^a, ^b, ^c, ^newcomer, nil] =
+             Enum.sort_by([newcomer, c, b, nil, a], &PublicationCredit.priority/1)
   end
 end

@@ -6,6 +6,7 @@ defmodule GravitonMQ.MQTT.ClientQoS2Test do
     Connect,
     Connack,
     Publish,
+    Puback,
     Pubrec,
     Pubrel,
     Pubcomp,
@@ -105,6 +106,56 @@ defmodule GravitonMQ.MQTT.ClientQoS2Test do
     assert {_, [{:send, %Publish{packet_id: 2}, _}]} = publish(state, :two)
   end
 
+  test "an old PUBCOMP credits quota without opening a second current PUBLISH slot" do
+    for reason <- [0, 0x92] do
+      {state, _} = publish(online(), :first)
+      {state, _} = packet(state, %Pubrec{packet_id: 1})
+      {state, effects} = resume(state, receive_maximum: 1)
+      assert [{:notify, {:connected, _}}, {:send, %Pubrel{packet_id: 1}, _}] = effects
+      {state, [{:send, %Publish{packet_id: 2}, _}]} = publish(state, :second)
+
+      {state, [{:notify, {:operation, :first, _}}]} =
+        packet(state, %Pubcomp{packet_id: 1, reason_code: reason})
+
+      assert state.send_quota == 1
+
+      {^state, [{:notify, {:operation, :third, {:error, :inflight_full}}}]} =
+        publish(state, :third)
+
+      {state, [{:send, %Pubrel{packet_id: 2}, _}]} = packet(state, %Pubrec{packet_id: 2})
+
+      {^state, [{:notify, {:operation, :third, {:error, :inflight_full}}}]} =
+        publish(state, :third)
+
+      {state, _} = packet(state, %Pubcomp{packet_id: 2})
+      assert {_, [{:send, %Publish{packet_id: 3}, _}]} = publish(state, :third)
+    end
+  end
+
+  test "a resumed PUBREL completion cannot unblock a queued DUP ahead of its matching PUBACK" do
+    {state, _} = publish(online(), :first)
+    {state, _} = packet(state, %Pubrec{packet_id: 1})
+    qos1 = %Publish{topic: "a", payload: "second", qos: 1}
+    {state, _} = Client.transition(state, {:publish, :second, qos1, 11})
+    {state, _} = publish(state, :third)
+    {state, effects} = resume(state, receive_maximum: 1)
+
+    assert [
+             {:notify, {:connected, _}},
+             {:send, %Pubrel{packet_id: 1}, _},
+             {:send, %Publish{packet_id: 2, dup: true}, _}
+           ] = effects
+
+    {state, [{:notify, {:operation, :first, _}}]} = packet(state, %Pubcomp{packet_id: 1})
+    assert state.send_quota == 1
+
+    {state, [{:notify, {:operation, :second, _}}, {:send, %Publish{packet_id: 3, dup: true}, _}]} =
+      packet(state, %Puback{packet_id: 2})
+
+    {state, _} = packet(state, %Pubrec{packet_id: 3, reason_code: 0x97})
+    assert {_, [{:send, %Publish{packet_id: 4}, _}]} = publish(state, :fourth)
+  end
+
   test "inbound manual ownership ACK emits PUBREC and duplicate PUBLISH cannot redeliver" do
     state = online()
     {state, _} = Client.transition(state, {:demand, 2, 2})
@@ -123,6 +174,38 @@ defmodule GravitonMQ.MQTT.ClientQoS2Test do
     assert unknown == struct!(Pubcomp, packet_id: 9, reason_code: 0x92)
     assert {_, [{:notify, {:delivery, next, ^incoming}}]} = packet(state, incoming)
     assert next != id
+  end
+
+  test "PUBCOMP frees receive credit even if the peer uses a different ID before the receipt" do
+    for max_deliveries <- [1, 2] do
+      state = online([], max_deliveries: max_deliveries, connect_properties: [receive_maximum: 1])
+      first = %Publish{topic: "a", payload: "1", qos: 2, packet_id: 9}
+      second = %{first | packet_id: 10, payload: "2", qos: 1}
+      {state, _} = Client.transition(state, {:demand, 1, 2})
+      {state, [{:notify, {:delivery, id, _}}]} = packet(state, first)
+      {state, [{:send, %Pubrec{}, _}]} = Client.transition(state, {:ack, id, 11})
+      {_, effects} = packet(state, second, 12)
+      assert {:close, :receive_maximum_exceeded} in effects
+
+      {state, [{:send, %Pubcomp{}, token}]} = packet(state, %Pubrel{packet_id: 9}, 13)
+      {state, []} = Client.transition(state, {:demand, 1, 14})
+      {state, [{:notify, {:delivery, next, ^second}}]} = packet(state, second, 15)
+      {state, []} = Client.transition(state, {:sent, 1, token, :ok, 16})
+      assert state.received_inflight == MapSet.new([next])
+      {_, effects} = packet(state, %{first | packet_id: 11}, 17)
+      assert {:close, :receive_maximum_exceeded} in effects
+    end
+  end
+
+  test "a lost PUBCOMP receipt cannot fill a resumed client's only delivery slot forever" do
+    {state, _} = Client.transition(online([], max_deliveries: 1), {:demand, 1, 2})
+    first = %Publish{topic: "a", payload: "1", qos: 2, packet_id: 9}
+    {state, [{:notify, {:delivery, id, _}}]} = packet(state, first)
+    {state, _} = Client.transition(state, {:ack, id, 11})
+    {state, [{:send, %Pubcomp{}, _}]} = packet(state, %Pubrel{packet_id: 9}, 12)
+    {state, _} = resume(state)
+    {state, _} = Client.transition(state, {:demand, 1, 24})
+    {_, [{:notify, {:delivery, _, _}}]} = packet(state, %{first | packet_id: 10}, 25)
   end
 
   test "identifier reuse is fenced against a late PUBCOMP write receipt" do

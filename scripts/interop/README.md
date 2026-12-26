@@ -56,9 +56,13 @@ The wrapper records early broker exits separately from cleanup. A missing
 summary, nonzero exit or failed cleanup invalidates a run.
 
 CI runs the five-minute memory profile and a separate durable job. The
-durable interval is 20 minutes on main and 60 seconds for tags and pull
-requests. For a 24-hour run on target hardware, pass `--duration 86400`
-and budget disk space for one JSON sample per second.
+durable interval is one hour on source release commits, 20 minutes for
+other main pushes and 60 seconds for tags and pull requests. The local
+health probe must report both protocols ready at drain and after durable
+reopen. To qualify a target disk, use separate, empty directories on that
+disk with `--duration 3600` and `--duration 86400`. Keep a sample per second,
+record the filesystem and mount options, and retain both wrapper exit codes.
+Run destructive power-loss tests only on a disposable, isolated fixture.
 
 Omitting the command from `run.py` performs the startup probe. It validates
 the real AMQP header over TCP and verified TLS, restricts peer listeners to loopback, chooses temporary

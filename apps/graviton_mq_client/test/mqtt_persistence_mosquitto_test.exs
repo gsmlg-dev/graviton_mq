@@ -455,9 +455,21 @@ defmodule GravitonMQ.MQTTClient.PersistenceMosquittoTest do
 
     vm = beam!(script)
 
-    Peer.eventually!(fn -> Peer.snapshot(vm).output =~ "IDENTITY=" end, fn ->
-      Peer.snapshot(vm)
-    end)
+    # Include independent VM startup in this wait. Keep the handshake and
+    # protocol timeouts inside the child unchanged.
+    Peer.eventually!(
+      fn ->
+        case Peer.snapshot(vm) do
+          %{exit_status: nil, output: output} ->
+            Regex.match?(~r/IDENTITY=[0-9A-F]+:\d+\n/, output)
+
+          %{exit_status: status} ->
+            flunk("client VM exited during startup with status #{status}")
+        end
+      end,
+      fn -> Peer.snapshot(vm) end,
+      20_000
+    )
 
     output = Peer.snapshot(vm).output
     [_, os_pid] = Regex.run(~r/OS_PID=(\d+)/, output)

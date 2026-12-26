@@ -144,10 +144,20 @@ An old write receipt cannot retire that new delivery. Use an application key
 for deduplication. This applies to MQTT 5 and 3.1.1. For MQTT 5, changes to
 remaining expiry and interleaving of property types are allowed. Repeated
 User Properties retain their order. Pending deliveries are bounded by the
-client configuration. It advertises Receive Maximum and its
+client configuration. MQTT 5 advertises Receive Maximum and
 `:topic_alias_maximum` (default 0).
-Inbound QoS2 sends PUBREC only after host ACK and retains protocol ownership
-until PUBREL/PUBCOMP, suppressing duplicate local delivery. Inbound aliases
+
+For inbound QoS 2 the host ACK permits PUBREC. A matching PUBREL retires
+the delivery, packet ID and receive slot before the client issues PUBCOMP.
+A durable client commits that transition before the socket write. A peer
+that received PUBCOMP can use the slot immediately with any free ID, even
+if the local write receipt was lost. If the peer missed PUBCOMP, replaying
+PUBREL completes the handshake without a second delivery. MQTT 5 replies
+with PUBCOMP 0x92 for the retired ID. MQTT 3.1.1 sends only the ID.
+See [MQTT 5 §§4.3.3 and 4.9](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html)
+and [MQTT 3.1.1 §4.3.3](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html).
+
+Inbound aliases
 above the advertised maximum terminate with 0x94 and unknown aliases with 0x82;
 deliveries carry the resolved topic without the `topic_alias` property. Maximum
 Packet Size limits the wire packet only: a resolved aliased publication may
@@ -183,9 +193,15 @@ expiry interval to change. Later duplicate PUBLISH packets repeat PUBREC
 without another host delivery. PUBREL proceeds directly to PUBCOMP.
 For outbound QoS2,
 after positive PUBREC the client resumes PUBREL with that ID, without replaying
-PUBLISH. Send/receive quotas reset at each connection; PUBREC does not free
-PUBLISH quota, while PUBCOMP or negative PUBREC does. Retries
-respect newly negotiated limits. If the remote session was lost, pending
+PUBLISH. Send and receive quotas reset on each connection. Under MQTT 5
+§4.9 each PUBCOMP restores numeric quota up to the initial limit, including
+a reply to a resumed PUBREL. The client also tracks IDs of QoS 1/2 PUBLISH
+packets sent on this connection (§3.3.4, MQTT-3.3.4-7). With Receive Maximum
+1, PUBCOMP for an old ID cannot unlock another new or DUP PUBLISH while a
+different current ID awaits PUBACK, PUBCOMP or negative PUBREC. PUBREL can
+still proceed. These IDs are connection-local and never enter the checkpoint.
+
+If the remote session was lost, pending
 possibly sent operations become unknown and the observer receives
 `{:subscriptions_lost, grants}`; the host must explicitly resubscribe and
 observe new SUBACKs. No periodic publication retry occurs on a healthy socket.
@@ -260,11 +276,18 @@ Acknowledge the new reference only for QoS 0/1 at `nil` or QoS 2 at
 `:await_host`. For QoS 1 and 2, `:ack_pending` means the host decision is
 already durable and the client is waiting for the matching PUBLISH or an
 earlier host ACK before sending PUBACK or PUBREC. It is derived from the
-existing checkpoint fields. Older QoS 1 checkpoints marked `ack_sent` are
-retired on restore because that identifier may already be in use again. Do not process
-the payload again or acknowledge it at `:ack_pending`, `:await_pubrel` or
-`:completing`. Another crash can repeat an outbox event. Deduplicate
-recovery events by stable identity.
+existing checkpoint fields. Do not process the payload again or acknowledge
+it at `:ack_pending` or `:await_pubrel`. Another crash can repeat an outbox
+event. Deduplicate recovery events by stable identity.
+
+Checkpoint version 1 remains compatible. After validation, restore retires
+old QoS 1 entries marked `ack_sent` and old QoS 2 entries at `:completing`.
+Both may have reached the peer. QoS 2 entries at `:await_pubrel` still own
+their IDs even though they also have `ack_sent` set. The
+[checkpoint tests](../apps/graviton_mq_client/test/mqtt_checkpoint_test.exs)
+exercise these states together. The
+[fault tests](../apps/graviton_mq_client/test/mqtt_persistence_fault_test.exs)
+kill the client after directory sync and before PUBCOMP on both wire versions.
 
 A terminal unknown host result does not retire MQTT protocol responsibility.
 Unacknowledged QoS1/2 PUBLISH/PUBREL and their Packet Identifiers remain saved

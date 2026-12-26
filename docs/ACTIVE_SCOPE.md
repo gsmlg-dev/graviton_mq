@@ -1,10 +1,13 @@
 # Active implementation scope
 
-## Single-node releases — 2026-12-26
+## Single-node releases — 2026-12-27
 
 Each completed stage is committed and released on GitHub. [0.5.0](releases/0.5.0.md)
 covers Phase 4 client recovery and admission control. [0.5.1](releases/0.5.1.md) covers
-Phase 5 local durability, upgrades and sustained load. Clustering, Raft and Concord are
+Phase 5 local durability, upgrades and sustained load. [0.6.0](releases/0.6.0.md)
+covers Phase 6 MQTT acknowledgement recovery and batching, AMQP receiver
+Session replacement, publication pressure and local health probes.
+Clustering, Raft and Concord are
 outside these stages. This supersedes earlier commit and release holds.
 Hex publication and deployment remain separate decisions.
 

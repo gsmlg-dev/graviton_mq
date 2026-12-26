@@ -61,6 +61,7 @@ defmodule GravitonMQ.Interop.Soak do
 
         duration = now() - started
         final = broker_status(broker, config.address)
+        %{status: :ready, mqtt: :ready, amqp10: :ready} = GravitonMQ.health(broker)
         wal = wal_counts(counters)
         reopened = verify_stores(broker, config, wal)
 
@@ -215,6 +216,7 @@ defmodule GravitonMQ.Interop.Soak do
     Process.put(:soak_broker, fresh)
     eventually(fn -> drained?(fresh, config.address) end, now() + 5_000)
     status = broker_status(fresh, config.address)
+    %{status: :ready, mqtt: :ready, amqp10: :ready} = GravitonMQ.health(fresh)
     true = status.mqtt.sessions == 1
     status
   end

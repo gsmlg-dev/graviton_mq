@@ -6,7 +6,7 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
   alias GravitonMQ.MQTT.Broker, as: Machine
   @group_limit 16
   alias GravitonMQ.MQTT.Codec.Packet
-  alias GravitonMQ.MQTT.Packet.Publish
+  alias GravitonMQ.MQTT.Packet.{Puback, Pubcomp, Publish}
   alias GravitonMQ.Runtime.MQTT.{Auth, Persistence, Writer}
 
   def start_link(configuration), do: GenServer.start_link(__MODULE__, configuration)
@@ -269,16 +269,30 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
   @impl true
   def handle_cast({:ack, id, generation, packet, encoded}, state) do
     protect(fn ->
-      {:reply, _result, state} =
-        call({:packet, id, generation, packet, encoded}, nil, flush_group(state))
+      state = flush_unless(state, :packet)
 
-      {:noreply, state}
+      # Only small, terminal subscriber acknowledgements are eligible.
+      # PUBREC may trigger PUBREL and is always a separate barrier.
+      with %type{} when type in [Puback, Pubcomp] <- packet,
+           true <- byte_size(encoded) <= 256 and state.persistence != nil,
+           %{generation: ^generation, closing: nil, version: version} <- state.connections[id],
+           true <- version in state.config.versions,
+           %{generation: ^generation, phase: :connected} <- state.machine.connections[id] do
+        packet = GravitonMQ.MQTT.Legacy.incoming(packet)
+        enqueue(state, {:packet, id, generation, packet, encoded, now()})
+      else
+        _ ->
+          {:reply, _result, state} =
+            call({:packet, id, generation, packet, encoded}, nil, flush_group(state))
+
+          {:noreply, state}
+      end
     end)
   end
 
   @impl true
   def handle_info({:auth_result, _, _, _, _} = message, state),
-    do: protect(fn -> info(message, state) end)
+    do: protect(fn -> info(message, flush_unless(state, :auth_result)) end)
 
   def handle_info(message, state), do: protect(fn -> info(message, flush_group(state)) end)
 
@@ -401,9 +415,7 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
 
     if state.persistence != nil and is_nil(state.storage_failure) and
          match?(%{kind: :publication}, state.machine.operations[id]) do
-      if state.group == [], do: send(self(), :flush_publications)
-      state = %{state | group: [event | state.group]}
-      {:noreply, if(length(state.group) == @group_limit, do: flush_group(state), else: state)}
+      enqueue(state, event)
     else
       {:noreply, step(flush_group(state), event)}
     end
@@ -448,10 +460,21 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
     next
   end
 
-  # Coalesce only adjacent publication decisions, never selectively receive
-  # past connection loss, clocks, calls or supervisor messages. A marker at
-  # the mailbox tail bounds the wait even under light load. Interpret no
-  # effects until a single synchronized snapshot covers the whole group.
+  # Keep publication decisions and subscriber acknowledgements in separate
+  # groups. Never receive past a call, a timer or connection loss. A marker
+  # at the mailbox tail bounds the wait even under light load.
+  defp flush_unless(%{group: [event | _]} = state, kind) when elem(event, 0) != kind,
+    do: flush_group(state)
+
+  defp flush_unless(state, _kind), do: state
+
+  defp enqueue(state, event) do
+    if state.group == [], do: send(self(), :flush_group)
+    state = %{state | group: [event | state.group]}
+    {:noreply, if(length(state.group) == @group_limit, do: flush_group(state), else: state)}
+  end
+
+  # Interpret no effects until one synchronized snapshot covers the group.
   defp flush_group(%{group: []} = state), do: state
 
   defp flush_group(state) do

@@ -181,3 +181,22 @@ chunk envelope. Older readers cannot resume these histories. The queue
 budgets for both interrupted ownership and eventual release. See
 [durable Source qualification](../qualification/2026-12-26-durable.md)
 for replay, upgrade and failure evidence.
+
+## Amendment — 2026-12-27 — MQTT snapshot writes
+
+The single MQTT owner seeds its usage counters from the verified WAL on open.
+It measures new framed snapshots with the WAL codec and advances the counters
+only after successful synchronization. At the projected compaction threshold
+or hard-cap overflow, install the full snapshot as the base of the next
+generation in one operation. The old file remains authoritative until the
+atomic checkpoint switch. The on-disk encoding and the directory sync
+requirement are unchanged. Commit positions are opaque and monotone.
+Applications must not infer a delivery count from their differences.
+
+The owner may coalesce adjacent asynchronous subscriber PUBACK and PUBCOMP
+packets, each at most 256 bytes, into a separate FIFO group of up to 16.
+Switching between publication decisions and terminal ACKs forces a flush.
+PUBREC, calls, timers and disconnects remain barriers. A failed or uncertain
+write fences the owner and closes affected connections before more sends.
+Reopening after a lost sync result may reveal a committed group. No
+successful dispatch is inferred from that uncertain result.

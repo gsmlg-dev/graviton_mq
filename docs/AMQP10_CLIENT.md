@@ -197,9 +197,10 @@ host, credential, address or payload.
   Endpoint is already closing (after an idle or Open timeout or a protocol
   error) is accepted, is final and completes with `{:ok, :closed}` once the
   transport is released; the owner does not reconnect (`0312b11`).
-- Delivery references carry their generation. `settle/3` with a reference
-  from an earlier Connection returns `{:error, :stale_delivery}` immediately
-  and writes nothing.
+- Delivery references carry the Connection generation and Session incarnation.
+  `settle/3` with a reference from an earlier Connection or ended Session
+  returns `{:error, :stale_delivery}` and writes nothing, even if the host
+  reuses a Session ID.
 
 ### Same-Session Link reattachment
 
@@ -225,7 +226,9 @@ through an ordinary Attach.
 
 ### Receiver Link recovery
 
-Use a stable and unique client `container_id` with reconnect enabled. Set
+Use a stable and unique client `container_id`. Enable reconnect to recover
+from transport loss. Same-Connection Session replacement also works with
+automatic reconnect disabled. Set
 `resume_timeout` on a receiving `attach/5` to 1–300 seconds. The broker
 must enable [recoverable Links](AMQP10_BROKER.md#recoverable-links).
 The Source requests `link-detach` expiry. Add `durable_terminus: true`
@@ -241,7 +244,10 @@ By default the client keeps copied tags and broker identity only in memory.
 A changed container produces `{:error, :remote_container_changed}`
 before tags leave the client. A reconnect Attach includes a complete map of
 binary tags with null state, including an explicit empty map when applicable.
-Only common tags resume. Each needs new credit. A full replay has
+Each side may report up to 16 tags. The receiver forgets local-only tags
+and ignores sender-only tags without granting them replay. Absence from the
+map does not prove acceptance. Only common tags resume. Each needs new
+credit. A full replay has
 `metadata.resumed == true`, its original `metadata.delivery_tag` and a fresh
 settlement reference. Settle each independently using `settle/3`. Old
 references are invalid. No implicit retry occurs for interrupted publications.
@@ -251,6 +257,45 @@ revoked permission or changed principal can require a new declaration.
 The broker's durable lease alone cannot restore a dead client process.
 Nonzero replay offsets, incomplete maps and sender-initiated recovery remain
 outside this profile.
+
+### Replacing a receiver Session
+
+Use `replace_session(client, old_id, new_id)` to move all receivers of one
+Session to a fresh Session on the same Connection. The old Session must
+have at least one Link. Every Link must be an attached, locally declared
+receiver with `resume_timeout`. Outstanding operations must finish first.
+Unsettled deliveries, unfinished incoming messages and unused credit are
+allowed. The new ID must be an unused unsigned 32-bit integer.
+
+1. The client checks that each complete unsettled map fits the peer's
+   negotiated frame size. An ineligible Session or oversized Attach returns
+   `{:error, :replacement_not_admitted}` before End. Invalid or occupied IDs
+   return `:invalid_session_identity` or `:duplicate_session_identity`.
+2. On admission the client replaces the saved declaration, synchronizing
+   it before sending End if persistence is enabled. Wait for
+   `{:operation, ref, {:ok, old_id}}`. This confirms the End exchange only.
+   The client keeps the Connection and other Sessions open. The new Session
+   reuses the old Session's options and capacity, including at `max_sessions: 1`.
+3. Check the observer's `{:restored, {:session, new_id}, result}` and
+   `{:restored, {:link, new_id, identity}, result}` events, then
+   `{:restore_complete, counts}`. The counts cover just this replacement.
+   During replacement, new Sessions, new attachments and another replacement
+   return `{:error, :restoring}`. Each recovered receiver requires fresh
+   `request/5`, even with `reconnect_credit` configured.
+4. For a partial Transfer the receiver keeps only its tag and discards
+   buffered bytes. A shared tag restarts at byte zero. Only the complete
+   message reaches the observer. Settle with its new reference.
+
+An End operation timeout reports `{:unknown, :timeout}` once. The client keeps
+the new identity reserved until the peer answers or the connection closes.
+A late successful End starts restoration. A peer End error cancels the
+replacement. The original Session close deadline still applies. A failed Begin or
+Attach drops the failed declarations and reports the failures. The previous
+Session is never reinstated. Transport loss during End can report an unknown
+operation result. In this case regular reconnect or checkpoint restart uses
+the new ID and restores all saved Sessions. Expired or refused Links can
+require explicit reattachment. Ordinary `end_session/2` continues to forget
+the Session and its Links.
 
 ### Client process restart
 

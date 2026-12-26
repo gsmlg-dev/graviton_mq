@@ -54,4 +54,20 @@ defmodule GravitonMQ do
 
   @doc "Returns the explicitly enabled AMQP broker's bounded status and responsibility profile."
   def amqp10_status(instance), do: GravitonMQ.Runtime.AMQP10.status(instance)
+
+  @typedoc "Health of one protocol as observed by the local broker probe."
+  @type protocol_health :: :ready | :disabled | :unavailable | :storage_error | :timeout
+
+  @doc """
+  Checks both local broker status paths concurrently with a shared millisecond
+  budget (1 to 60,000). Returns only bounded categories. At least one protocol
+  must be enabled and all enabled protocols ready for overall `:ready`.
+  This does not test remote connectivity or attempt a write.
+  """
+  @spec health(Supervisor.supervisor(), 1..60_000) :: %{
+          status: :ready | :degraded | :disabled,
+          mqtt: protocol_health(),
+          amqp10: protocol_health()
+        }
+  def health(instance, timeout \\ 1_000), do: GravitonMQ.Runtime.Health.check(instance, timeout)
 end

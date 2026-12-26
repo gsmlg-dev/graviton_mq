@@ -72,9 +72,18 @@ defmodule GravitonMQ.Runtime.MQTT do
   defp listeners(mqtt) do
     try do
       case List.keyfind(Supervisor.which_children(mqtt), :listeners, 0) do
-        nil -> {:ok, []}
-        {:listeners, pid, _, _} when is_pid(pid) -> {:ok, Supervisor.which_children(pid)}
-        _restarting -> {:error, :not_running}
+        nil ->
+          {:ok, []}
+
+        {:listeners, pid, _, _} when is_pid(pid) ->
+          children = Supervisor.which_children(pid)
+
+          if Enum.all?(children, fn {_, child, _, _} -> is_pid(child) end),
+            do: {:ok, children},
+            else: {:error, :not_running}
+
+        _restarting ->
+          {:error, :not_running}
       end
     catch
       :exit, _reason -> {:error, :not_running}

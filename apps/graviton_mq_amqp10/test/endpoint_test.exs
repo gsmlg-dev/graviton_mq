@@ -223,6 +223,21 @@ defmodule GravitonMQ.AMQP10.EndpointTest do
     assert state.session_controls == %{}
   end
 
+  test "an End operation timeout neither sends a second End nor extends session close" do
+    {state, _} = connected(operation_timeout_ms: 300, close_timeout_ms: 2_000)
+    state = active_session(state)
+    {state, _} = step(state, {:command, :end1, {:end_session, 10}})
+    deadline = state.deadlines[{:session_close, 10}]
+    {token, due} = state.deadlines[{:operation, :end1}]
+    {state, effects} = step(state, {:timeout, {:operation, :end1}, token}, due)
+    assert effects == [{:operation, :end1, {:unknown, :timeout}}]
+    assert state.deadlines[{:session_close, 10}] == deadline
+    {state, effects} = step(state, {:frame, frame(%End{}, 19)}, due)
+    assert {:event, {:session_ended, 10, nil}} in effects
+    refute Enum.any?(effects, &match?({:operation, :end1, _}, &1))
+    assert state.session_controls == %{}
+  end
+
   test "session limit rejects admission without adding pending operations" do
     {state, _} = connected(max_sessions: 1)
     {state, _} = step(state, {:command, :a, {:open_session, 1, []}})

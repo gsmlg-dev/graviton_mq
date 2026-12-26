@@ -74,7 +74,7 @@ defmodule GravitonMQ.MQTT.DoubleRestartTest do
 
     if cut == :pubcomp do
       %Pubcomp{packet_id: ^id, reason_code: 0} = forward(pair.rx, pair.tx, false)
-      # Fence the successful write receipt, which retires the incoming marker.
+      # Verify that retirement preceded PUBCOMP even if its receipt arrives late.
       if sender == :broker, do: host(pair.client, "EMPTY prior")
     end
 

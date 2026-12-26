@@ -92,49 +92,53 @@ defmodule GravitonMQ.AMQP10.RuntimeBoundariesTest do
     assert %{ready: 6, inflight: 0} = queue_status(instance)
   end
 
-  @tag :tmp_dir
-  test "durable publisher credits share a window and release slots on detach", %{tmp_dir: root} do
-    instance =
-      broker!(
-        max_pump_actions: 1,
-        endpoint_options: [max_frame_size: 512, session_options: [max_message_bytes: 16_384]],
-        persistence: [directory: Path.join(root, "queue"), stream_id: "credit-window"]
-      )
+  for n <- [1, 2] do
+    @tag :tmp_dir
+    test "durable publisher window for #{n} consumer(s) releases slots on detach", %{
+      tmp_dir: root
+    } do
+      instance =
+        broker!(
+          max_pump_actions: 1,
+          endpoint_options: [max_frame_size: 512, session_options: [max_message_bytes: 16_384]],
+          persistence: [directory: Path.join(root, "queue"), stream_id: "credit-window"]
+        )
 
-    {queue, manager} = owners(instance)
-    client = client!(instance)
-    attach!(client, "consumer", :receiver)
-    senders = for i <- 1..8, do: attach!(client, "publisher-#{i}", :sender)
+      {queue, manager} = owners(instance)
+      client = client!(instance)
+      for i <- 1..unquote(n), do: attach!(client, "consumer-#{i}", :receiver)
+      senders = for i <- 1..unquote(n * 4), do: attach!(client, "publisher-#{i}", :sender)
 
-    credited = fn link ->
-      endpoint = :sys.get_state(client).endpoint
-      GravitonMQ.AMQP10.Endpoint.send_capacity(endpoint, 0, link).messages > 0
+      credited = fn link ->
+        endpoint = :sys.get_state(client).endpoint
+        GravitonMQ.AMQP10.Endpoint.send_capacity(endpoint, 0, link).messages > 0
+      end
+
+      eventually!(fn -> Enum.all?(senders, credited) end)
+
+      # Pin the progress deadline so the test observes the credit window
+      # independently of filesystem sync and the durable idle fallback.
+      :sys.replace_state(manager, fn shell ->
+        data = :ets.lookup_element(shell.table, :state, 2)
+
+        progress =
+          Map.put(data.consumer_progress, queue, System.monotonic_time(:millisecond) + 10_000)
+
+        :ets.insert(shell.table, {:state, %{data | consumer_progress: progress}})
+        shell
+      end)
+
+      extra = attach!(client, "waiting", :sender)
+      assert {:ok, publish} = Client.send_message(client, 0, extra, message("one"))
+      refute_receive {:graviton_mq, ^client, {:operation, ^publish, _}}, 100
+      assert {:ok, _} = operation(Client.detach(client, 0, hd(senders)), client)
+
+      assert_receive {:graviton_mq, ^client, {:operation, ^publish, {:ok, %Outcome.Accepted{}}}},
+                     700
+
+      eventually!(fn -> credited.(extra) end)
+      assert %{messages: 1} = Queue.status(queue)
     end
-
-    eventually!(fn -> Enum.all?(senders, credited) end)
-
-    # Pin the progress deadline so the test observes the credit window
-    # independently of filesystem sync and the durable idle fallback.
-    :sys.replace_state(manager, fn shell ->
-      data = :ets.lookup_element(shell.table, :state, 2)
-
-      progress =
-        Map.put(data.consumer_progress, queue, System.monotonic_time(:millisecond) + 10_000)
-
-      :ets.insert(shell.table, {:state, %{data | consumer_progress: progress}})
-      shell
-    end)
-
-    extra = attach!(client, "waiting", :sender)
-    assert {:ok, publish} = Client.send_message(client, 0, extra, message("one"))
-    refute_receive {:graviton_mq, ^client, {:operation, ^publish, _}}, 100
-    assert {:ok, _} = operation(Client.detach(client, 0, hd(senders)), client)
-
-    assert_receive {:graviton_mq, ^client, {:operation, ^publish, {:ok, %Outcome.Accepted{}}}},
-                   700
-
-    eventually!(fn -> credited.(extra) end)
-    assert %{messages: 1} = Queue.status(queue)
   end
 
   @tag :tmp_dir

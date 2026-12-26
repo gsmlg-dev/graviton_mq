@@ -17,30 +17,52 @@ defmodule GravitonMQ.Runtime.MQTT.PersistenceTest do
   @tag timeout: 300_000
   test "repeated snapshots compact to the latest one instead of exhausting the log",
        %{tmp_dir: dir} do
-    config = config(dir, 16_384)
+    counts = :ets.new(:write_counts, [:public])
+
+    count = fn stage, _ ->
+      :ets.update_counter(counts, stage, 1, {stage, 0})
+      :ok
+    end
+
+    config = %{config(dir, 16_384) | fault_injector: count}
     {:ok, machine} = Machine.new()
     assert {:ok, persistence, machine} = Persistence.open(config, machine, now(), wall())
 
+    :ets.delete_all_objects(counts)
+
     persistence =
-      Enum.reduce(1..300, persistence, fn _, persistence ->
-        # Force a new committed snapshot as if the broker state had changed.
-        assert {:ok, persistence} =
-                 Persistence.commit(%{persistence | saved: :changed}, machine, now(), wall())
+      Enum.reduce(2..301, persistence, fn id, persistence ->
+        updated = %{machine | next_id: id}
+        assert {:ok, persistence} = Persistence.commit(persistence, updated, now(), wall())
+        assert {:ok, ^persistence} = Persistence.commit(persistence, updated, now(), wall())
 
         assert {:ok, usage} = WAL.usage(persistence.owner)
+        assert usage == persistence.usage
         assert usage.bytes <= usage.limit
+        assert [log] = log_files(dir)
+        assert File.stat!(Path.join(dir, log)).size == usage.bytes
         persistence
       end)
 
-    assert persistence.durable.position > 300
+    # Each changed projection has one frame and one checkpoint switch, even
+    # across compactions. A compaction also writes a header and syncs its entry.
+    io = Map.new(:ets.tab2list(counts))
+    assert io.compact_write == io.compact_sync * 2
+    assert io.compact_directory_sync == io.compact_sync
+    assert io.append_write + io.compact_sync == 300
+    assert io.wal_sync == 300
+    assert io.checkpoint_sync == 300
+    assert io.directory_sync == 300
+    assert persistence.durable.position == 301
     durable = persistence.durable
     assert :ok = Persistence.close(persistence)
     assert [log] = log_files(dir)
     assert [_, generation] = Regex.run(~r/\Aevents\.([1-9][0-9]*)\.wal\z/, log)
     # 300 snapshots in a 16 KiB log must compact more than once.
-    assert String.to_integer(generation) >= 2
+    assert String.to_integer(generation) == io.compact_sync
+    assert io.compact_sync >= 2
 
-    assert {:ok, reopened, _machine} = Persistence.open(config, machine, now(), wall())
+    assert {:ok, reopened, %{next_id: 301}} = Persistence.open(config, machine, now(), wall())
     assert reopened.durable.position > durable.position
     assert :ok = Persistence.close(reopened)
   end
@@ -65,6 +87,10 @@ defmodule GravitonMQ.Runtime.MQTT.PersistenceTest do
 
     assert {:ok, reopened, _machine} = Persistence.open(stuck, machine, now(), wall())
     assert log_files(dir) == ["events.1.wal"]
+    assert reopened.durable.position == persistence.durable.position + 1
+    assert reopened.usage.bytes == reopened.usage.base_bytes
+    assert {:ok, reopened_usage} = WAL.usage(reopened.owner)
+    assert reopened.usage == reopened_usage
 
     assert {:ok, reopened} =
              Persistence.commit(%{reopened | saved: :changed}, machine, now(), wall())
@@ -102,6 +128,53 @@ defmodule GravitonMQ.Runtime.MQTT.PersistenceTest do
     assert :ok = Persistence.close(reopened)
   end
 
+  # A fault hook runs just before an operation. Killing the owner before
+  # rename must retain the last confirmed projection; after rename the
+  # directory sync is still outstanding and the caller must get no success.
+  for {stage, visible} <- [checkpoint_rename: :previous, directory_sync: :replacement] do
+    test "owner crash at #{stage} while switching MQTT snapshots", %{tmp_dir: dir} do
+      stage = unquote(stage)
+
+      fault = fn
+        :compact_write, _ ->
+          Process.put(:compacting, true)
+          :ok
+
+        ^stage, _ ->
+          if Process.get(:compacting), do: Process.exit(self(), :kill)
+          :ok
+
+        _, _ ->
+          :ok
+      end
+
+      config = %{config(dir, 4_160) | fault_injector: fault}
+      {:ok, machine} = Machine.new()
+      assert {:ok, persistence, machine} = Persistence.open(config, machine, now(), wall())
+      owner = persistence.owner
+      Process.unlink(owner)
+      monitor = Process.monitor(owner)
+
+      result =
+        Enum.reduce_while(2..40, persistence, fn id, persistence ->
+          case Persistence.commit(persistence, %{machine | next_id: id}, now(), wall()) do
+            {:ok, next} -> {:cont, next}
+            {:error, reason} -> {:halt, {reason, persistence.saved.next_id, id}}
+          end
+        end)
+
+      assert {:unknown_outcome, previous, replacement} = result
+      assert_receive {:DOWN, ^monitor, :process, ^owner, :killed}
+      config = %{config | fault_injector: nil}
+      assert {:ok, reopened, recovered} = Persistence.open(config, machine, now(), wall())
+
+      assert recovered.next_id ==
+               Map.fetch!(%{previous: previous, replacement: replacement}, unquote(visible))
+
+      assert :ok = Persistence.close(reopened)
+    end
+  end
+
   @v1_fixture Path.expand(
                 "../../../graviton_mq_mqtt/test/fixtures/broker_checkpoint_v1.etf",
                 __DIR__
@@ -134,8 +207,13 @@ defmodule GravitonMQ.Runtime.MQTT.PersistenceTest do
     assert %{subscription_identifier: nil, shared: nil} =
              recovered.sessions["reader"].subscriptions["fixture/#"]
 
+    assert {:ok, latest} =
+             WAL.fold_records(persistence.owner, :origin, nil, fn
+               _, "mqtt-broker-snapshot/v1", bytes, _ -> {:cont, bytes}
+             end)
+
     assert {:ok, %{version: 2}} =
-             GravitonMQ.Core.CheckpointCodec.decode(persistence.saved_bytes,
+             GravitonMQ.Core.CheckpointCodec.decode(latest,
                max_bytes: 65_536,
                max_items: 500_000
              )

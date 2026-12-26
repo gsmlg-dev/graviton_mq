@@ -50,7 +50,7 @@ defmodule GravitonMQ.Client.MQTT.Checkpoint do
          true <- wall >= snapshot.wall do
       downtime = wall - snapshot.wall
       offset = mono - snapshot.mono - downtime
-      retained = retire_uncertain_pubacks(snapshot.machine)
+      retained = retire_final_acknowledgements(snapshot.machine)
 
       outbound =
         Map.new(retained.outbound, fn {id, entry} ->
@@ -86,12 +86,13 @@ defmodule GravitonMQ.Client.MQTT.Checkpoint do
     end
   end
 
-  # Older v1 writers kept a QoS 1 delivery between committing PUBACK and
-  # receiving its local write receipt. Its Packet Identifier may already
-  # belong to a new publication. Validate first, then retire both indexes.
-  defp retire_uncertain_pubacks(retained) do
+  # Older v1 writers retained deliveries between committing PUBACK or PUBCOMP
+  # and receiving the local write receipt. The sender may already have moved
+  # on. Retire both indexes after validation, preserving QoS 2 awaiting PUBREL.
+  defp retire_final_acknowledgements(retained) do
     Enum.reduce(retained.deliveries, retained, fn
-      {id, %{packet: %Publish{qos: 1, packet_id: packet_id}, ack_sent: true}}, state ->
+      {id, %{packet: %Publish{qos: qos, packet_id: packet_id}, ack_sent: true} = entry}, state
+      when qos == 1 or (qos == 2 and entry.qos2_phase == :completing) ->
         %{
           state
           | deliveries: Map.delete(state.deliveries, id),

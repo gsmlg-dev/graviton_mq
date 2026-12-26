@@ -1,0 +1,1359 @@
+{
+  "fairness": [
+    {
+      "source": "v0.5.1",
+      "environment": {
+        "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+        "elixir": "1.18.4",
+        "filesystem": "ext4",
+        "logical_cores": 9,
+        "measure_ms": 30000,
+        "otp": "28.5.0.1",
+        "payload_bytes": 256,
+        "schedulers_online": 4,
+        "warmup_ms": 1000
+      },
+      "accounting_version": 2,
+      "result": {
+        "accept_latency_us": {
+          "count": 725,
+          "max": 5963775,
+          "p50": 2523135,
+          "p95": 4784127,
+          "p99": 5505023,
+          "p999": 5963775
+        },
+        "accepted_rate": 24.2,
+        "broker": {
+          "append_records": {
+            "count": 1428,
+            "max": 16,
+            "p50": 1,
+            "p95": 3,
+            "p99": 16,
+            "p999": 16
+          },
+          "checkpoint_sync_us": {
+            "count": 1429,
+            "max": 65023,
+            "p50": 3423,
+            "p95": 15743,
+            "p99": 35839,
+            "p999": 50175
+          },
+          "claim_group_commit_us": {
+            "count": 382,
+            "max": 235519,
+            "p50": 15743,
+            "p95": 61951,
+            "p99": 169983,
+            "p999": 235519
+          },
+          "claim_group_size": {
+            "count": 382,
+            "max": 4,
+            "p50": 2,
+            "p95": 3,
+            "p99": 4,
+            "p999": 4
+          },
+          "claim_us": {
+            "count": 854,
+            "max": 516095,
+            "p50": 31487,
+            "p95": 137215,
+            "p99": 274431,
+            "p999": 516095
+          },
+          "credit_us": {
+            "count": 853,
+            "max": 82943,
+            "p50": 9855,
+            "p95": 26367,
+            "p99": 37375,
+            "p999": 82943
+          },
+          "directory_sync_us": {
+            "count": 1429,
+            "max": 99327,
+            "p50": 2847,
+            "p95": 15999,
+            "p99": 36863,
+            "p999": 95231
+          },
+          "enqueue_us": {
+            "count": 853,
+            "max": 638975,
+            "p50": 67583,
+            "p95": 270335,
+            "p99": 315391,
+            "p999": 638975
+          },
+          "group_commit_us": {
+            "count": 274,
+            "max": 319487,
+            "p50": 18943,
+            "p95": 91135,
+            "p99": 153599,
+            "p999": 319487
+          },
+          "group_size": {
+            "count": 274,
+            "max": 16,
+            "p50": 1,
+            "p95": 16,
+            "p99": 16,
+            "p999": 16
+          },
+          "inflight_count": {
+            "count": 2564,
+            "max": 4,
+            "p50": 1,
+            "p95": 4,
+            "p99": 4,
+            "p999": 4
+          },
+          "queue_us": {
+            "count": 2564,
+            "max": 319487,
+            "p50": 16383,
+            "p95": 67583,
+            "p99": 137215,
+            "p999": 235519
+          },
+          "ready_count": {
+            "count": 2564,
+            "max": 64,
+            "p50": 24,
+            "p95": 39,
+            "p99": 58,
+            "p999": 64
+          },
+          "retire_group_commit_us": {
+            "count": 525,
+            "max": 217087,
+            "p50": 16639,
+            "p95": 62975,
+            "p99": 141311,
+            "p999": 217087
+          },
+          "retire_group_size": {
+            "count": 525,
+            "max": 4,
+            "p50": 1,
+            "p95": 3,
+            "p99": 3,
+            "p999": 4
+          },
+          "settle_us": {
+            "count": 853,
+            "max": 679935,
+            "p50": 46591,
+            "p95": 182271,
+            "p99": 401407,
+            "p999": 679935
+          },
+          "sync_requests": {
+            "count": 1429,
+            "max": 1,
+            "p50": 1,
+            "p95": 1,
+            "p99": 1,
+            "p999": 1
+          },
+          "transfer_us": {
+            "count": 853,
+            "max": 229375,
+            "p50": 5887,
+            "p95": 21759,
+            "p99": 66559,
+            "p999": 229375
+          },
+          "wal_append_us": {
+            "count": 1428,
+            "max": 36351,
+            "p50": 495,
+            "p95": 6079,
+            "p99": 16127,
+            "p999": 34303
+          },
+          "wal_file_sync_us": {
+            "count": 1429,
+            "max": 100351,
+            "p50": 4671,
+            "p95": 20735,
+            "p99": 39423,
+            "p999": 79871
+          },
+          "wal_sync_us": {
+            "count": 1429,
+            "max": 229375,
+            "p50": 14463,
+            "p95": 58879,
+            "p99": 129023,
+            "p999": 212991
+          },
+          "wal_wait_us": {
+            "count": 1428,
+            "max": 17151,
+            "p50": 4,
+            "p95": 351,
+            "p99": 2111,
+            "p999": 12287
+          }
+        },
+        "consume_rate": 25.1,
+        "credit": 1,
+        "delivered": 853,
+        "delivered_rate": 25.1,
+        "drain_us": 5459594,
+        "duplicates": 0,
+        "e2e_latency_us": {
+          "count": 725,
+          "max": 7077887,
+          "p50": 3571711,
+          "p95": 5767167,
+          "p99": 6291455,
+          "p999": 7077887
+        },
+        "fast_e2e_latency_us": {
+          "count": 725,
+          "max": 7077887,
+          "p50": 3571711,
+          "p95": 5767167,
+          "p99": 6291455,
+          "p999": 7077887
+        },
+        "fast_jain": 0.999972,
+        "fast_rate": 25.1,
+        "id": "amqp_fairness",
+        "jain": 0.999972,
+        "n": 64,
+        "offered_rate": 24.2,
+        "outstanding_at_window_end": 92,
+        "payload_bytes": 256,
+        "published": 853,
+        "reason": null,
+        "receivers": [
+          {
+            "completed": 187,
+            "e2e_latency_us": {
+              "count": 180,
+              "max": 7077887,
+              "p50": 3538943,
+              "p95": 5832703,
+              "p99": 6422527,
+              "p999": 7077887
+            },
+            "in_window": 187,
+            "index": 0,
+            "max_gap_us": 977536,
+            "rate": 6.2,
+            "slow_ms": 0,
+            "total": 212
+          },
+          {
+            "completed": 189,
+            "e2e_latency_us": {
+              "count": 182,
+              "max": 6815743,
+              "p50": 3538943,
+              "p95": 5832703,
+              "p99": 6619135,
+              "p999": 6815743
+            },
+            "in_window": 189,
+            "index": 1,
+            "max_gap_us": 1062299,
+            "rate": 6.3,
+            "slow_ms": 0,
+            "total": 214
+          },
+          {
+            "completed": 187,
+            "e2e_latency_us": {
+              "count": 179,
+              "max": 6553599,
+              "p50": 3637247,
+              "p95": 5767167,
+              "p99": 6094847,
+              "p999": 6553599
+            },
+            "in_window": 187,
+            "index": 2,
+            "max_gap_us": 1163274,
+            "rate": 6.2,
+            "slow_ms": 0,
+            "total": 212
+          },
+          {
+            "completed": 189,
+            "e2e_latency_us": {
+              "count": 184,
+              "max": 6291455,
+              "p50": 3506175,
+              "p95": 5701631,
+              "p99": 6225919,
+              "p999": 6291455
+            },
+            "in_window": 189,
+            "index": 3,
+            "max_gap_us": 1024336,
+            "rate": 6.3,
+            "slow_ms": 0,
+            "total": 215
+          }
+        ],
+        "status": "passed",
+        "subscriber_completion_rate": 25.1,
+        "throughput": 24.2
+      }
+    },
+    {
+      "source": "phase6-window",
+      "environment": {
+        "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+        "elixir": "1.18.4",
+        "filesystem": "ext4",
+        "logical_cores": 9,
+        "measure_ms": 30000,
+        "otp": "28.5.0.1",
+        "payload_bytes": 256,
+        "schedulers_online": 4,
+        "warmup_ms": 1000
+      },
+      "accounting_version": 2,
+      "result": {
+        "accept_latency_us": {
+          "count": 948,
+          "max": 5046271,
+          "p50": 1818623,
+          "p95": 4390911,
+          "p99": 4784127,
+          "p999": 5046271
+        },
+        "accepted_rate": 31.6,
+        "broker": {
+          "append_records": {
+            "count": 1777,
+            "max": 16,
+            "p50": 1,
+            "p95": 4,
+            "p99": 10,
+            "p999": 16
+          },
+          "checkpoint_sync_us": {
+            "count": 1778,
+            "max": 86015,
+            "p50": 2687,
+            "p95": 13311,
+            "p99": 26111,
+            "p999": 86015
+          },
+          "claim_group_commit_us": {
+            "count": 451,
+            "max": 573439,
+            "p50": 12031,
+            "p95": 52223,
+            "p99": 103423,
+            "p999": 573439
+          },
+          "claim_group_size": {
+            "count": 451,
+            "max": 4,
+            "p50": 2,
+            "p95": 3,
+            "p99": 4,
+            "p999": 4
+          },
+          "claim_us": {
+            "count": 1077,
+            "max": 704511,
+            "p50": 24063,
+            "p95": 101375,
+            "p99": 192511,
+            "p999": 679935
+          },
+          "credit_us": {
+            "count": 1076,
+            "max": 46079,
+            "p50": 4031,
+            "p95": 17663,
+            "p99": 30463,
+            "p999": 45567
+          },
+          "directory_sync_us": {
+            "count": 1778,
+            "max": 98303,
+            "p50": 2079,
+            "p95": 13311,
+            "p99": 33279,
+            "p999": 87039
+          },
+          "enqueue_us": {
+            "count": 1076,
+            "max": 884735,
+            "p50": 50687,
+            "p95": 215039,
+            "p99": 344063,
+            "p999": 405503
+          },
+          "group_commit_us": {
+            "count": 353,
+            "max": 260095,
+            "p50": 16639,
+            "p95": 70655,
+            "p99": 109567,
+            "p999": 260095
+          },
+          "group_size": {
+            "count": 353,
+            "max": 16,
+            "p50": 1,
+            "p95": 10,
+            "p99": 11,
+            "p999": 16
+          },
+          "inflight_count": {
+            "count": 3233,
+            "max": 4,
+            "p50": 1,
+            "p95": 4,
+            "p99": 4,
+            "p999": 4
+          },
+          "queue_us": {
+            "count": 3233,
+            "max": 573439,
+            "p50": 12415,
+            "p95": 54271,
+            "p99": 107519,
+            "p999": 270335
+          },
+          "ready_count": {
+            "count": 3233,
+            "max": 64,
+            "p50": 12,
+            "p95": 17,
+            "p99": 56,
+            "p999": 64
+          },
+          "retire_group_commit_us": {
+            "count": 597,
+            "max": 243711,
+            "p50": 13311,
+            "p95": 50175,
+            "p99": 157695,
+            "p999": 243711
+          },
+          "retire_group_size": {
+            "count": 597,
+            "max": 4,
+            "p50": 1,
+            "p95": 3,
+            "p99": 3,
+            "p999": 4
+          },
+          "settle_us": {
+            "count": 1076,
+            "max": 827391,
+            "p50": 33791,
+            "p95": 145407,
+            "p99": 344063,
+            "p999": 827391
+          },
+          "sync_requests": {
+            "count": 1778,
+            "max": 1,
+            "p50": 1,
+            "p95": 1,
+            "p99": 1,
+            "p999": 1
+          },
+          "transfer_us": {
+            "count": 1076,
+            "max": 125951,
+            "p50": 4863,
+            "p95": 20991,
+            "p99": 43519,
+            "p999": 88063
+          },
+          "wal_append_us": {
+            "count": 1777,
+            "max": 34303,
+            "p50": 339,
+            "p95": 5439,
+            "p99": 10495,
+            "p999": 28927
+          },
+          "wal_file_sync_us": {
+            "count": 1778,
+            "max": 121855,
+            "p50": 3807,
+            "p95": 18175,
+            "p99": 34815,
+            "p999": 98303
+          },
+          "wal_sync_us": {
+            "count": 1778,
+            "max": 548863,
+            "p50": 11007,
+            "p95": 45567,
+            "p99": 91135,
+            "p999": 247807
+          },
+          "wal_wait_us": {
+            "count": 1777,
+            "max": 20735,
+            "p50": 3,
+            "p95": 223,
+            "p99": 1055,
+            "p999": 10623
+          }
+        },
+        "consume_rate": 32.9,
+        "credit": 1,
+        "delivered": 1076,
+        "delivered_rate": 32.9,
+        "drain_us": 5355027,
+        "duplicates": 0,
+        "e2e_latency_us": {
+          "count": 948,
+          "max": 5963775,
+          "p50": 2162687,
+          "p95": 5111807,
+          "p99": 5636095,
+          "p999": 5963775
+        },
+        "fast_e2e_latency_us": {
+          "count": 948,
+          "max": 5963775,
+          "p50": 2162687,
+          "p95": 5111807,
+          "p99": 5636095,
+          "p999": 5963775
+        },
+        "fast_jain": 0.999989,
+        "fast_rate": 32.9,
+        "id": "amqp_fairness",
+        "jain": 0.999989,
+        "n": 64,
+        "offered_rate": 31.6,
+        "outstanding_at_window_end": 77,
+        "payload_bytes": 256,
+        "published": 1076,
+        "reason": null,
+        "receivers": [
+          {
+            "completed": 246,
+            "e2e_latency_us": {
+              "count": 236,
+              "max": 5963775,
+              "p50": 2162687,
+              "p95": 5046271,
+              "p99": 5439487,
+              "p999": 5963775
+            },
+            "in_window": 246,
+            "index": 0,
+            "max_gap_us": 1042112,
+            "rate": 8.2,
+            "slow_ms": 0,
+            "total": 268
+          },
+          {
+            "completed": 248,
+            "e2e_latency_us": {
+              "count": 239,
+              "max": 5767167,
+              "p50": 2162687,
+              "p95": 5177343,
+              "p99": 5636095,
+              "p999": 5767167
+            },
+            "in_window": 248,
+            "index": 1,
+            "max_gap_us": 919162,
+            "rate": 8.3,
+            "slow_ms": 0,
+            "total": 270
+          },
+          {
+            "completed": 247,
+            "e2e_latency_us": {
+              "count": 238,
+              "max": 5832703,
+              "p50": 2129919,
+              "p95": 5177343,
+              "p99": 5636095,
+              "p999": 5832703
+            },
+            "in_window": 247,
+            "index": 2,
+            "max_gap_us": 917921,
+            "rate": 8.2,
+            "slow_ms": 0,
+            "total": 270
+          },
+          {
+            "completed": 246,
+            "e2e_latency_us": {
+              "count": 235,
+              "max": 5832703,
+              "p50": 2162687,
+              "p95": 5046271,
+              "p99": 5636095,
+              "p999": 5832703
+            },
+            "in_window": 246,
+            "index": 3,
+            "max_gap_us": 1041600,
+            "rate": 8.2,
+            "slow_ms": 0,
+            "total": 268
+          }
+        ],
+        "status": "passed",
+        "subscriber_completion_rate": 32.9,
+        "throughput": 31.6
+      }
+    },
+    {
+      "source": "phase6-window",
+      "environment": {
+        "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+        "elixir": "1.18.4",
+        "filesystem": "ext4",
+        "logical_cores": 9,
+        "measure_ms": 40000,
+        "otp": "28.5.0.1",
+        "payload_bytes": 256,
+        "schedulers_online": 4,
+        "warmup_ms": 1000
+      },
+      "accounting_version": 2,
+      "result": {
+        "accept_latency_us": {
+          "count": 859,
+          "max": 9437183,
+          "p50": 2490367,
+          "p95": 7798783,
+          "p99": 9306111,
+          "p999": 9437183
+        },
+        "accepted_rate": 21.5,
+        "broker": {
+          "append_records": {
+            "count": 1872,
+            "max": 16,
+            "p50": 1,
+            "p95": 3,
+            "p99": 10,
+            "p999": 16
+          },
+          "checkpoint_sync_us": {
+            "count": 1873,
+            "max": 145407,
+            "p50": 3359,
+            "p95": 20223,
+            "p99": 44031,
+            "p999": 108543
+          },
+          "claim_group_commit_us": {
+            "count": 492,
+            "max": 299007,
+            "p50": 14463,
+            "p95": 74751,
+            "p99": 145407,
+            "p999": 299007
+          },
+          "claim_group_size": {
+            "count": 492,
+            "max": 4,
+            "p50": 1,
+            "p95": 3,
+            "p99": 3,
+            "p999": 4
+          },
+          "claim_us": {
+            "count": 988,
+            "max": 540671,
+            "p50": 27391,
+            "p95": 151551,
+            "p99": 348159,
+            "p999": 540671
+          },
+          "credit_us": {
+            "count": 987,
+            "max": 311295,
+            "p50": 2975,
+            "p95": 45567,
+            "p99": 223231,
+            "p999": 311295
+          },
+          "directory_sync_us": {
+            "count": 1873,
+            "max": 155647,
+            "p50": 2751,
+            "p95": 18943,
+            "p99": 49663,
+            "p999": 139263
+          },
+          "enqueue_us": {
+            "count": 987,
+            "max": 835583,
+            "p50": 66559,
+            "p95": 315391,
+            "p99": 786431,
+            "p999": 835583
+          },
+          "group_commit_us": {
+            "count": 360,
+            "max": 393215,
+            "p50": 21503,
+            "p95": 103423,
+            "p99": 221183,
+            "p999": 393215
+          },
+          "group_size": {
+            "count": 360,
+            "max": 16,
+            "p50": 1,
+            "p95": 10,
+            "p99": 16,
+            "p999": 16
+          },
+          "inflight_count": {
+            "count": 2966,
+            "max": 4,
+            "p50": 2,
+            "p95": 4,
+            "p99": 4,
+            "p999": 4
+          },
+          "queue_us": {
+            "count": 2966,
+            "max": 471039,
+            "p50": 15615,
+            "p95": 78847,
+            "p99": 163839,
+            "p999": 466943
+          },
+          "ready_count": {
+            "count": 2966,
+            "max": 70,
+            "p50": 13,
+            "p95": 47,
+            "p99": 63,
+            "p999": 70
+          },
+          "retire_group_commit_us": {
+            "count": 660,
+            "max": 462847,
+            "p50": 14719,
+            "p95": 75775,
+            "p99": 200703,
+            "p999": 462847
+          },
+          "retire_group_size": {
+            "count": 660,
+            "max": 3,
+            "p50": 1,
+            "p95": 2,
+            "p99": 3,
+            "p999": 3
+          },
+          "settle_us": {
+            "count": 987,
+            "max": 958463,
+            "p50": 43007,
+            "p95": 231423,
+            "p99": 622591,
+            "p999": 958463
+          },
+          "sync_requests": {
+            "count": 1873,
+            "max": 1,
+            "p50": 1,
+            "p95": 1,
+            "p99": 1,
+            "p999": 1
+          },
+          "transfer_us": {
+            "count": 987,
+            "max": 376831,
+            "p50": 5439,
+            "p95": 208895,
+            "p99": 229375,
+            "p999": 376831
+          },
+          "wal_append_us": {
+            "count": 1872,
+            "max": 90111,
+            "p50": 343,
+            "p95": 6975,
+            "p99": 17663,
+            "p999": 66559
+          },
+          "wal_file_sync_us": {
+            "count": 1873,
+            "max": 153599,
+            "p50": 4159,
+            "p95": 25087,
+            "p99": 54783,
+            "p999": 147455
+          },
+          "wal_sync_us": {
+            "count": 1873,
+            "max": 430079,
+            "p50": 13055,
+            "p95": 71679,
+            "p99": 143359,
+            "p999": 417791
+          },
+          "wal_wait_us": {
+            "count": 1872,
+            "max": 9727,
+            "p50": 3,
+            "p95": 255,
+            "p99": 1231,
+            "p999": 6207
+          }
+        },
+        "consume_rate": 22.6,
+        "credit": 1,
+        "delivered": 987,
+        "delivered_rate": 22.6,
+        "drain_us": 8248710,
+        "duplicates": 0,
+        "e2e_latency_us": {
+          "count": 859,
+          "max": 10747903,
+          "p50": 3014655,
+          "p95": 8912895,
+          "p99": 10092543,
+          "p999": 10747903
+        },
+        "fast_e2e_latency_us": {
+          "count": 769,
+          "max": 10747903,
+          "p50": 2949119,
+          "p95": 8912895,
+          "p99": 10092543,
+          "p999": 10747903
+        },
+        "fast_jain": 0.999804,
+        "fast_rate": 20.2,
+        "id": "amqp_fairness",
+        "jain": 0.896624,
+        "n": 64,
+        "offered_rate": 21.5,
+        "outstanding_at_window_end": 78,
+        "payload_bytes": 256,
+        "published": 987,
+        "reason": null,
+        "receivers": [
+          {
+            "completed": 93,
+            "e2e_latency_us": {
+              "count": 90,
+              "max": 10485759,
+              "p50": 4390911,
+              "p95": 9175039,
+              "p99": 10485759,
+              "p999": 10485759
+            },
+            "in_window": 93,
+            "index": 0,
+            "max_gap_us": 1594703,
+            "rate": 2.3,
+            "slow_ms": 200,
+            "total": 107
+          },
+          {
+            "completed": 267,
+            "e2e_latency_us": {
+              "count": 255,
+              "max": 10747903,
+              "p50": 2949119,
+              "p95": 8912895,
+              "p99": 10223615,
+              "p999": 10747903
+            },
+            "in_window": 267,
+            "index": 1,
+            "max_gap_us": 1334908,
+            "rate": 6.7,
+            "slow_ms": 0,
+            "total": 290
+          },
+          {
+            "completed": 267,
+            "e2e_latency_us": {
+              "count": 254,
+              "max": 10354687,
+              "p50": 2981887,
+              "p95": 8912895,
+              "p99": 9699327,
+              "p999": 10354687
+            },
+            "in_window": 267,
+            "index": 2,
+            "max_gap_us": 1331940,
+            "rate": 6.7,
+            "slow_ms": 0,
+            "total": 290
+          },
+          {
+            "completed": 275,
+            "e2e_latency_us": {
+              "count": 260,
+              "max": 10616831,
+              "p50": 2916351,
+              "p95": 8912895,
+              "p99": 10354687,
+              "p999": 10616831
+            },
+            "in_window": 275,
+            "index": 3,
+            "max_gap_us": 1330811,
+            "rate": 6.9,
+            "slow_ms": 0,
+            "total": 300
+          }
+        ],
+        "status": "passed",
+        "subscriber_completion_rate": 22.6,
+        "throughput": 21.5
+      }
+    },
+    {
+      "source": "v0.5.1",
+      "environment": {
+        "cpu_model": "AMD EPYC 9V74 80-Core Processor",
+        "elixir": "1.18.4",
+        "filesystem": "ext4",
+        "logical_cores": 9,
+        "measure_ms": 40000,
+        "otp": "28.5.0.1",
+        "payload_bytes": 256,
+        "schedulers_online": 4,
+        "warmup_ms": 1000
+      },
+      "accounting_version": 2,
+      "result": {
+        "accept_latency_us": {
+          "count": 477,
+          "max": 8388607,
+          "p50": 4784127,
+          "p95": 7995391,
+          "p99": 8323071,
+          "p999": 8388607
+        },
+        "accepted_rate": 11.9,
+        "broker": {
+          "append_records": {
+            "count": 1184,
+            "max": 16,
+            "p50": 1,
+            "p95": 3,
+            "p99": 16,
+            "p999": 16
+          },
+          "checkpoint_sync_us": {
+            "count": 1185,
+            "max": 221183,
+            "p50": 6719,
+            "p95": 27391,
+            "p99": 50175,
+            "p999": 93183
+          },
+          "claim_group_commit_us": {
+            "count": 322,
+            "max": 299007,
+            "p50": 31487,
+            "p95": 107519,
+            "p99": 184319,
+            "p999": 299007
+          },
+          "claim_group_size": {
+            "count": 322,
+            "max": 3,
+            "p50": 1,
+            "p95": 3,
+            "p99": 3,
+            "p999": 3
+          },
+          "claim_us": {
+            "count": 605,
+            "max": 630783,
+            "p50": 63487,
+            "p95": 255999,
+            "p99": 454655,
+            "p999": 630783
+          },
+          "credit_us": {
+            "count": 605,
+            "max": 68607,
+            "p50": 5311,
+            "p95": 18687,
+            "p99": 26367,
+            "p999": 68607
+          },
+          "directory_sync_us": {
+            "count": 1185,
+            "max": 135167,
+            "p50": 6783,
+            "p95": 31487,
+            "p99": 54783,
+            "p999": 119807
+          },
+          "enqueue_us": {
+            "count": 605,
+            "max": 843775,
+            "p50": 167935,
+            "p95": 434175,
+            "p99": 532479,
+            "p999": 843775
+          },
+          "group_commit_us": {
+            "count": 283,
+            "max": 282623,
+            "p50": 33279,
+            "p95": 137215,
+            "p99": 202751,
+            "p999": 282623
+          },
+          "group_size": {
+            "count": 283,
+            "max": 16,
+            "p50": 1,
+            "p95": 15,
+            "p99": 16,
+            "p999": 16
+          },
+          "inflight_count": {
+            "count": 1819,
+            "max": 4,
+            "p50": 2,
+            "p95": 4,
+            "p99": 4,
+            "p999": 4
+          },
+          "queue_us": {
+            "count": 1819,
+            "max": 393215,
+            "p50": 34303,
+            "p95": 133119,
+            "p99": 233471,
+            "p999": 356351
+          },
+          "ready_count": {
+            "count": 1819,
+            "max": 64,
+            "p50": 25,
+            "p95": 42,
+            "p99": 60,
+            "p999": 64
+          },
+          "retire_group_commit_us": {
+            "count": 436,
+            "max": 393215,
+            "p50": 33279,
+            "p95": 102399,
+            "p99": 202751,
+            "p999": 393215
+          },
+          "retire_group_size": {
+            "count": 436,
+            "max": 3,
+            "p50": 1,
+            "p95": 2,
+            "p99": 3,
+            "p999": 3
+          },
+          "settle_us": {
+            "count": 605,
+            "max": 909311,
+            "p50": 93183,
+            "p95": 360447,
+            "p99": 540671,
+            "p999": 909311
+          },
+          "sync_requests": {
+            "count": 1185,
+            "max": 1,
+            "p50": 1,
+            "p95": 1,
+            "p99": 1,
+            "p999": 1
+          },
+          "transfer_us": {
+            "count": 605,
+            "max": 413695,
+            "p50": 8127,
+            "p95": 215039,
+            "p99": 255999,
+            "p999": 413695
+          },
+          "wal_append_us": {
+            "count": 1184,
+            "max": 135167,
+            "p50": 1215,
+            "p95": 9983,
+            "p99": 26623,
+            "p999": 78847
+          },
+          "wal_file_sync_us": {
+            "count": 1185,
+            "max": 145407,
+            "p50": 7551,
+            "p95": 30719,
+            "p99": 53247,
+            "p999": 93183
+          },
+          "wal_sync_us": {
+            "count": 1185,
+            "max": 380927,
+            "p50": 28159,
+            "p95": 95231,
+            "p99": 165887,
+            "p999": 315391
+          },
+          "wal_wait_us": {
+            "count": 1184,
+            "max": 12415,
+            "p50": 5,
+            "p95": 343,
+            "p99": 2943,
+            "p999": 10495
+          }
+        },
+        "consume_rate": 12.9,
+        "credit": 1,
+        "delivered": 605,
+        "delivered_rate": 12.9,
+        "drain_us": 10664955,
+        "duplicates": 0,
+        "e2e_latency_us": {
+          "count": 477,
+          "max": 11927551,
+          "p50": 6619135,
+          "p95": 10354687,
+          "p99": 11272191,
+          "p999": 11927551
+        },
+        "fast_e2e_latency_us": {
+          "count": 405,
+          "max": 11927551,
+          "p50": 6619135,
+          "p95": 10354687,
+          "p99": 11272191,
+          "p999": 11927551
+        },
+        "fast_jain": 0.999877,
+        "fast_rate": 11.0,
+        "id": "amqp_fairness",
+        "jain": 0.947954,
+        "n": 64,
+        "offered_rate": 11.9,
+        "outstanding_at_window_end": 80,
+        "payload_bytes": 256,
+        "published": 605,
+        "reason": null,
+        "receivers": [
+          {
+            "completed": 77,
+            "e2e_latency_us": {
+              "count": 72,
+              "max": 11403263,
+              "p50": 6619135,
+              "p95": 10616831,
+              "p99": 11403263,
+              "p999": 11403263
+            },
+            "in_window": 77,
+            "index": 0,
+            "max_gap_us": 1190710,
+            "rate": 1.9,
+            "slow_ms": 200,
+            "total": 92
+          },
+          {
+            "completed": 149,
+            "e2e_latency_us": {
+              "count": 137,
+              "max": 11927551,
+              "p50": 6750207,
+              "p95": 10354687,
+              "p99": 11272191,
+              "p999": 11927551
+            },
+            "in_window": 149,
+            "index": 1,
+            "max_gap_us": 1423914,
+            "rate": 3.7,
+            "slow_ms": 0,
+            "total": 173
+          },
+          {
+            "completed": 145,
+            "e2e_latency_us": {
+              "count": 133,
+              "max": 11272191,
+              "p50": 6619135,
+              "p95": 10616831,
+              "p99": 11272191,
+              "p999": 11272191
+            },
+            "in_window": 145,
+            "index": 2,
+            "max_gap_us": 1198509,
+            "rate": 3.6,
+            "slow_ms": 0,
+            "total": 169
+          },
+          {
+            "completed": 147,
+            "e2e_latency_us": {
+              "count": 135,
+              "max": 11403263,
+              "p50": 6488063,
+              "p95": 10354687,
+              "p99": 11272191,
+              "p999": 11403263
+            },
+            "in_window": 147,
+            "index": 3,
+            "max_gap_us": 978778,
+            "rate": 3.7,
+            "slow_ms": 0,
+            "total": 171
+          }
+        ],
+        "status": "passed",
+        "subscriber_completion_rate": 12.9,
+        "throughput": 11.9
+      }
+    }
+  ],
+  "durable_development_run": {
+    "cleanup": {
+      "broker_stopped": true,
+      "python_peers_stopped": true,
+      "workers_stopped": true
+    },
+    "duration_ms": 120772,
+    "final_broker": {
+      "amqp": {
+        "connections": 0,
+        "links": 0,
+        "operations": 0,
+        "queue": {
+          "bytes": 0,
+          "inflight": 0,
+          "messages": 0,
+          "ready": 0
+        }
+      },
+      "mqtt": {
+        "connections": 0,
+        "pending_deliveries": 0,
+        "prepared": 0,
+        "retained": 0,
+        "sessions": 1
+      }
+    },
+    "reopened": {
+      "amqp": {
+        "connections": 0,
+        "links": 0,
+        "operations": 0,
+        "queue": {
+          "bytes": 0,
+          "inflight": 0,
+          "messages": 0,
+          "ready": 0
+        }
+      },
+      "mqtt": {
+        "connections": 0,
+        "pending_deliveries": 0,
+        "prepared": 0,
+        "retained": 0,
+        "sessions": 1
+      }
+    },
+    "roles": {
+      "amqp_broker": {
+        "duration_ms": 120005,
+        "event": "done",
+        "iterations": 431,
+        "maximum_latency_us": 1276681,
+        "qos1": 0,
+        "qos2": 0,
+        "received_bytes": 882688,
+        "resources": {
+          "cpu_seconds": 6.198875999999999,
+          "fds": 5,
+          "rss_bytes": 28131328
+        },
+        "sent_bytes": 882688,
+        "sha256": "27a38649bcc743d76d56576d3790591736482d50bb5030cb2fa1c78a850a77d0"
+      },
+      "amqp_client": {
+        "duration_ms": 120002,
+        "iterations": 480,
+        "maximum_latency_us": 523098,
+        "qos1": 0,
+        "qos2": 0,
+        "received_bytes": 983040,
+        "sent_bytes": 983040,
+        "sha256": "7f8daa94ce641ba3106d48d1161361e8f75640f7fdc8af7b2cf0522bb9e8f67b"
+      },
+      "mqtt_broker": {
+        "duration_ms": 120237,
+        "event": "done",
+        "iterations": 441,
+        "maximum_latency_us": 1168393,
+        "qos1": 221,
+        "qos2": 220,
+        "received_bytes": 903168,
+        "resources": {
+          "cpu_seconds": 4.584842,
+          "fds": 7,
+          "rss_bytes": 24788992
+        },
+        "sent_bytes": 903168,
+        "sha256": "89a038668146a014ad1e845d55f789ecdaa89ac359adc99cd48ffcf04db1fbe7"
+      },
+      "mqtt_client": {
+        "duration_ms": 120001,
+        "iterations": 480,
+        "maximum_latency_us": 392226,
+        "qos1": 240,
+        "qos2": 240,
+        "received_bytes": 983040,
+        "sent_bytes": 983040,
+        "sha256": "7f8daa94ce641ba3106d48d1161361e8f75640f7fdc8af7b2cf0522bb9e8f67b"
+      }
+    },
+    "status": "PASS",
+    "wal": {
+      "amqp": {
+        "append": 1296,
+        "compact": 1,
+        "errors": 0,
+        "records": 1296,
+        "sync": 1298
+      },
+      "mqtt": {
+        "append": 1335,
+        "compact": 4,
+        "errors": 0,
+        "records": 1335,
+        "sync": 1340
+      }
+    }
+  }
+}

@@ -570,6 +570,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
               replay: [],
               settling: 0,
               credit_due: nil,
+              credit_order: nil,
               credit: false,
               receiving: false
             }
@@ -1436,7 +1437,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     # Link cannot repeatedly take the next free slot from an older waiter.
     publishers =
       if state.config.profile == :local_durable do
-        Enum.sort_by(others, fn key -> get_in(state.routes, [key, :credit_due]) end)
+        Enum.sort_by(others, fn key -> PublicationCredit.priority(state.routes[key]) end)
       else
         others
       end
@@ -1521,7 +1522,17 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
 
             case PublicationCredit.decide(state, route, status, now) do
               :defer ->
-                route = %{route | credit_due: route.credit_due || now + @publisher_grace}
+                route =
+                  if route.credit_due do
+                    route
+                  else
+                    order =
+                      if state.config.profile == :local_durable,
+                        do: System.unique_integer([:monotonic])
+
+                    %{route | credit_due: now + @publisher_grace, credit_order: order}
+                  end
+
                 {state |> put_route(key, route) |> retry_pump(), false}
 
               :grant ->
@@ -1569,7 +1580,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   end
 
   defp grant(state, key, route, maximum) do
-    state = put_route(state, key, %{route | credit_due: nil})
+    state = put_route(state, key, %{route | credit_due: nil, credit_order: nil})
     {issue(state, key, :demand, {:demand, elem(key, 2), 1, maximum}), true}
   end
 

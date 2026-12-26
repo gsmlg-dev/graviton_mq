@@ -5,6 +5,7 @@ defmodule GravitonMQ.MQTT.BrokerQoS2Test do
   alias GravitonMQ.MQTT.Packet.{
     Connect,
     Connack,
+    Disconnect,
     Publish,
     Subscribe,
     Suback,
@@ -109,6 +110,41 @@ defmodule GravitonMQ.MQTT.BrokerQoS2Test do
     assert [%Pubcomp{reason_code: 0x92}] = sent(effects, :publisher, Pubcomp)
     {state, _} = event(state, :publisher, %{packet | payload: "two"})
     assert length(state.sessions["receiver"].deliveries) == 2
+  end
+
+  test "unknown PUBREL preserves a pending authorization, its identifier and receive quota" do
+    for {qos, ack} <- [{1, Puback}, {2, Pubrec}] do
+      {state, _} = connect(new(receive_maximum: 1), :publisher)
+      first = %Publish{topic: "a", payload: "one", qos: qos, packet_id: 7}
+
+      {state, [{:authorize, op, _, _}]} =
+        Broker.transition(state, {:packet, :publisher, 1, first, <<1>>, 1})
+
+      {state, effects} = event(state, :publisher, %Pubrel{packet_id: 7}, 2)
+
+      assert [%Pubcomp{packet_id: 7, reason_code: 0x92} = reply] =
+               sent(effects, :publisher, Pubcomp)
+
+      assert {:ok, <<0x70, 2, 7::16>>} =
+               reply
+               |> GravitonMQ.MQTT.Legacy.outgoing(:broker)
+               |> GravitonMQ.MQTT.Codec.Packet.encode()
+
+      assert {_, []} = event(state, :publisher, %{first | dup: true}, 3)
+      {_, effects} = event(state, :publisher, %{first | packet_id: 8}, 3)
+      assert [%Disconnect{reason_code: 0x93}] = sent(effects, :publisher, Disconnect)
+
+      {_, effects} = Broker.transition(state, {:auth_result, op, 1, [:ok], 4})
+      assert [%{packet_id: 7}] = sent(effects, :publisher, ack)
+    end
+  end
+
+  test "unmatched PUBACK emits a valid protocol error DISCONNECT on MQTT 5 only" do
+    {state, _} = connect(new(), :receiver)
+    {_, effects} = event(state, :receiver, %Puback{packet_id: 17})
+    assert [%Disconnect{reason_code: 0x82} = packet] = sent(effects, :receiver, Disconnect)
+    assert :close == GravitonMQ.MQTT.Legacy.outgoing(packet, :broker)
+    assert {:close, :receiver, 1, :unknown_packet_identifier} in effects
   end
 
   test "Receive Maximum is held through PUBCOMP rather than PUBREC" do
@@ -258,11 +294,42 @@ defmodule GravitonMQ.MQTT.BrokerQoS2Test do
              sent(effects, :resumed, Publish)
 
     {state, effects} = event(state, :resumed, %Pubcomp{packet_id: 3})
+    assert state.connections.resumed.send_quota == 1
+    assert sent(effects, :resumed, Publish) == []
+    {state, effects} = event(state, :resumed, %Pubrec{packet_id: 1})
+    assert [%Pubrel{packet_id: 1}] = sent(effects, :resumed, Pubrel)
+    assert sent(effects, :resumed, Publish) == []
+    {state, effects} = event(state, :resumed, %Pubcomp{packet_id: 1})
 
     assert [%Publish{packet_id: 2, payload: "second", dup: true}] =
              sent(effects, :resumed, Publish)
 
-    assert Enum.map(state.sessions["receiver"].deliveries, & &1.packet_id) == [1, 2]
+    assert Enum.map(state.sessions["receiver"].deliveries, & &1.packet_id) == [2]
+  end
+
+  test "an old negative PUBCOMP cannot release another PUBLISH after resume" do
+    {state, _} = connect(new(), :receiver, nil, properties: [session_expiry_interval: 60])
+    {state, _} = subscribe(state, :receiver)
+    {state, _} = publication(state, "old")
+    {state, _} = event(state, :receiver, %Pubrec{packet_id: 1})
+    {state, _} = Broker.transition(state, {:connection_down, :receiver, 1, :abnormal, 2})
+
+    {state, effects} =
+      connect(state, :resumed, "receiver",
+        clean_start: false,
+        generation: 2,
+        properties: [session_expiry_interval: 60, receive_maximum: 1]
+      )
+
+    assert [%Pubrel{packet_id: 1}] = sent(effects, :resumed, Pubrel)
+    {state, effects} = publication(state, "current", 1)
+    assert [%Publish{packet_id: 2, qos: 1}] = sent(effects, :resumed, Publish)
+    {state, _} = event(state, :resumed, %Pubcomp{packet_id: 1, reason_code: 0x92})
+    assert state.connections.resumed.send_quota == 1
+    {state, effects} = publication(state, "next")
+    assert sent(effects, :resumed, Publish) == []
+    {_, effects} = event(state, :resumed, %Puback{packet_id: 2})
+    assert [%Publish{packet_id: 3, payload: "next"}] = sent(effects, :resumed, Publish)
   end
 
   test "oversized outbound application messages are discarded without disconnecting the peer" do

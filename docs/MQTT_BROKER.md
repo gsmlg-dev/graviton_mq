@@ -104,17 +104,19 @@ compacted header, record framing and changes to clock fields, online sessions
 and shared deliveries during recovery. The effective capacity may therefore
 be smaller than `max_snapshot_bytes`.
 
-The WAL compacts after a commit or when opened if the log fills at least half
-of `max_log_bytes` and is at least twice its previous base size. If a new
-snapshot cannot fit alongside the previous one, the owner installs the new
-snapshot directly as the base of a fresh generation. The previous generation
+The owner measures each framed snapshot before writing. If the resulting
+log would reach both half of `max_log_bytes` and twice the previous base
+size, or exceed the hard limit, the new snapshot goes directly into a fresh
+WAL generation. Recovery uses the same rule. The previous generation
 remains intact until the checkpoint switch. Temporary disk space must cover
 both generation files. The configured log limit applies to each generation.
 
 In durable mode the broker groups up to 16 adjacent publication decisions
-already in its mailbox, in arrival order. The group shares one durable
-snapshot. The owner holds every corresponding success effect until the
-directory sync completes. A call or another event flushes the group first.
+in mailbox order. A separate group can hold up to 16 adjacent asynchronous
+subscriber PUBACK and PUBCOMP packets of at most 256 bytes each. PUBREC,
+calls, connection loss, timers and a change of group type flush the current
+group first. A marker at the mailbox tail bounds the wait. The group shares
+one durable snapshot. New sends wait until directory sync completes.
 See the [group commit contract](adr/0008-local-durability-profiles.md#amendment--2026-12-26-group-commit-and-snapshot-admission).
 A failed or uncertain compaction poisons storage like any other
 write failure. See [ADR 0008](adr/0008-local-durability-profiles.md) for the
@@ -457,6 +459,34 @@ Receive Maximum remains occupied until PUBCOMP; connection quotas reset when
 the transport changes. Oversized outbound application messages are discarded
 as completed, as required by MQTT-3.1.2-25, without disconnecting the recipient.
 A due Will remains owned under route pressure.
+
+The broker limits outgoing QoS 1/2 PUBLISH by both numeric send quota
+(§4.9) and the number of IDs awaiting a final ACK on this connection
+(MQTT-3.3.4-9). Replaying PUBREL consumes neither. Its PUBCOMP replenishes
+numeric quota up to the initial limit, while only a matching ID frees a
+current PUBLISH slot. Shared subscription selection, dispatch and DUP
+replay all observe this limit.
+
+### Packet Identifier ownership
+
+Client PUBLISH (QoS 1/2), SUBSCRIBE and UNSUBSCRIBE share one identifier
+space. The broker holds a request ID through authorization and releases it
+when issuing SUBACK or UNSUBACK. The client may already have received that
+ACK when the local writer reports success. A late receipt cannot release
+another request that reused the same ID. See
+[MQTT 5 §2.2.1](https://docs.oasis-open.org/mqtt/mqtt/v5.0/os/mqtt-v5.0-os.html)
+and [MQTT 3.1.1 §2.3.1](https://docs.oasis-open.org/mqtt/mqtt/v3.1.1/os/mqtt-v3.1.1-os.html).
+
+Under §4.3.3, only a PUBREL matching an accepted QoS 2 publication removes
+its session marker and releases any corresponding receive slot. A PUBREL
+for an unknown ID leaves a pending authorization and its quota intact.
+MQTT 5 sends PUBCOMP with reason 0x92. Level 4 sends an identifier-only
+PUBCOMP. An unmatched PUBACK closes the connection, with an MQTT 5 protocol
+error DISCONNECT (0x82) when it fits the peer's packet size limit.
+Regression tests cover [authorization and quota](../apps/graviton_mq_mqtt/test/broker_qos2_test.exs)
+and [delayed write receipts](../apps/graviton_mq_mqtt/test/broker_test.exs).
+
+### Takeover and limits
 
 Takeover by the same principal closes the old Network Connection first (0x8E).
 Behaviour change on 2026-11-08: when the taken-over session has Session Expiry

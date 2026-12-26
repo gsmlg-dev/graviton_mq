@@ -1,5 +1,19 @@
 # Capability and qualification matrix
 
+## [0.6.0 GitHub source release](releases/0.6.0.md)
+
+The following rows supersede earlier recovery, batching and pacing limits.
+
+| Area | Available | Boundary |
+| --- | --- | --- |
+| [MQTT client](MQTT_CLIENT.md) | Persist inbound QoS 2 completion before sending PUBCOMP, including v1 checkpoint migration | The host must distinguish waiting for a decision from a saved decision |
+| [MQTT broker](MQTT_BROKER.md) | Safe identifier reuse, terminal ACK groups, direct WAL generation switch | Snapshot size and directory sync still bound durable admission |
+| [AMQP client](AMQP10_CLIENT.md#replacing-a-receiver-session) | Replace a receiver Session on the same connection and restore multiple resumable Links | Complete maps, 16 unsettled tags per side per Link, replay from byte zero |
+| [AMQP broker](AMQP10_BROKER.md) | Pace publishers by ready messages, outstanding grants and free slots during durable consumer progress | A timed probe can exceed this soft window. Queue capacity checks remain authoritative |
+| [Local health](TELEMETRY.md) | One timeout budget across both status paths, fixed telemetry categories | Remote connections and future writes require separate probes |
+
+See the [upgrade, failure and load evidence](qualification/2026-12-27-phase6.md).
+
 ## [0.5.1 GitHub source release](releases/0.5.1.md)
 
 - MQTT 5 and 3.1.1 preserve unsent host decisions on inbound QoS 1.

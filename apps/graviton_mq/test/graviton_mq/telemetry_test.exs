@@ -9,6 +9,7 @@ defmodule GravitonMQ.TelemetryTest do
     id = make_ref()
 
     names = [
+      [:graviton_mq, :health],
       [:graviton_mq, :mqtt, :transition],
       [:graviton_mq, :mqtt, :auth],
       [:graviton_mq, :mqtt, :status],
@@ -17,6 +18,21 @@ defmodule GravitonMQ.TelemetryTest do
 
     :ok = :telemetry.attach_many(id, names, &__MODULE__.record/4, self())
     on_exit(fn -> :telemetry.detach(id) end)
+  end
+
+  test "health reports carry bounded labels only" do
+    b =
+      start_supervised!(
+        {GravitonMQ,
+         name: nil,
+         runtime_supervisor_name: nil,
+         amqp10: [auth: :anonymous, container_id: "secret", queues: ["secret"]]}
+      )
+
+    report = GravitonMQ.health(b)
+    assert report == %{status: :ready, mqtt: :disabled, amqp10: :ready}
+    assert_receive {[:graviton_mq, :health], %{duration: duration} = measurements, ^report}
+    assert is_integer(duration) and duration >= 0 and map_size(measurements) == 1
   end
 
   test "MQTT events expose counts and fixed labels for live network traffic" do

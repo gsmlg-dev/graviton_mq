@@ -3,7 +3,7 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCredit do
 
   # A shared status can wake hundreds of publishers. Count demand in flight
   # as well as ready messages. Each probe consumes one queue-wide interval.
-  @publication_window 8
+  @publication_window 4
   @ready_per_consumer 2
   @probe_interval 100
 
@@ -32,12 +32,25 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCredit do
 
   def progress(state, _queue, _event, _now), do: state
 
+  # Distinguish deadlines in the same millisecond. New routes or routes
+  # removed since the status request follow the existing waiters.
+  def priority(%{credit_due: due, credit_order: order}) when is_integer(due),
+    do: {0, due, order}
+
+  def priority(_), do: {1, 0, 0}
+
   def decide(state, route, status, now) do
     queue = route.queue
     durable = state.config.profile == :local_durable
 
+    outstanding = Map.get(state.publications, queue, 0)
+
+    # A single status can wake many Links. Include grants made earlier
+    # in this wave, and count ready messages against the same budget.
     busy =
-      durable and Map.get(state.publications, queue, 0) >= @publication_window * status.consumers
+      durable and
+        (outstanding + status.ready >= @publication_window * status.consumers or
+           outstanding >= status.free_messages)
 
     cond do
       status.consumers == 0 or now >= Map.get(state.consumer_progress, queue, now) ->

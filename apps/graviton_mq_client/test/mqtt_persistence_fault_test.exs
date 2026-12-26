@@ -161,6 +161,42 @@ defmodule GravitonMQ.MQTTClient.PersistenceFaultTest do
       assert {:ok, <<0x40, 2, 0, 7>>} = :gen_tcp.recv(socket, 4, 2_000)
     end
 
+    test "#{version} crash after retirement before PUBCOMP resumes without a second host delivery",
+         context do
+      {first, socket} = connected!(context, version: @version, max_deliveries: 1)
+      monitor = Process.monitor(first)
+      :ok = Client.request(first, 1)
+      <<0x32, body::binary>> = qos1(@version, false, ?a)
+      :ok = :gen_tcp.send(socket, <<0x34, body::binary>>)
+      assert_receive {:graviton_mq, ^first, {:delivery, handle, %{qos: 2, packet_id: 7}}}, 2_000
+      :ok = Client.ack(first, handle)
+      assert {:ok, <<0x50, 2, 0, 7>>} = :gen_tcp.recv(socket, 4, 2_000)
+
+      :sys.replace_state(first, fn state ->
+        Process.put(:mqtt_persistence_fault, :kill_after_directory)
+        state
+      end)
+
+      :ok = :gen_tcp.send(socket, <<0x62, 2, 0, 7>>)
+      assert_receive {:DOWN, ^monitor, :process, ^first, :killed}, 2_000
+      assert {:error, :closed} = :gen_tcp.recv(socket, 0, 2_000)
+
+      {second, socket} =
+        connected!(context, version: @version, session_present: true, max_deliveries: 1)
+
+      refute_received {:graviton_mq, ^second, {:recovered_delivery, _, _, _}}
+      assert Client.status(second).deliveries == 0
+      :ok = Client.request(second, 1)
+      :ok = :gen_tcp.send(socket, <<0x62, 2, 0, 7>>)
+      reply = if @version == :v5, do: <<0x70, 3, 0, 7, 0x92>>, else: <<0x70, 2, 0, 7>>
+      assert {:ok, ^reply} = :gen_tcp.recv(socket, byte_size(reply), 2_000)
+      :ok = :gen_tcp.send(socket, qos1(@version, false, ?b))
+      assert_receive {:graviton_mq, ^second, {:delivery, next, %{payload: "b"}}}, 2_000
+      :ok = Client.ack(second, next)
+      assert {:ok, <<0x40, 2, 0, 7>>} = :gen_tcp.recv(socket, 4, 2_000)
+      refute_received {:graviton_mq, ^second, {:delivery, _, _}}
+    end
+
     test "#{version} crash after commit before PUBACK permits a fresh at-least-once delivery",
          context do
       {first, socket} = connected!(context, version: @version)
@@ -343,6 +379,7 @@ defmodule GravitonMQ.MQTTClient.PersistenceFaultTest do
            port: port,
            observer: self(),
            tick_interval: Keyword.get(options, :tick_interval, 60_000),
+           max_deliveries: Keyword.get(options, :max_deliveries, 32),
            keep_alive: Keyword.get(options, :keep_alive, 30),
            persistence: [
              directory: Path.join(context.tmp_dir, "store"),

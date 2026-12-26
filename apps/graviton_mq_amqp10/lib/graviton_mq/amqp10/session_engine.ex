@@ -460,13 +460,7 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
            local_handle: handle,
            phase: :attach_pending,
            local_unsettled: unsettled,
-           source: %Source{
-             address: if(role == :receiver, do: address),
-             durable: if(timeout, do: Value.uint(if(durable, do: 2, else: 0))),
-             expiry_policy: if(timeout, do: Value.symbol("link-detach")),
-             timeout: if(timeout, do: Value.uint(timeout)),
-             outcomes: Value.array(:symbol, Enum.map(@outcomes, &Value.symbol/1))
-           },
+           source: local_source(role, address, timeout, durable),
            target: if(role == :sender, do: %Target{address: address}, else: %Target{}),
            sender_settle_mode: :unsettled,
            receiver_settle_mode: :first,
@@ -975,6 +969,42 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
   defp occupied_link_name?(ctx, identity),
     do: MapSet.member?(Map.get(ctx, :occupied_link_names, MapSet.new()), identity)
 
+  defp local_source(role, address, timeout, durable) do
+    %Source{
+      address: if(role == :receiver, do: address),
+      durable: if(timeout, do: Value.uint(if(durable, do: 2, else: 0))),
+      expiry_policy: if(timeout, do: Value.symbol("link-detach")),
+      timeout: if(timeout, do: Value.uint(timeout)),
+      outcomes: Value.array(:symbol, Enum.map(@outcomes, &Value.symbol/1))
+    }
+  end
+
+  @doc false
+  # Preflight the receiver's fresh Attach before a voluntary End. The
+  # previous peer may have narrowed outcomes or supplied a different Target.
+  def resume_fits?(%Link{role: :receiver, source: source} = link, tags, handle, limit) do
+    with true <- resume_source?(source),
+         {:ok, unsettled} <- unsettled_map(tags) do
+      fresh = %{
+        link
+        | local_handle: handle,
+          local_unsettled: unsettled,
+          source:
+            local_source(
+              :receiver,
+              source.address,
+              source.timeout.value,
+              number(source.durable, 0) == 2
+            ),
+          target: %Target{}
+      }
+
+      match?({:ok, _}, encode_size(local_attach(fresh), limit))
+    else
+      _ -> false
+    end
+  end
+
   defp local_attach(link),
     do: %Attach{
       name: link.name,
@@ -1025,15 +1055,17 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
       unsettled: link.remote_unsettled
     }
 
-    {shared, unmatched} =
-      if link.role == :sender, do: {:resume, :ignore}, else: {:await_resume, :settle}
+    shared = if link.role == :sender, do: :resume, else: :await_resume
 
+    # Both maps are separately capped at 16. The planner bounds their union.
+    # A receiver ignores remote-only tags, without ever granting them replay.
     with {:ok, %{actions: actions, reattach?: false}} <-
-           Reconciliation.plan(link.role, local, remote, @max_resume_tags),
+           Reconciliation.plan(link.role, local, remote, 2 * @max_resume_tags),
          true <-
            Enum.all?(actions, fn
              {_, {^shared, nil}} -> true
-             {_, ^unmatched} -> true
+             {_, :ignore} -> true
+             {_, :settle} -> link.role == :receiver
              _ -> false
            end) do
       tags = for {tag, {^shared, nil}} <- actions, do: tag

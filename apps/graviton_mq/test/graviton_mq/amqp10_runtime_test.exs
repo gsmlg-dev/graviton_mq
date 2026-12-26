@@ -97,6 +97,87 @@ defmodule GravitonMQ.AMQP10.RuntimeTest do
     eventually!(fn -> queue_status(broker).consumers == 0 end)
   end
 
+  test "receiver Session replacement moves multiple claims without replacing the Connection" do
+    broker = broker!(max_recoverable_links: 2)
+    {client, conn, identity} = recovering_receiver(broker, 10)
+    assert {:ok, 7} = operation(Client.open_session(client, 7), client)
+
+    assert {:ok, other} =
+             operation(
+               Client.attach(client, 0, "second", :receiver,
+                 address: Value.string("orders"),
+                 resume_timeout: 10
+               ),
+               client
+             )
+
+    assert {:error, :duplicate_session_identity} = Client.replace_session(client, 0, 7)
+    assert {:error, :invalid_session_identity} = Client.replace_session(client, 0, -1)
+    assert {:error, :replacement_not_admitted} = Client.replace_session(client, 7, 1)
+    assert {:error, :replacement_not_admitted} = Client.replace_session(client, 99, 1)
+    sender = attach!(client, "mixed", :sender)
+    assert {:error, :replacement_not_admitted} = Client.replace_session(client, 0, 1)
+    assert {:ok, ^sender} = operation(Client.detach(client, 0, sender), client)
+
+    deliveries =
+      for n <- 1..3 do
+        raw = message(:binary.copy("body-#{n}", 300))
+        {old, tag} = send_and_receive(broker, client, identity, raw)
+        {raw, tag, old}
+      end
+
+    assert {:ok, 0} = operation(Client.replace_session(client, 0, 9), client)
+    assert_receive {:graviton_mq, ^client, {:restored, {:session, 9}, {:ok, 9}}}, 2_000
+
+    for link <- [identity, other] do
+      assert_receive {:graviton_mq, ^client, {:restored, {:link, 9, ^link}, {:ok, ^link}}}, 2_000
+    end
+
+    assert_receive {:graviton_mq, ^client, {:restore_complete, %{restored: 3, failed: 0}}}, 2_000
+    assert %{owner: :active, sessions: 2, generation: 0} = Client.status(client)
+    assert Process.alive?(conn)
+    assert %{messages: 3, inflight: 3, ready: 0} = queue_status(broker)
+    refute_receive {:graviton_mq, ^client, {:delivery, _, _, _, _, _}}, 30
+    assert {:ok, 0} = operation(Client.open_session(client, 0), client)
+    assert {:ok, 3} = operation(Client.request(client, 9, identity, 3, 196_608), client)
+
+    for {raw, tag, old} <- deliveries do
+      assert_receive {:graviton_mq, ^client,
+                      {:delivery, fresh, 9, ^identity, ^raw, %{delivery_tag: ^tag, resumed: true}}},
+                     2_000
+
+      assert {:error, :stale_delivery} = Client.settle(client, old, %Outcome.Accepted{})
+      assert {:ok, _} = operation(Client.settle(client, fresh, %Outcome.Accepted{}), client)
+    end
+
+    assert {:ok, 7} = operation(Client.end_session(client, 7), client)
+    eventually!(fn -> queue_status(broker).messages == 0 end)
+  end
+
+  test "the broker can deny a replacement Link after the old Session ends" do
+    access = :atomics.new(1, [])
+
+    broker =
+      broker!(
+        max_recoverable_links: 1,
+        authorize: fn _, :receive, "orders" ->
+          if :atomics.add_get(access, 1, 1) == 1, do: :allow, else: :deny
+        end
+      )
+
+    {client, conn, identity} = recovering_receiver(broker, 10)
+    assert {:ok, 0} = operation(Client.replace_session(client, 0, 9), client)
+
+    assert_receive {:graviton_mq, ^client,
+                    {:restored, {:link, 9, ^identity}, {:error, :unsupported_link}}},
+                   2_000
+
+    assert_receive {:graviton_mq, ^client, {:restore_complete, %{restored: 1, failed: 1}}}, 2_000
+    assert %{intent: %{sessions: 1, links: 0}} = Client.status(client)
+    assert Process.alive?(conn)
+    assert :atomics.get(access, 1) == 2
+  end
+
   test "a recovered link resumes the same unsettled tag only after fresh credit" do
     parent = self()
 
