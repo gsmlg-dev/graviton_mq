@@ -124,7 +124,11 @@ defmodule GravitonMQ.AMQP10.ManagerRequestsTest do
     assert {:ok, _} = operation(Client.settle(consumer, delivery, %Outcome.Accepted{}), consumer)
     assert_receive {:stand_in_held, ^stand_in, :settle}, 2_000
     assert_receive {:graviton_mq, ^consumer, {:session, 0, {:detached, ^link, _}}}, 7_000
-    # The probe starts 1 s after the fence; hold the restore watch it leads to.
+    # The Link Detach and the anchor's DOWN go to different processes.
+    # Exercise restoration after the claim has actually been returned.
+    real = StandInQueue.queue(stand_in)
+    eventually!(fn -> match?(%{ready: 1, consumers: 0}, Queue.status(real)) end)
+    # The probe starts 1 s after the fence. Hold the restore watch it leads to.
     :ok = StandInQueue.release(stand_in)
     :ok = StandInQueue.hold(stand_in, :watch)
     assert_receive {:stand_in_held, ^stand_in, :watch}, 3_000

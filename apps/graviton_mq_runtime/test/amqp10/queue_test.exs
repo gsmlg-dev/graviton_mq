@@ -89,6 +89,44 @@ defmodule GravitonMQ.Runtime.AMQP10.QueueTest do
     assert {:error, :stale_consumer} = Queue.claim(queue, "reader", generation, 1, 4096)
   end
 
+  test "a queued settlement cannot retire a claim after the lease owner has died" do
+    queue = queue!()
+    owner = spawn(fn -> Process.sleep(15_000) end)
+    monitor = Process.monitor(owner)
+    assert {:ok, lease} = Queue.register(queue, "reader", owner)
+    assert {:ok, _} = enqueue(queue, "recover")
+    assert {:ok, [{delivery, _, _}]} = Queue.claim(queue, "reader", lease, 1, 4096)
+    exchange = :ets.new(:exchange, [:public])
+
+    # The controller's settlement is ahead of the owner's DOWN in the
+    # mailbox, but has not been taken when the owner exits.
+    :ok = :sys.suspend(queue)
+
+    {request, token} =
+      try do
+        pending =
+          Queue.send_request(
+            queue,
+            exchange,
+            {:settle, "reader", lease, delivery.id, %Outcome.Retire{}}
+          )
+
+        Process.exit(owner, :kill)
+        assert_receive {:DOWN, ^monitor, :process, ^owner, :killed}, 1_000
+        pending
+      after
+        :ok = :sys.resume(queue)
+      end
+
+    reply = :gen_server.receive_response(request, 5_000)
+    assert {:known, {:error, :stale_consumer}} = Queue.response(exchange, token, reply)
+    eventually(fn -> match?(%{messages: 1, ready: 1, inflight: 0}, Queue.status(queue)) end)
+    assert {:ok, fresh} = Queue.register(queue, "reader", self())
+
+    assert {:ok, [{_, %{encoded_content: "recover"}, %{attempt: 2}}]} =
+             Queue.claim(queue, "reader", fresh, 1, 4096)
+  end
+
   test "one owner DOWN returns every associated claim once and removes finite associations" do
     queue = queue!()
     owner = actor()

@@ -483,6 +483,47 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     Queue.response(exchange, token, :gen_server.receive_response(request, 5_000))
   end
 
+  test "a queued settlement cannot retire a claim after the lease owner has died", context do
+    config = config(context)
+    queue = open!(config)
+    owner = spawn(fn -> Process.sleep(15_000) end)
+    monitor = Process.monitor(owner)
+    assert {:ok, lease} = Queue.register(queue, "reader", owner)
+    assert {:ok, _} = enqueue(queue, "recover", true)
+    assert {:ok, [{delivery, _, _}]} = Queue.claim(queue, "reader", lease, 1, 4096)
+    exchange = :ets.new(:exchange, [:public])
+
+    # The controller's settlement is ahead of the owner's DOWN in the
+    # mailbox, but has not been taken when the owner exits.
+    :ok = :sys.suspend(queue)
+
+    {request, token} =
+      try do
+        pending =
+          Queue.send_request(
+            queue,
+            exchange,
+            {:settle, "reader", lease, delivery.id, %Outcome.Retire{}}
+          )
+
+        Process.exit(owner, :kill)
+        assert_receive {:DOWN, ^monitor, :process, ^owner, :killed}, 1_000
+        pending
+      after
+        :ok = :sys.resume(queue)
+      end
+
+    reply = :gen_server.receive_response(request, 5_000)
+    assert {:known, {:error, :stale_consumer}} = Queue.response(exchange, token, reply)
+    :ok = GenServer.stop(queue)
+    queue = open!(config)
+    assert %{messages: 1, ready: 1, inflight: 0} = Queue.status(queue)
+    assert {:ok, fresh} = Queue.register(queue, "reader", self())
+
+    assert {:ok, [{_, %{encoded_content: "recover"}, %{attempt: 2}}]} =
+             Queue.claim(queue, "reader", fresh, 1, 4096)
+  end
+
   test "16 queued claims and 16 retires share two full sync barriers in FIFO order", context do
     for {mode, barriers} <- [serial: 32, burst: 2] do
       counts = :ets.new(:syncs, [:public])

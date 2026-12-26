@@ -876,7 +876,14 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   defp lease_controller(state, id, generation, caller) do
     case Map.fetch(state.consumers, id) do
       {:ok, %{generation: ^generation} = lease} ->
-        if caller in [lease.controller, lease.owner], do: :ok, else: {:error, :wrong_owner}
+        # A controller request can precede DOWN in the mailbox even when
+        # its lease anchor is already dead. Check at admission for both
+        # staged and single commands. Already admitted writes may commit.
+        cond do
+          caller not in [lease.controller, lease.owner] -> {:error, :wrong_owner}
+          not Process.alive?(lease.owner) -> {:error, :stale_consumer}
+          true -> :ok
+        end
 
       _ ->
         {:error, :stale_consumer}

@@ -290,6 +290,9 @@ classified the same way.
 
 Fencing kills the lease anchor, releases volatile claims, parks durable
 leases, detaches Links with `amqp:internal-error` and refuses new attaches.
+At admission the queue checks that the lease owner is still alive. This
+rejects a stale settlement even if it arrived before the owner's DOWN
+notification. Writes admitted before the owner died can still commit.
 Status reports `:unavailable` until probe and restoration complete.
 Fencing also abandons the queue's pending requests. Abandoned `enqueue` entries are settled first: a
 definitively not-executed publication receives its `Released` disposition
