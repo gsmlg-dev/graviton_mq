@@ -106,6 +106,7 @@ defmodule GravitonMQ.MQTTClient.PersistenceFaultTest do
 
   test "host ACK fails explicitly before PUBREC when synchronization fails", context do
     {client, socket} = connected!(context)
+    monitor = Process.monitor(client)
     assert :ok = Client.request(client, 1)
     # Independent wire PUBLISH, QoS2, packet ID 7, no properties.
     :ok = :gen_tcp.send(socket, <<0x34, 9, 0, 1, ?a, 0, 7, 0, "msg">>)
@@ -119,6 +120,7 @@ defmodule GravitonMQ.MQTTClient.PersistenceFaultTest do
     assert {:error, {:persistence, {:failed, :eio}}} = Client.ack(client, delivery)
     assert_receive {:graviton_mq, ^client, {:storage_error, {:failed, :eio}}}, 2_000
     assert {:error, :closed} = :gen_tcp.recv(socket, 0, 1_000)
+    assert_receive {:DOWN, ^monitor, :process, ^client, :normal}, 2_000
   end
 
   test "a crash after terminal-result synchronization recovers the outbox before any ordinary success",
@@ -227,6 +229,7 @@ defmodule GravitonMQ.MQTTClient.PersistenceFaultTest do
   test "a change that must be durable still commits before its wire effect after idle ticks",
        context do
     {client, socket} = connected!(context, tick_interval: 10)
+    monitor = Process.monitor(client)
     Process.sleep(100)
 
     :sys.replace_state(client, fn state ->
@@ -239,6 +242,7 @@ defmodule GravitonMQ.MQTTClient.PersistenceFaultTest do
 
     assert_receive {:graviton_mq, ^client, {:storage_error, {:failed, :eio}}}, 2_000
     assert {:error, :closed} = :gen_tcp.recv(socket, 0, 1_000)
+    assert_receive {:DOWN, ^monitor, :process, ^client, :normal}, 2_000
   end
 
   defp connected!(context, options \\ []) do
@@ -246,22 +250,24 @@ defmodule GravitonMQ.MQTTClient.PersistenceFaultTest do
     on_exit(fn -> :gen_tcp.close(listener) end)
     {:ok, port} = :inet.port(listener)
 
-    {:ok, client} =
-      Client.start_link(
-        client_id: "durable",
-        host: "127.0.0.1",
-        port: port,
-        observer: self(),
-        tick_interval: Keyword.get(options, :tick_interval, 60_000),
-        keep_alive: Keyword.get(options, :keep_alive, 30),
-        persistence: [
-          directory: Path.join(context.tmp_dir, "store"),
-          io: Keyword.get(options, :io, FaultIO)
-        ]
+    client =
+      start_supervised!(
+        {Client,
+         [
+           client_id: "durable",
+           host: "127.0.0.1",
+           port: port,
+           observer: self(),
+           tick_interval: Keyword.get(options, :tick_interval, 60_000),
+           keep_alive: Keyword.get(options, :keep_alive, 30),
+           persistence: [
+             directory: Path.join(context.tmp_dir, "store"),
+             io: Keyword.get(options, :io, FaultIO)
+           ]
+         ]},
+        restart: :temporary
       )
 
-    Process.unlink(client)
-    on_exit(fn -> if Process.alive?(client), do: GenServer.stop(client) end)
     {:ok, socket} = :gen_tcp.accept(listener, 2_000)
     {:ok, <<0x10, _::binary>>} = :gen_tcp.recv(socket, 0, 2_000)
     :ok = :gen_tcp.send(socket, <<0x20, 3, 0, 0, 0>>)
