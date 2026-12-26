@@ -14,6 +14,13 @@ defmodule GravitonMQ.AMQP10SASLTest.Auth do
            do: {:ok, {:user, "graviton-user"}},
            else: {:error, {:denied, credentials.password}}
 
+      :wait_for_monitor ->
+        receive do
+          {:monitored, ref} -> send(test, {:monitor_ready, self(), ref})
+        end
+
+        Process.sleep(:infinity)
+
       :sleep ->
         Process.sleep(:infinity)
 
@@ -151,7 +158,7 @@ defmodule GravitonMQ.AMQP10SASLTest do
         max_sasl_jobs: 1,
         auth_timeout: 3_000,
         sasl_timeout: 10_000,
-        auth_options: [mode: :sleep]
+        auth_options: [mode: :wait_for_monitor]
       )
 
     # Transport loss first, while the callback has only just started: the
@@ -159,8 +166,13 @@ defmodule GravitonMQ.AMQP10SASLTest do
     # the loss, not the deadline, that ends the callback.
     first = start_sleeping_auth!(broker)
     assert_receive {:authenticating, task, _credentials}, 1_000
-    started = System.monotonic_time(:millisecond)
+    # Monitor signals and ordinary messages from this test to the task
+    # are ordered. Wait for the task to observe the message before a
+    # different process can kill it in response to socket closure.
     monitor = Process.monitor(task)
+    send(task, {:monitored, monitor})
+    assert_receive {:monitor_ready, ^task, ^monitor}, 1_000
+    started = System.monotonic_time(:millisecond)
     :ok = :gen_tcp.close(first)
     assert_receive {:DOWN, ^monitor, :process, ^task, :killed}, 2_000
     assert System.monotonic_time(:millisecond) - started < 2_000
