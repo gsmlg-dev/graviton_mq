@@ -303,8 +303,10 @@ nothing here is exactly-once.
 `amqp10_status/1` adds `queue_requests` (pending count) and `queue_fences`
 (cumulative count). Each queue's value is a status map, `:unavailable`
 (fenced) or the new `:unresponsive` (not fenced, missed the status deadline).
-The caller queries the queues concurrently with a 900 ms deadline computed at
-entry, so the call returns within 1 second while queues are stuck. Caveat:
+The 750 ms queue deadline starts at public API entry, before supervisor and
+listener discovery. All queue requests share that deadline, reserving 250 ms
+of the one-second target for scheduler delay and collecting results. Blocking
+supervisor or listener calls can exceed this target. Also,
 the Manager round trip keeps its 5-second call timeout, so if the Manager
 itself is unresponsive, `amqp10_status/1` can still wait up to 5 seconds (and
 then reports `{:error, :not_running}`).

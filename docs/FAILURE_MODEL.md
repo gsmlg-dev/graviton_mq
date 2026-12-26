@@ -62,7 +62,7 @@ interoperability run.
   closes only its publishing Connection without a disposition. A fence
   settles the enqueues it abandons before it detaches the queue's Links, so
   `Released` reaches the publisher before its Detach. `amqp10_status/1`
-  answers within 1 second (900 ms for the concurrent queue part) and reports
+  targets 1 second (750 ms shared queue deadline from API entry) and reports
   a queue that misses it as `:unresponsive`; if the Manager itself is
   unresponsive, the call can still wait up to its 5-second timeout. See
   [AMQP10_BROKER.md](AMQP10_BROKER.md).

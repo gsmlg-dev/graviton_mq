@@ -159,6 +159,9 @@ defmodule GravitonMQ.AMQP10.G5ClauseTest do
     assert {:error, :attach_not_admitted} =
              Client.attach(second, 1, "same", :sender, address: Value.string("orders"))
 
+    # Proton writes the Attach and the observation to separate streams.
+    # Wait for the record, then also check the final count after peer exit.
+    eventually!(fn -> PeerProcess.snapshot(peer).output =~ ~r/"attached": "same".*\n/ end)
     assert length(Regex.scan(~r/"attached": "same"/, PeerProcess.snapshot(peer).output)) == 1
     opposite = attach!(second, 1, "same", :receiver)
     assert {:ok, request} = Client.request(second, 1, opposite, 1, 1_048_576)
@@ -194,8 +197,11 @@ defmodule GravitonMQ.AMQP10.G5ClauseTest do
     :ok = GenServer.stop(different)
     eventually!(fn -> PeerProcess.snapshot(peer).exit_status != nil end)
     eventually!(fn -> PeerProcess.snapshot(other_peer).exit_status != nil end)
-    assert %{exit_status: 0} = PeerProcess.snapshot(peer)
-    assert %{exit_status: 0} = PeerProcess.snapshot(other_peer)
+    assert %{exit_status: 0, output: output} = PeerProcess.snapshot(peer)
+    assert %{exit_status: 0, output: other} = PeerProcess.snapshot(other_peer)
+    # Original, opposite direction, successor and reattach after Detach.
+    assert length(Regex.scan(~r/"attached": "same"/, output)) == 4
+    assert length(Regex.scan(~r/"attached": "same"/, other)) == 1
   end
 
   defp broker! do

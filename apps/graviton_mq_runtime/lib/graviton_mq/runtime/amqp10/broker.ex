@@ -29,16 +29,16 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   def child_spec(configuration),
     do: %{id: __MODULE__, start: {__MODULE__, :start_link, [fn -> configuration end]}}
 
-  # Under the 1 s status bound (D14) the caller waits at most this long for
-  # the queues.
-  @status_deadline 900
+  # Include supervisor and listener discovery in the queue wait budget.
+  # Leave 250 ms of the 1 s target for scheduling and collecting replies.
+  @status_deadline 750
 
   # The Manager answers from its own state. The caller then asks every
   # unfenced queue concurrently under one deadline, so a stuck queue is
   # reported as :unresponsive and delays neither the caller nor the Manager.
   # Queue pids never leave this function.
-  def status(owner) when is_pid(owner) do
-    deadline = now() + @status_deadline
+  def status(owner, started \\ now()) when is_pid(owner) do
+    deadline = started + @status_deadline
     # The Manager writes into this exchange, so it must never be deleted
     # before that write: should this caller die, the table passes to the
     # Manager, which deletes it.

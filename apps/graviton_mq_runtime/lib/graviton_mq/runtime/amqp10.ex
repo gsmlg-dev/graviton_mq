@@ -4,6 +4,8 @@ defmodule GravitonMQ.Runtime.AMQP10 do
   alias GravitonMQ.Runtime.AMQP10.{Broker, Listener}
 
   def status(instance) do
+    started = System.monotonic_time(:millisecond)
+
     with {:ok, runtime} <- child(instance, GravitonMQ.Runtime.Supervisor),
          {:ok, amqp} <- child(runtime, GravitonMQ.Runtime.AMQP10.Supervisor),
          {:ok, broker} <- child(amqp, Broker),
@@ -15,7 +17,7 @@ defmodule GravitonMQ.Runtime.AMQP10 do
             _ -> []
           end)
 
-        {:ok, Map.put(Broker.status(broker), :listeners, listeners)}
+        {:ok, Map.put(Broker.status(broker, started), :listeners, listeners)}
       catch
         :exit, _ -> {:error, :not_running}
       end
