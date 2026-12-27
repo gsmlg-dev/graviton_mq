@@ -147,6 +147,42 @@ defmodule GravitonMQ.MQTT.BrokerQoS2Test do
     assert {:close, :receiver, 1, :unknown_packet_identifier} in effects
   end
 
+  test "a resumed PUBREC does not pass an earlier PUBLISH awaiting authorization" do
+    {state, _} = connect(new(), :old, "p", properties: [session_expiry_interval: 60])
+    before = %Publish{topic: "a", payload: "old", qos: 2, packet_id: 9}
+    {state, _} = event(state, :old, before)
+    {state, _} = Broker.transition(state, {:connection_down, :old, 1, :abnormal, 2})
+    {state, _} = connect(state, :new, "p", clean_start: false)
+    fresh = %{before | packet_id: 3, payload: "fresh"}
+
+    {state, [{:authorize, op, _, _}]} =
+      Broker.transition(state, {:packet, :new, 1, fresh, <<1>>, 3})
+
+    {state, []} = event(state, :new, %{before | dup: true}, 4)
+    {state, []} = event(state, :new, %{before | dup: true}, 5)
+    {state, effects} = Broker.transition(state, {:auth_result, op, 1, [:ok], 6})
+    assert [%Pubrec{packet_id: 3}, %Pubrec{packet_id: 9}] = sent(effects, :new, Pubrec)
+    assert state.sessions["p"].incoming_qos2 == %{3 => true, 9 => true}
+  end
+
+  test "a quota rejection waits for the preceding authorization at each QoS" do
+    for {qos, ack} <- [{1, Puback}, {2, Pubrec}] do
+      {state, _} = connect(new(max_prepared: 1), :peer)
+      first = %Publish{topic: "a", payload: "first", qos: qos, packet_id: 8}
+
+      {state, [{:authorize, op, _, _}]} =
+        Broker.transition(state, {:packet, :peer, 1, first, <<1>>, 2})
+
+      {state, []} = event(state, :peer, %{first | packet_id: 2}, 3)
+      {state, effects} = Broker.transition(state, {:auth_result, op, 1, [:ok], 4})
+
+      assert [%{packet_id: 8, reason_code: 0}, %{packet_id: 2, reason_code: 0x97}] =
+               sent(effects, :peer, ack)
+
+      refute Map.has_key?(state.connections.peer.incoming, 2)
+    end
+  end
+
   test "Receive Maximum is held through PUBCOMP rather than PUBREC" do
     {state, _} = connect(new(receive_maximum: 1), :publisher)
     {state, _} = event(state, :publisher, %Publish{topic: "a", payload: "", qos: 2, packet_id: 1})

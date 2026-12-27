@@ -47,7 +47,7 @@ defmodule GravitonMQ.AMQP10ClientRestartTest do
   test "only unsettled tags survive repeated client deaths and a new owner must reauthorize",
        %{broker: broker, options: options} do
     first = client!(options)
-    assert {:ok, 5} = op(first, Client.open_session(first, 5, incoming_window: 32))
+    assert {:ok, 5} = op(first, Client.open_session(first, 5, incoming_window: 128))
 
     assert {:ok, receiver} =
              op(
@@ -70,13 +70,13 @@ defmodule GravitonMQ.AMQP10ClientRestartTest do
     assert {:ok, link} =
              op(sender, Client.attach(sender, 1, "s", :sender, address: Value.string("orders")))
 
-    for n <- 1..16 do
+    for n <- 1..64 do
       {:ok, raw} = Message.encode_sections([{:data, Value.binary("private-body-#{n}")}])
       assert {:ok, %Outcome.Accepted{}} = op(sender, Client.send_message(sender, 1, link, raw))
     end
 
-    first_batch = deliveries(first, receiver, 16, false)
-    assert length(Enum.uniq_by(first_batch, &elem(&1, 1))) == 16
+    first_batch = deliveries(first, receiver, 64, false)
+    assert length(Enum.uniq_by(first_batch, &elem(&1, 1))) == 64
 
     refute File.read!(Path.join(options[:persistence][:directory], "checkpoint")) =~
              "private-body"
@@ -91,17 +91,17 @@ defmodule GravitonMQ.AMQP10ClientRestartTest do
       assert {:error, :invalid_delivery} = Client.settle(second, old, %Outcome.Accepted{})
     end
 
-    second_batch = deliveries(second, receiver, 16, true)
+    second_batch = deliveries(second, receiver, 64, true)
     assert pairs(second_batch) == pairs(first_batch)
     {_, _, settled} = Enum.at(second_batch, 8)
     assert {:ok, _} = op(second, Client.settle(second, settled, %Outcome.Accepted{}))
-    eventually!(fn -> status(broker).queues["orders"].messages == 15 end)
+    eventually!(fn -> status(broker).queues["orders"].messages == 63 end)
     stop!(second)
     eventually!(fn -> status(broker).suspended_links == 1 end)
 
     third = client!(options)
     restored!(third, receiver)
-    last = deliveries(third, receiver, 15, true)
+    last = deliveries(third, receiver, 63, true)
     assert pairs(last) == List.delete_at(pairs(first_batch), 8)
 
     for {_, _, ref} <- Enum.reverse(last) do

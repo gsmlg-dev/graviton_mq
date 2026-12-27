@@ -14,6 +14,7 @@ defmodule GravitonMQ.Client.AMQP10.Config do
           :host,
           :port,
           :transport,
+          :websocket_path,
           :tls_options,
           :observer,
           :container_id,
@@ -47,7 +48,9 @@ defmodule GravitonMQ.Client.AMQP10.Config do
 
     config = %{
       host: Keyword.get(options, :host, "localhost"),
-      port: Keyword.get(options, :port, if(transport == :tls, do: 5671, else: 5672)),
+      port:
+        Keyword.get(options, :port, Map.get(%{tcp: 5672, tls: 5671, ws: 80, wss: 443}, transport)),
+      websocket_path: Keyword.get(options, :websocket_path, "/amqp"),
       transport: transport,
       tls_options: Keyword.get(options, :tls_options, []),
       observer: Keyword.get(options, :observer),
@@ -68,7 +71,10 @@ defmodule GravitonMQ.Client.AMQP10.Config do
     reconnect = reconnect(Keyword.get(options, :reconnect, []))
 
     valid =
-      transport in [:tcp, :tls] and valid_host?(config.host) and
+      valid_host?(config.host) and
+        ((transport in [:tcp, :tls] and not Keyword.has_key?(options, :websocket_path)) or
+           (transport in [:ws, :wss] and
+              GravitonMQ.Client.WebSocket.valid_endpoint?(config.host, config.websocket_path))) and
         is_integer(config.port) and config.port in 1..65_535 and
         is_binary(container_id) and container_id != "" and String.valid?(container_id) and
         is_pid(config.observer) and valid_name?(config.name) and
@@ -194,8 +200,9 @@ defmodule GravitonMQ.Client.AMQP10.Config do
   defp valid_credit?({slots, bytes}), do: slots in 1..0x7FFF_FFFF and bytes in 1..0x7FFF_FFFF
   defp valid_credit?(_other), do: false
 
-  defp plain_transport?({:plain, _, _, _}, :tcp, allow_insecure_plain),
-    do: allow_insecure_plain == true
+  defp plain_transport?({:plain, _, _, _}, transport, allow_insecure_plain)
+       when transport in [:tcp, :ws],
+       do: allow_insecure_plain == true
 
   defp plain_transport?(_sasl, _transport, _allow_insecure_plain), do: true
 

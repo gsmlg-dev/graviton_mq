@@ -82,6 +82,91 @@ defmodule GravitonMQ.MQTTBroker.LegacyTest do
     assert_receive {:DOWN, ^monitor, :process, _, _}, 1000
   end
 
+  defmodule OrderedPolicy do
+    def authenticate(_credentials, _options), do: {:ok, :user}
+
+    def authorize(_principal, :publish, "blocked", options) do
+      send(options[:observer], {:authorizing, self()})
+
+      receive do
+        :allow -> :ok
+      end
+    end
+
+    def authorize(_principal, _action, _topic, _options), do: :ok
+  end
+
+  for version <- [:v5, :v3_1_1] do
+    @version version
+    test "broker defers a repeat #{version} PUBREC until the first decision" do
+      instance = broker(versions: [@version], auth: {OrderedPolicy, observer: self()})
+      socket = connect(instance, "publisher", if(@version == :v5, do: 5, else: 4), 2)
+      assert {:ok, %{reason_code: 0}, ""} = Packet.decode(packet(socket), @version)
+
+      original = %GravitonMQ.MQTT.Packet.Publish{
+        version: @version,
+        topic: "a",
+        payload: "unit",
+        qos: 2,
+        packet_id: 9
+      }
+
+      {:ok, old} = Packet.encode(original)
+      :ok = :gen_tcp.send(socket, old)
+      assert <<0x50, 2, 0, 9>> = packet(socket)
+
+      {:ok, fresh} = Packet.encode(%{original | topic: "blocked", packet_id: 3})
+      {:ok, replay} = Packet.encode(%{original | dup: true})
+      # PINGRESP confirms the broker has processed both PUBLISH packets.
+      :ok = :gen_tcp.send(socket, [fresh, replay, <<0xC0, 0>>])
+      assert_receive {:authorizing, worker}, 2000
+      assert <<0xD0, 0>> = packet(socket)
+      send(worker, :allow)
+      assert <<0x50, 2, 0, 3>> = packet(socket)
+      assert <<0x50, 2, 0, 9>> = packet(socket)
+      :ok = :gen_tcp.send(socket, <<0x62, 2, 0, 3, 0x62, 2, 0, 9>>)
+      assert <<0x70, 2, 0, 3>> = packet(socket)
+      assert <<0x70, 2, 0, 9>> = packet(socket)
+      :gen_tcp.close(socket)
+    end
+
+    test "WebSocket splits and coalesces large #{version} packets under a per-packet limit" do
+      instance = broker(versions: [@version], max_packet_size: 32_768)
+      assert {:ok, ws} = WS.init({:session, instance, {127, 0, 0, 1}})
+
+      {:ok, connect} =
+        Packet.encode(%GravitonMQ.MQTT.Packet.Connect{
+          version: @version,
+          client_id: "ws",
+          clean_start: true
+        })
+
+      assert {:ok, ^ws} = WS.handle_in({connect, opcode: :binary}, ws)
+      assert {:ok, %{reason_code: 0}, ""} = Packet.decode(push(ws), @version)
+
+      first = %GravitonMQ.MQTT.Packet.Publish{
+        version: @version,
+        topic: "a",
+        payload: :binary.copy("x", 30_000),
+        qos: 1,
+        packet_id: 7
+      }
+
+      {:ok, <<prefix::binary-size(30_000), tail::binary>>} = Packet.encode(first)
+      {:ok, next} = Packet.encode(%{first | packet_id: 3})
+      assert {:ok, ^ws} = WS.handle_in({prefix, opcode: :binary}, ws)
+      assert {:ok, ^ws} = WS.handle_in({tail <> next, opcode: :binary}, ws)
+
+      for id <- [7, 3] do
+        assert <<0x40, 2, ^id::16>> = push(ws)
+      end
+
+      assert {:ok, ^ws} = WS.handle_in({<<0xC0, 0>>, opcode: :binary}, ws)
+      assert <<0xD0, 0>> = push(ws)
+      WS.terminate(:normal, ws)
+    end
+  end
+
   defp push(ws) do
     assert_receive {:mqtt_ws_write, _, _, _} = msg, 1000
     {:gaoxy_push, {:binary, bytes}, {pid, ref}, ^ws} = WS.handle_info(msg, ws)

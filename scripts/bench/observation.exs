@@ -26,7 +26,10 @@ defmodule GravitonMQBench.Observation do
              :enqueue,
              :group_commit,
              :claim_group_commit,
-             :retire_group_commit
+             :retire_group_commit,
+             :mixed_group_commit,
+             :publisher_wait,
+             :publisher_probe
            ] do
     duration(table, op, m.duration)
 
@@ -34,6 +37,7 @@ defmodule GravitonMQBench.Observation do
       :group_commit -> record(table, :group_size, m.count)
       :claim_group_commit -> record(table, :claim_group_size, m.count)
       :retire_group_commit -> record(table, :retire_group_size, m.count)
+      :mixed_group_commit -> record(table, :mixed_group_size, m.count)
       _ -> :ok
     end
   end

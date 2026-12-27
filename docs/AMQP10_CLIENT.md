@@ -5,6 +5,14 @@ broker runtime, storage, listeners, or a broker Application. It shares the
 pure AMQP Endpoint and SessionEngine with the broker role. Starting
 a client opens an outgoing network connection; it does not start a broker.
 
+For WebSocket connections start the host-provided `:http_web_socket`
+application first. Select `transport: :ws` (port 80) or `:wss` (443, verified
+TLS), with `websocket_path: "/amqp"` by default. The path is part of the
+checkpoint identity. The HTTP driver must support acknowledged sends and
+receives. A missing driver returns `{:error, :http_web_socket_unavailable}`.
+Use the [amqp subprotocol](AMQP10_BROKER.md#optional-websocket-endpoint).
+The existing SASL and AMQP operations are unchanged.
+
 ```elixir
 alias GravitonMQ.AMQP10.{Outcome, Value}
 alias GravitonMQ.AMQP10Client, as: Client
@@ -100,7 +108,7 @@ ANONYMOUS/PLAIN (S2, 2026-11-12, unreleased): `sasl: :anonymous |
 authzid: id}`. The password may be a zero-arity function; it runs once per
 connect in the owner, after the socket connects and before the `sasl_timeout`
 deadline (default 5,000 ms, 1..10,000) is armed, so it must return promptly.
-PLAIN over `transport: :tcp` requires `allow_insecure_plain: true`; invalid
+PLAIN over `:tcp` or `:ws` requires `allow_insecure_plain: true`; invalid
 values and PLAIN credentials whose sasl-init would exceed the 512-octet SASL
 frame fail `start_link/1` with `{:error, :invalid_options}`. The sasl-init
 hostname is the configured Open `hostname` (or absent). A SASL client never
@@ -114,11 +122,12 @@ the connection lifetime; an evaluated provider result does not outlive
 sasl-init. EXTERNAL, SCRAM and the TLS-upgrade header are not implemented.
 
 The current profile also uses format-zero messages, nontransactional unsettled sender/receiver-first settlement,
-static termini and no filters. Only a receiving Link can request a durable Source.
+static termini and no filters. Either role can request a recoverable peer terminus.
 Unsupported negotiation is rejected explicitly. Reconnect is opt-in (below).
 On the original Session, only quiescent Links support suspend and reattach.
-[Receiver Link recovery](#receiver-link-recovery) can preserve up to 16 unsettled
-tags across Connections. For [client process restart](#client-process-restart),
+[Receiver Link recovery](#receiver-link-recovery) and
+[sender Link recovery](#sender-link-recovery) can preserve up to 64 unsettled
+tags per Link across Connections. For [client process restart](#client-process-restart),
 enable the optional local checkpoint.
 Broker queue persistence is a separate responsibility. General homogeneous arrays and all scalar wire
 families are available; application properties still require simple scalar/null
@@ -131,7 +140,7 @@ This bounded profile does not claim every AMQP 1.0 feature.
 A reconnect is a **new AMQP Connection**: new socket, a full TLS handshake,
 a new SASL exchange, a new protocol header and Open. The Sessions and Links on
 it have fresh handles and delivery IDs. By default the peer discards Link
-state on disconnect. A receiver can explicitly negotiate the bounded
+state on disconnect. Either role can explicitly negotiate its bounded
 recovery profile below. Delivery remains at least once. Deduplicate by an
 application identity when processing has external effects.
 
@@ -234,8 +243,11 @@ must enable [recoverable Links](AMQP10_BROKER.md#recoverable-links).
 The Source requests `link-detach` expiry. Add `durable_terminus: true`
 to request `durable=2`. The default is volatile. A memory-only broker
 refuses a durable Source. The client refuses a downgrade or missing map.
-Each opted-in Link can hold up to 16 unsettled tags, subject to the Session's
-reserved incoming bytes, available credit and the negotiated frame size.
+Each opted-in Link can hold up to 64 unsettled tags if both endpoints
+allow frames of at least 4 KiB and the local writer has at least 4 KiB
+of control capacity after its 512-byte reserve. Smaller limits cap the
+active window at 16. Session byte budgets, credit and the actual encoded
+Attach size apply independently.
 For example, with a 64 KiB message cap, 16 slots reserve 1 MiB. Large names
 or long tags can prevent a complete Attach fitting a 512-byte frame.
 An oversized map fails as a whole. No tags are silently dropped.
@@ -243,9 +255,9 @@ An oversized map fails as a whole. No tags are silently dropped.
 By default the client keeps copied tags and broker identity only in memory.
 A changed container produces `{:error, :remote_container_changed}`
 before tags leave the client. A reconnect Attach includes a complete map of
-binary tags with null state, including an explicit empty map when applicable.
-Each side may report up to 16 tags. The receiver forgets local-only tags
-and ignores sender-only tags without granting them replay. Absence from the
+binary tags with null state or a Received position, including an explicit
+empty map when applicable. Each side may report up to 64 tags. The receiver
+forgets local-only tags and ignores sender-only tags without granting replay. Absence from the
 map does not prove acceptance. Only common tags resume. Each needs new
 credit. A full replay has
 `metadata.resumed == true`, its original `metadata.delivery_tag` and a fresh
@@ -255,8 +267,56 @@ references are invalid. No implicit retry occurs for interrupted publications.
 Inspect each `{:restored, ...}` result. An expired or unavailable Source,
 revoked permission or changed principal can require a new declaration.
 The broker's durable lease alone cannot restore a dead client process.
-Nonzero replay offsets, incomplete maps and sender-initiated recovery remain
-outside this profile.
+Incomplete unsettled maps and terminal delivery states in maps are unsupported.
+
+For a partially received Transfer the live client can retain one first
+fragment per receiver, up to 64 KiB. The next Attach can request a suffix
+by AMQP section number and byte offset. A peer that chooses to resume there
+must echo the exact Received position on the first resumed Transfer. The
+client assembles the retained prefix and the suffix once, then forgets the
+prefix. An explicit replay from zero replaces the prefix. When a position
+is unavailable or would exceed the frame limit, the client requests replay
+from zero. Only complete messages reach the observer.
+
+### Sender Link recovery
+
+Use a stable container identity and set `resume_timeout: 30` on a sender
+to request a recoverable Target with `link-detach` expiry. The timeout range
+is 1–300 seconds. The GravitonMQ broker supports volatile Target recovery
+for interrupted transfers. A persistent local checkpoint does not make the
+peer's Target durable. Request `durable_terminus: true` only from a peer
+that supports `durable=2`. A mismatched address, timeout, expiry or durability
+fails the Link. Ordinary senders retain their previous behavior.
+
+1. On each `send_message/5` supply `delivery_tag: Value.binary(bytes)` with
+   at most 32 bytes. Choose a distinct tag per unsettled publication. Retain
+   the original complete encoded message in your application. The client
+   records the tag and a SHA-256 digest before transmission. It never saves
+   the publication body to disk. A publication interrupted after emission
+   can still finish with an unknown result.
+2. After reconnection inspect the observer's Link restoration result, then
+   `{:sender_recovery, sid, link, %{resumable: shared, unknown: missing}}`.
+   Both lists contain AMQP binary tags in original admission order. A failed
+   restoration can report every retained tag as unknown. A changed container
+   cannot receive the saved tags. Target-only tags are ignored. An absent
+   tag provides no evidence of acceptance or rejection.
+3. For each shared tag call
+   `resume_message(client, sid, link, tag, original_encoded_message, options)`.
+   The options default to `[]`. The client verifies the full digest, then
+   honors the receiver's position, fresh credit, session window and new
+   delivery ID. Supplying only a suffix, a different message or a tag outside
+   the agreed set fails admission. Use fresh delivery tags for new traffic
+   after all required resumes have started. If the original bytes are
+   unavailable, detach and reconcile the outcome at the application level.
+4. Wait for the new operation's own result. There is no automatic resend or
+   second completion of the old operation. For persistent publication
+   reports, choose a separate `recovery_id` for each attempt. Only send an
+   unknown publication as a new delivery if the application can tolerate
+   duplicates. Use a stable business identity for deduplication.
+
+The implementation follows [AMQP Transport §2.6.13](https://docs.oasis-open.org/amqp/core/v1.0/os/amqp-core-transport-v1.0-os.html)
+for complete maps. See the [controlled network tests](../apps/graviton_mq_client/test/amqp10_reconnect_test.exs)
+and [independent Proton codec peer](../apps/graviton_mq_client/test/support/amqp_sender_recovery_peer.py).
 
 ### Replacing a receiver Session
 
@@ -282,9 +342,9 @@ allowed. The new ID must be an unused unsigned 32-bit integer.
    During replacement, new Sessions, new attachments and another replacement
    return `{:error, :restoring}`. Each recovered receiver requires fresh
    `request/5`, even with `reconnect_credit` configured.
-4. For a partial Transfer the receiver keeps only its tag and discards
-   buffered bytes. A shared tag restarts at byte zero. Only the complete
-   message reaches the observer. Settle with its new reference.
+4. For a partial Transfer the receiver may offer a saved in-memory
+   prefix. A full replay also remains valid. Only the complete message
+   reaches the observer. Settle with its new reference.
 
 An End operation timeout reports `{:unknown, :timeout}` once. The client keeps
 the new identity reserved until the peer answers or the connection closes.
@@ -305,8 +365,8 @@ must exist. Use a private directory for one owner on local storage. See
 [Linux lock modes](qualification/2026-12-26-linux-locks.md). The default
 is no checkpoint. The default checkpoint limit is 8 MiB and `:max_bytes`
 accepts 256–67,108,864 bytes. Budget for every declared Session and Link,
-the maximum 16 tags per resumable receiver and unacknowledged publication
-reports. Synchronous file and directory flushes add latency. A full store
+up to 64 tags per resumable Link, 32 additional digest bytes per sender
+tag, encoding overhead and unacknowledged publication reports. Synchronous file and directory flushes add latency. A full store
 stops the client just like another failed write.
 
 Top-level client options must have unique keys. Duplicate keys fail with
@@ -323,7 +383,10 @@ record remains available. Persistent mode requires a nonempty UTF-8 peer
 container of up to 255 bytes.
 
 The file also contains successful Session and Link declarations, queue
-addresses and copied unsettled tags. It never contains credentials, payloads,
+addresses, copied unsettled tags and sender digests. Version 0.6.0
+checkpoints remain readable. Do not downgrade a checkpoint containing
+resumable senders or more than 16 tags on one Link. Keep a pre-upgrade
+backup for rollback. The file never contains credentials, payloads,
 old credit, channels, handles, delivery IDs or process references.
 Each change is synchronized before its success, delivery or restoration
 notification. Detach and End remove declarations before sending the command.
@@ -343,14 +406,15 @@ An abort removes the tag without delivering partial bytes. Delivery remains
 at least once.
 
 For optional publication tracking, pass a unique non-secret binary
-`recovery_id` of 1–64 bytes to `send_message/5`. It is local to this client.
+`recovery_id` of 1–64 bytes to `send_message/5` or `resume_message/6`.
+It is local to this client.
 The ID is synchronized before the first write. A terminal outcome class
 is synchronized before ordinary completion. On every process restart the
 observer gets `{:recovered_publication, id, result}` before dialing. The
 result is `:accepted`, `:released`, `:rejected`, `:modified`, `:failed`
 (before emission), `{:outcome_known, class}` (settlement interrupted) or
 `:unknown`. A crash with a pending record is always unknown. No publication
-is retransmitted, including an unknown send. Reconcile such results with
+is retransmitted automatically, including an unknown send. Reconcile such results with
 the application before deciding whether to retry. Details such as peer
 annotations and error text remain live-only. Without a recovery ID there
 is no persistent publication report.
@@ -376,8 +440,9 @@ options. An entry is added only when the host's `open_session/3` or
 `attach/5` completes `{:ok, _}`, and removed when the host admits
 `end_session/2`, `detach/3` or `suspend/3` or the peer ends or detaches that item (with or
 without an error). An operation in flight at the loss gets its own
-`{:unknown | :error, _}` result and is not restored. The intent stores no message bytes, credit or credentials.
-Recoverable receivers add the peer identity and up to 16 delivery tags.
+`{:unknown | :error, _}` result and is not restored. The intent stores no credit or credentials.
+Recoverable Links add the peer identity and up to 64 tags. A sender retains
+one digest per tag. A receiver can retain one bounded volatile prefix.
 The number of entries is bounded by `max_sessions` × `max_links`.
 
 After each successful Open of a reconnect, Sessions are reopened in ascending
@@ -425,7 +490,7 @@ Each grant counts separately in `restore_complete`. A successful report
 contains `{:ok, actual_slots}` according to the normal message-size and
 Session limits. A failed grant reports `{:error, :demand_not_admitted}`
 and leaves the receiver attached for a manual request with a smaller budget.
-The client never replays publications. Retrying an `{:unknown, _}` send can
+The client never automatically replays publications. Retrying an `{:unknown, _}` send can
 duplicate it. Use a stable application identity such as Properties
 `message-id` for deduplication, settle redeliveries through their new
 references and re-declare failed Sessions and Links.

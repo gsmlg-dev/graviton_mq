@@ -3,6 +3,35 @@ defmodule GravitonMQ.Runtime.AMQP10 do
 
   alias GravitonMQ.Runtime.AMQP10.{Broker, Listener}
 
+  @doc false
+  def web_socket(instance, peer, secure) when is_boolean(secure) do
+    with {:ok, runtime} <- child(instance, GravitonMQ.Runtime.Supervisor),
+         {:ok, amqp} <- child(runtime, GravitonMQ.Runtime.AMQP10.Supervisor),
+         {:ok, broker} <- child(amqp, Broker),
+         {:ok, authenticator} <- child(amqp, GravitonMQ.Runtime.AMQP10.Authenticator),
+         {:ok, supervisor} <- child(amqp, :connections),
+         config <- GenServer.call(broker, :web_socket_config),
+         true <-
+           secure or config.sasl.mode == :disabled or config.sasl.allow_insecure_plain or
+             "PLAIN" not in config.sasl.mechanisms,
+         config <- put_in(config, [:sasl, :authenticator], authenticator),
+         transport <- if(secure, do: :wss, else: :ws),
+         {:ok, reader} <-
+           DynamicSupervisor.start_child(
+             supervisor,
+             {GravitonMQ.Runtime.AMQP10.Connection,
+              {Map.put(config, :peer, peer), broker, transport}}
+           ) do
+      monitor = Process.monitor(reader)
+      send(reader, {:accepted, self()})
+      {:ok, %{reader: reader, monitor: monitor}}
+    else
+      _ -> {:error, :unavailable}
+    end
+  catch
+    :exit, _ -> {:error, :unavailable}
+  end
+
   def status(instance) do
     started = System.monotonic_time(:millisecond)
 

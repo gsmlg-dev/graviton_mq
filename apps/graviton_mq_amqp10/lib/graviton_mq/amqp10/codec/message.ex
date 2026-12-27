@@ -20,6 +20,7 @@ defmodule GravitonMQ.AMQP10.Codec.Message do
   alias GravitonMQ.AMQP10.Codec.Limits
   alias GravitonMQ.AMQP10.Codec.Value, as: WireValue
   alias GravitonMQ.AMQP10.Message
+  alias GravitonMQ.AMQP10.DeliveryState.Received, as: DeliveryStateReceived
   alias GravitonMQ.AMQP10.Value
   alias GravitonMQ.AMQP10.Value.Described
 
@@ -165,6 +166,55 @@ defmodule GravitonMQ.AMQP10.Codec.Message do
       error ->
         error
     end
+  end
+
+  @doc false
+  # Positions refer to original encoded sections, including descriptor and
+  # constructor. Do not re-encode the bare message to calculate an offset.
+  def received_position(prefix) when is_binary(prefix) and byte_size(prefix) in 1..65_536 do
+    scan_position(prefix, nil, nil, 0, 0, Limits.default().max_zero_width_elements)
+  end
+
+  def received_position(_), do: :error
+
+  @doc false
+  def resume_offset(raw, %DeliveryStateReceived{
+        section_number: %Value{type: :uint, value: number},
+        section_offset: %Value{type: :ulong, value: offset}
+      })
+      when is_binary(raw) and is_integer(number) and number >= 0 and is_integer(offset) and
+             offset >= 0 do
+    scan_position(raw, {number, offset}, nil, 0, 0, Limits.default().max_zero_width_elements)
+  end
+
+  def resume_offset(_, _), do: :error
+
+  defp scan_position(<<>>, nil, _, n, _, _), do: position(n, 0)
+  defp scan_position(<<>>, {n, 0}, _, n, total, _), do: {:ok, total}
+  defp scan_position(<<>>, _, _, _, _, _), do: :error
+
+  defp scan_position(input, requested, previous, n, total, budget) do
+    limits = Limits.default()
+
+    with :ok <- section_count(n + 1, limits, :value_decode),
+         {:ok, {name, _}, rest, budget} <- decode_section_bounded(input, limits, budget),
+         {:ok, next} <- order(name, previous, :value_decode, :malformed) do
+      size = byte_size(input) - byte_size(rest)
+
+      case requested do
+        {^n, offset} when offset <= size -> {:ok, total + offset}
+        {^n, _} -> :error
+        _ -> scan_position(rest, requested, next, n + 1, total + size, budget)
+      end
+    else
+      {:more, _} when is_nil(requested) -> position(n, byte_size(input))
+      _ -> :error
+    end
+  end
+
+  defp position(n, offset) do
+    {:ok,
+     %DeliveryStateReceived{section_number: Value.uint(n), section_offset: Value.ulong(offset)}}
   end
 
   defp read_sections(<<>>, _limits, _previous, _count, acc, _budget),

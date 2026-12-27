@@ -485,6 +485,288 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
     end
   end
 
+  describe "sender recovery" do
+    test "common tags require explicit matching replay and new credit, missing tags stay unknown" do
+      {listener, client, socket, link} = resumable_sender!()
+      [a, b, extra] = Enum.map(~w(hold lost extra), &Value.binary/1)
+      raw = <<0, 83, 117, 160, 3, "one">>
+      assert {:error, :send_not_admitted} = Client.send_message(client, 1, link, raw)
+      assert {:error, :resume_not_admitted} = Client.resume_message(client, 1, link, a, raw)
+      assert {:ok, op} = Client.send_message(client, 1, link, raw, delivery_tag: a)
+      assert {:ok, other} = Client.send_message(client, 1, link, raw, delivery_tag: b)
+
+      assert {:error, :send_not_admitted} =
+               Client.send_message(client, 1, link, raw, delivery_tag: b)
+
+      for tag <- [
+            Map.put(a, :extra, :not_a_wire_field),
+            Value.string("malformed"),
+            Value.binary(:binary.copy(<<1>>, 33))
+          ] do
+        assert {:error, :send_not_admitted} =
+                 Client.send_message(client, 1, link, raw, delivery_tag: tag)
+      end
+
+      :ok = :gen_tcp.send(socket, grant(3))
+      assert {%Transfer{delivery_tag: ^a}, ^raw} = recv_transfer!(socket)
+      assert {%Transfer{delivery_tag: ^b}, ^raw} = recv_transfer!(socket)
+      socket = restore_sender!(listener, client, socket, [a, b], [extra, a])
+      assert_receive {:graviton_mq, ^client, {:operation, ^op, {:unknown, _}}}, 1_000
+      assert_receive {:graviton_mq, ^client, {:operation, ^other, {:unknown, _}}}, 1_000
+
+      assert_receive {:graviton_mq, ^client,
+                      {:sender_recovery, 1, ^link, %{resumable: [^a], unknown: [^b]}}},
+                     1_000
+
+      for {tag, body} <- [{extra, raw}, {b, raw}, {a, raw <> "!"}, {a, :bad}] do
+        assert {:error, :resume_not_admitted} = Client.resume_message(client, 1, link, tag, body)
+      end
+
+      assert {:error, :send_not_admitted} =
+               Client.send_message(client, 1, link, raw, delivery_tag: a)
+
+      assert {:error, :send_not_admitted} =
+               Client.send_message(client, 1, link, raw, delivery_tag: b)
+
+      assert {:error, :resume_not_admitted} =
+               Client.resume_message(client, 1, link, a, raw, delivery_tag: b)
+
+      assert {:ok, current} = Client.resume_message(client, 1, link, a, raw)
+      assert [] == drain_frames(socket)
+      :ok = :gen_tcp.send(socket, grant(1))
+
+      assert {%Transfer{delivery_tag: ^a, delivery_id: id, resume: %Value{value: true}}, ^raw} =
+               recv_transfer!(socket)
+
+      refute_received {:graviton_mq, ^client, {:operation, ^current, _}}
+      :ok = :gen_tcp.send(socket, accept(id))
+      assert_receive {:graviton_mq, ^client, {:operation, ^current, {:ok, %Accepted{}}}}, 1_000
+      assert {:error, :resume_not_admitted} = Client.resume_message(client, 1, link, a, raw)
+      restore_sender!(listener, client, socket, [], [])
+    end
+
+    test "a resume without credit survives another loss, unlike a never emitted ordinary send" do
+      {listener, client, socket, link} = resumable_sender!()
+      [a, b] = Enum.map(~w(issued queued), &Value.binary/1)
+      :ok = :gen_tcp.send(socket, grant(1))
+      assert {:ok, _} = Client.send_message(client, 1, link, "first", delivery_tag: a)
+      assert {%Transfer{}, "first"} = recv_transfer!(socket)
+      assert {:ok, unsent} = Client.send_message(client, 1, link, "second", delivery_tag: b)
+      socket = restore_sender!(listener, client, socket, [a], [a])
+      assert_receive {:graviton_mq, ^client, {:operation, ^unsent, {:error, _}}}, 1_000
+      assert {:ok, later} = Client.resume_message(client, 1, link, a, "first", timeout: 50)
+      assert_receive {:graviton_mq, ^client, {:operation, ^later, {:error, :timeout}}}, 1_000
+      assert {:ok, _} = Client.resume_message(client, 1, link, a, "first")
+      socket = restore_sender!(listener, client, socket, [a], [a])
+      assert {:ok, _} = Client.resume_message(client, 1, link, a, "first")
+      :ok = :gen_tcp.send(socket, grant(1))
+      assert {%Transfer{resume: %Value{value: true}}, "first"} = recv_transfer!(socket)
+    end
+
+    test "the sender rejects a changed peer without exposing the previous delivery tag" do
+      {listener, client, socket, link} = resumable_sender!()
+      tag = Value.binary("sender-private")
+      :ok = :gen_tcp.send(socket, grant(1))
+      assert {:ok, _} = Client.send_message(client, 1, link, "held", delivery_tag: tag)
+      assert {%Transfer{}, "held"} = recv_transfer!(socket)
+      socket = restore_session!(listener, client, socket, "other")
+
+      assert_receive {:graviton_mq, ^client,
+                      {:restored, {:link, 1, ^link}, {:error, :remote_container_changed}}},
+                     1_000
+
+      assert_receive {:graviton_mq, ^client,
+                      {:sender_recovery, 1, ^link, %{resumable: [], unknown: [^tag]}}},
+                     1_000
+
+      assert [] == drain_frames(socket)
+    end
+
+    test "the sender refuses a downgraded, moved, expired or incomplete Target" do
+      for change <- [
+            &put_in(&1.target.durable, Value.uint(0)),
+            &put_in(&1.target.address, Value.string("other")),
+            &put_in(&1.target.timeout, Value.uint(42)),
+            &%{&1 | incomplete_unsettled: Value.boolean(true)},
+            &%{&1 | unsettled: nil}
+          ] do
+        {listener, client, socket, link} = resumable_sender!(true)
+        socket = restore_session!(listener, client, socket, "peer")
+        assert %Attach{unsettled: %Value{value: []}} = attach = recv_pdu!(socket)
+        :ok = :gen_tcp.send(socket, sender_reply(change.(attach)))
+
+        assert_receive {:graviton_mq, ^client,
+                        {:restored, {:link, 1, ^link}, {:error, :unsupported_link}}},
+                       1_000
+
+        assert %Detach{} = recv_pdu!(socket)
+      end
+    end
+
+    @tag :tmp_dir
+    test "process restart restores only the tag and digest and keeps operation reports separate",
+         %{tmp_dir: dir} do
+      {listener, client, socket, link} = resumable_sender!(true, persistence: [directory: dir])
+      tag = Value.binary("sender-tag")
+      raw = "private-payload-never-saved"
+      :ok = :gen_tcp.send(socket, grant(1))
+
+      assert {:ok, _} =
+               Client.send_message(client, 1, link, raw,
+                 delivery_tag: tag,
+                 recovery_id: "original"
+               )
+
+      assert {%Transfer{}, ^raw} = recv_transfer!(socket)
+      kill!(client)
+      snapshot = File.read!(Path.join(dir, "checkpoint"))
+      assert snapshot =~ tag.value
+      assert :binary.match(snapshot, :crypto.hash(:sha256, raw)) != :nomatch
+      refute snapshot =~ raw
+
+      second = restart_client!(listener, dir)
+
+      assert_receive {:graviton_mq, ^second, {:recovered_publication, "original", :unknown}},
+                     5_000
+
+      socket = restore_sender!(listener, second, socket, [tag], [tag])
+
+      assert {:error, :resume_not_admitted} =
+               Client.resume_message(second, 1, link, tag, "forged")
+
+      assert {:ok, op} = Client.resume_message(second, 1, link, tag, raw, recovery_id: "retry")
+      :ok = :gen_tcp.send(socket, grant(1))
+
+      assert {%Transfer{delivery_id: id, resume: %Value{value: true}}, ^raw} =
+               recv_transfer!(socket)
+
+      :ok = :gen_tcp.send(socket, accept(id))
+      assert_receive {:graviton_mq, ^second, {:operation, ^op, {:ok, %Accepted{}}}}, 5_000
+      kill!(second)
+      third = restart_client!(listener, dir)
+      assert_receive {:graviton_mq, ^third, {:recovered_publication, "original", :unknown}}, 5_000
+      assert_receive {:graviton_mq, ^third, {:recovered_publication, "retry", :accepted}}, 5_000
+      restore_sender!(listener, third, socket, [], [])
+    end
+
+    @tag :tmp_dir
+    test "invalid sender checkpoint records fail before dialing", %{tmp_dir: dir} do
+      alias GravitonMQ.Client.CheckpointStore
+      {listener, client, _, _} = resumable_sender!(false, persistence: [directory: dir])
+      GenServer.stop(client)
+      opts = restart_options(listener, dir)
+      Process.flag(:trap_exit, true)
+      digest = :crypto.hash(:sha256, "test")
+
+      for records <- [
+            ["no digest"],
+            [{"bad", <<0::248>>}],
+            [{"duplicate", digest}, {"duplicate", <<0::256>>}],
+            [{:invalid, digest}],
+            [{:binary.copy("a", 33), digest}],
+            for(n <- 0..64, do: {<<n>>, digest})
+          ] do
+        assert {:ok, store, {1, binding, peer, _, _}} =
+                 CheckpointStore.open([directory: dir], <<"GMAQ", 1>>)
+
+        bad = {"out", :sender, "q", nil, nil, 30, false, records}
+
+        assert {:ok, store} =
+                 CheckpointStore.commit(store, {1, binding, peer, %{1 => {[], [bad]}}, %{}})
+
+        :ok = CheckpointStore.close(store)
+        assert {:error, {:persistence, :invalid_checkpoint}} = Client.start_link(opts)
+      end
+
+      assert {:error, :timeout} = :gen_tcp.accept(listener, 50)
+    end
+
+    @tag :tmp_dir
+    test "a failed sender checkpoint cannot release the first Transfer", %{tmp_dir: dir} do
+      {listener, client, socket, link} = resumable_sender!(false, persistence: [directory: dir])
+      :ok = :gen_tcp.send(socket, grant(1))
+      File.mkdir!(Path.join(dir, ".checkpoint.pending"))
+
+      assert {:error, {:persistence, _}} =
+               Client.send_message(client, 1, link, "hold", delivery_tag: Value.binary("tag"))
+
+      assert {:error, :closed} = :gen_tcp.recv(socket, 0, 1_000)
+      File.rmdir!(Path.join(dir, ".checkpoint.pending"))
+      second = restart_client!(listener, dir)
+      restore_sender!(listener, second, socket, [], [])
+    end
+  end
+
+  defp resumable_sender!(durable \\ false, opts \\ []) do
+    {listener, client} = client!(Keyword.merge([reconnect: [max_attempts: 1, delay: 10]], opts))
+    socket = handshake!(listener, client)
+    session!(client, socket, 1)
+    link = {Value.string("out"), :sender}
+
+    assert {:ok, op} =
+             Client.attach(client, 1, "out", :sender,
+               address: Value.string("q"),
+               resume_timeout: 30,
+               durable_terminus: durable
+             )
+
+    assert %Attach{unsettled: nil, target: %Target{timeout: %Value{value: 30}}} =
+             local = recv_pdu!(socket)
+
+    assert local.target.durable == Value.uint(if(durable, do: 2, else: 0))
+    assert local.target.expiry_policy == Value.symbol("link-detach")
+    :ok = :gen_tcp.send(socket, sender_reply(local))
+    assert_receive {:graviton_mq, ^client, {:operation, ^op, {:ok, ^link}}}, 1_000
+    {listener, client, socket, link}
+  end
+
+  defp restore_sender!(listener, client, socket, sent, remote) do
+    socket = restore_session!(listener, client, socket, "peer")
+    assert %Attach{} = local = recv_pdu!(socket)
+    assert local.unsettled == unsettled(sent)
+    :ok = :gen_tcp.send(socket, sender_reply(%{local | unsettled: unsettled(remote)}))
+    assert_receive {:graviton_mq, ^client, {:restore_complete, %{restored: 2, failed: 0}}}, 1_000
+    socket
+  end
+
+  defp sender_reply(local),
+    do:
+      frame(%{
+        local
+        | handle: Value.uint(9),
+          role: Value.boolean(true),
+          initial_delivery_count: nil
+      })
+
+  defp grant(credit),
+    do:
+      frame(%Flow{
+        next_incoming_id: Value.uint(0),
+        incoming_window: Value.uint(16),
+        next_outgoing_id: Value.uint(0),
+        outgoing_window: Value.uint(16),
+        handle: Value.uint(9),
+        delivery_count: Value.uint(0),
+        link_credit: Value.uint(credit)
+      })
+
+  defp accept(id),
+    do:
+      frame(%Disposition{
+        role: Value.boolean(true),
+        first: id,
+        settled: Value.boolean(true),
+        state: %Accepted{}
+      })
+
+  defp recv_transfer!(socket) do
+    assert {:ok, <<size::32>>} = :gen_tcp.recv(socket, 4, 1_000)
+    assert {:ok, rest} = :gen_tcp.recv(socket, size - 4, 1_000)
+    assert {:ok, frame, <<>>} = Frame.decode(<<size::32, rest::binary>>)
+    assert {:ok, %Transfer{} = pdu, payload} = Performative.decode(frame.body)
+    {pdu, payload}
+  end
+
   describe "restoration" do
     test "host tags are rejected and reconnect never exposes an unsettled tag to a changed peer" do
       {listener, client, socket, link} = resumable_receiver!()
@@ -513,12 +795,12 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
       assert [] == drain_frames(socket)
     end
 
-    test "durability requires a resumable receiver and a matching Source on reconnect" do
+    test "durability requires a resumable Link and a matching Source on reconnect" do
       {listener, client, socket, link} = resumable_receiver!(true)
 
       for {role, options} <- [
             {:receiver, [durable_terminus: true]},
-            {:sender, [durable_terminus: true, resume_timeout: 30]},
+            {:sender, [durable_terminus: true]},
             {:receiver, [durable_terminus: 2, resume_timeout: 30]}
           ] do
         assert {:error, :attach_not_admitted} =
@@ -574,6 +856,111 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
       assert_receive {:graviton_mq, ^client, {:operation, ^operation, {:ok, %Accepted{}}}}, 1_000
       assert %Disposition{first: %Value{value: 0}} = recv_pdu!(socket)
       restore_receiver!(listener, client, socket, unsettled([]), unsettled([]), true)
+    end
+
+    test "a surviving receiver advertises its first fragment and drops it once complete" do
+      {listener, client, socket, link} = resumable_receiver!()
+      tag = Value.binary("partial")
+      assert {:ok, _} = Client.request(client, 1, link, 1, 1024)
+      assert %Flow{} = recv_pdu!(socket)
+      prefix = <<0, 83, 117, 160, 3, "a">>
+      send_fragment!(socket, 0, tag, prefix)
+      assert %Flow{handle: nil} = recv_pdu!(socket)
+
+      position = %GravitonMQ.AMQP10.DeliveryState.Received{
+        section_number: Value.uint(0),
+        section_offset: Value.ulong(byte_size(prefix))
+      }
+
+      assert {:ok, encoded} =
+               GravitonMQ.AMQP10.Codec.DeliveryState.encode_value(
+                 position,
+                 :performative_encode,
+                 :invalid_value
+               )
+
+      socket =
+        restore_receiver!(listener, client, socket, Value.map([{tag, encoded}]), unsettled([tag]))
+
+      assert {:ok, _} = Client.request(client, 1, link, 1, 1024)
+      assert %Flow{} = recv_pdu!(socket)
+
+      transfer = %Transfer{
+        handle: Value.uint(9),
+        delivery_tag: tag,
+        delivery_id: Value.uint(0),
+        message_format: Value.uint(0),
+        resume: Value.boolean(true),
+        state: position
+      }
+
+      {:ok, pdu} = Performative.encode(transfer)
+      :ok = :gen_tcp.send(socket, <<10 + byte_size(pdu)::32, 2, 0, 0::16, pdu::binary, "bc">>)
+      full = prefix <> "bc"
+
+      assert_receive {:graviton_mq, ^client, {:delivery, _, 1, ^link, ^full, %{resumed: true}}},
+                     1_000
+
+      assert %Flow{handle: nil} = recv_pdu!(socket)
+      restore_receiver!(listener, client, socket, unsettled([tag]), unsettled([tag]))
+    end
+
+    @tag :tmp_dir
+    test "a 4 KiB frame supports 64 tags through checkpoint restart", %{tmp_dir: dir} do
+      {listener, client} = client!(persistence: [directory: dir])
+      socket = handshake!(listener, client, "peer", 4096)
+      session!(client, socket, 1, 64)
+
+      assert {:ok, op} =
+               Client.attach(client, 1, "many", :receiver,
+                 address: Value.string("q"),
+                 resume_timeout: 30,
+                 max_message_bytes: 1024
+               )
+
+      accept_receiver!(socket)
+      assert_receive {:graviton_mq, ^client, {:operation, ^op, {:ok, link}}}, 1_000
+      tags = for n <- 0..63, do: Value.binary(<<n::256>>)
+      assert {:ok, credit} = Client.request(client, 1, link, 64, 65_536)
+      assert_receive {:graviton_mq, ^client, {:operation, ^credit, {:ok, 64}}}, 5_000
+      assert %Flow{link_credit: %Value{value: 64}} = recv_pdu!(socket)
+      raw = <<0, 83, 117, 160, 1, 42>>
+
+      frames =
+        for {tag, id} <- Enum.with_index(tags) do
+          {:ok, pdu} =
+            Performative.encode(%Transfer{
+              handle: Value.uint(9),
+              delivery_tag: tag,
+              delivery_id: Value.uint(id),
+              message_format: Value.uint(0)
+            })
+
+          <<8 + byte_size(pdu) + byte_size(raw)::32, 2, 0, 0::16, pdu::binary, raw::binary>>
+        end
+
+      :ok = :gen_tcp.send(socket, frames)
+
+      for tag <- tags do
+        assert_receive {:graviton_mq, ^client,
+                        {:delivery, _, 1, ^link, ^raw, %{delivery_tag: ^tag}}},
+                       5_000
+      end
+
+      assert {:error, :demand_not_admitted} = Client.request(client, 1, link, 1, 1024)
+      kill!(client)
+      second = restart_client!(listener, dir)
+      socket = handshake!(listener, second, "peer", 4096)
+      assert %Begin{} = recv_pdu!(socket)
+      :ok = :gen_tcp.send(socket, begin_frame(0))
+      assert %Attach{} = local = recv_pdu!(socket)
+      assert local.unsettled == unsettled(tags)
+      :ok = :gen_tcp.send(socket, partner_reply(local, :receiver, 9))
+
+      assert_receive {:graviton_mq, ^second, {:restore_complete, %{restored: 2, failed: 0}}},
+                     1_000
+
+      delivery!(second, socket, link, List.last(tags), true)
     end
 
     test "all 16 tags are restored together and further credit waits for settlement" do
@@ -1265,10 +1652,10 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
     raw
   end
 
-  defp session!(client, socket, identity) do
+  defp session!(client, socket, identity, window \\ 16) do
     assert {:ok, operation} = Client.open_session(client, identity)
     assert {channel, %Begin{}} = recv_frame!(socket)
-    :ok = :gen_tcp.send(socket, begin_frame(channel))
+    :ok = :gen_tcp.send(socket, begin_frame(channel, window))
     assert_receive {:graviton_mq, ^client, {:operation, ^operation, {:ok, ^identity}}}, 1_000
   end
 
@@ -1307,14 +1694,14 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
   defp channel_session(_client, 0), do: 1
   defp channel_session(_client, 1), do: 1
 
-  defp begin_frame(channel),
+  defp begin_frame(channel, window \\ 16),
     do:
       frame(
         %Begin{
           remote_channel: Value.ushort(channel),
           next_outgoing_id: Value.uint(0),
           incoming_window: Value.uint(16),
-          outgoing_window: Value.uint(16)
+          outgoing_window: Value.uint(window)
         },
         channel
       )
@@ -1386,12 +1773,23 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
   end
 
   # Accepts one connection, completes header + Open and waits for :connected.
-  defp handshake!(listener, client, peer \\ "peer") do
+  defp handshake!(listener, client, peer \\ "peer", frame_size \\ 512) do
     {:ok, socket} = :gen_tcp.accept(listener, 2_000)
     on_exit(fn -> :gen_tcp.close(socket) end)
     assert {:ok, @header} = :gen_tcp.recv(socket, 8, 1_000)
     assert %Open{} = recv_pdu!(socket)
-    :ok = :gen_tcp.send(socket, @header <> frame(%{open() | container_id: Value.string(peer)}))
+
+    :ok =
+      :gen_tcp.send(
+        socket,
+        @header <>
+          frame(%{
+            open()
+            | container_id: Value.string(peer),
+              max_frame_size: Value.uint(frame_size)
+          })
+      )
+
     assert_receive {:graviton_mq, ^client, {:connected, ^peer}}, 1_000
     socket
   end

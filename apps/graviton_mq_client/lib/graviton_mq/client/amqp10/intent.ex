@@ -3,9 +3,10 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
 
   # Pure, bounded record of the Sessions and Links the host successfully
   # declared (S3 owner Q1), and of the progress restoring them on a new
-  # Connection. No process and no clock. An opt-in receiver additionally
-  # remembers its peer container and up to 16 copied delivery tags.
-  # No message bytes, delivery references, credit or credentials survive.
+  # Connection. No process and no clock. An opt-in Link remembers its peer
+  # and bounded copied tags. Senders retain only a digest per publication.
+  # Receivers can also keep one volatile prefix. Checkpoints exclude payloads,
+  # delivery references, credit and credentials.
   # An entry is added only for a declaration the live Endpoint completed with
   # {:ok, _}, so it is bounded by the Endpoint's max_sessions x max_links.
 
@@ -30,7 +31,7 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
 
         resume =
           if Keyword.get(options, :resume_timeout) do
-            Map.put(session.resume, identity, %{peer: peer, tags: []})
+            Map.put(session.resume, identity, %{peer: peer, tags: [], digests: %{}, prefix: nil})
           else
             Map.delete(session.resume, identity)
           end
@@ -67,27 +68,66 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
 
   def same_peer?(_intent, _key, _peer), do: true
 
-  # SessionEngine bounds each receiver's unsettled set. Replays retain
-  # their original position. Never keep a slice of a larger Transfer frame.
+  def recovery(intent, sid, identity), do: get_in(intent.sessions, [sid, :resume, identity])
+
+  # SessionEngine bounds each Link's unsettled set. Replays retain their
+  # original position. Never keep a slice of a larger Transfer frame.
   def put_tag(intent, sid, identity, tag) do
-    update_tags(intent, sid, identity, fn tags ->
-      if tag in tags, do: tags, else: tags ++ [%{tag | value: :binary.copy(tag.value)}]
+    update_recovery(intent, sid, identity, fn entry ->
+      entry = forget_prefix(entry, tag)
+      if tag in entry.tags, do: entry, else: %{entry | tags: entry.tags ++ [copy_tag(tag)]}
     end)
   end
 
-  def drop_tag(intent, sid, identity, tag),
-    do: update_tags(intent, sid, identity, &List.delete(&1, tag))
+  def put_publication(intent, sid, identity, tag, digest) do
+    intent = put_tag(intent, sid, identity, tag)
+
+    update_recovery(intent, sid, identity, fn entry ->
+      %{entry | digests: Map.put(entry.digests, copy_tag(tag), digest)}
+    end)
+  end
+
+  def put_prefix(intent, sid, {_, :receiver} = identity, tag, prefix)
+      when is_binary(prefix) and byte_size(prefix) in 1..65_536 do
+    update_recovery(intent, sid, identity, fn entry ->
+      if tag in entry.tags,
+        do: %{entry | prefix: {copy_tag(tag), :binary.copy(prefix)}},
+        else: entry
+    end)
+  end
+
+  def put_prefix(intent, _, _, _, _), do: intent
+
+  def drop_tag(intent, sid, identity, tag) do
+    update_recovery(intent, sid, identity, fn entry ->
+      entry = forget_prefix(entry, tag)
+      %{entry | tags: List.delete(entry.tags, tag), digests: Map.delete(entry.digests, tag)}
+    end)
+  end
 
   def retain_tags(intent, sid, identity, overlap) do
-    update_tags(intent, sid, identity, fn tags -> Enum.filter(tags, &(&1 in overlap)) end)
+    update_recovery(intent, sid, identity, fn entry ->
+      tags = Enum.filter(entry.tags, &(&1 in overlap))
+      prefix = if entry.prefix != nil and elem(entry.prefix, 0) in tags, do: entry.prefix
+      %{entry | tags: tags, digests: Map.take(entry.digests, tags), prefix: prefix}
+    end)
   end
 
-  defp update_tags(intent, sid, identity, fun) do
-    case get_in(intent.sessions, [sid, :resume, identity]) do
+  defp forget_prefix(%{prefix: {tag, _}} = entry, tag), do: %{entry | prefix: nil}
+  defp forget_prefix(entry, _), do: entry
+  defp copy_tag(tag), do: %{tag | value: :binary.copy(tag.value)}
+
+  defp update_recovery(intent, sid, identity, fun) do
+    case recovery(intent, sid, identity) do
       nil -> intent
-      %{tags: tags} -> put_in(intent.sessions[sid].resume[identity].tags, fun.(tags))
+      entry -> put_in(intent.sessions[sid].resume[identity], fun.(entry))
     end
   end
+
+  defp resume_tags(%{prefix: nil, tags: tags}), do: tags
+
+  defp resume_tags(%{prefix: {tag, _} = prefix, tags: tags}),
+    do: Enum.map(tags, fn entry -> if entry == tag, do: prefix, else: entry end)
 
   def counts(intent) do
     %{
@@ -261,7 +301,7 @@ defmodule GravitonMQ.Client.AMQP10.Intent do
          {^identity, options, :pending} <- List.keyfind(session.links, identity, 0) do
       options =
         case Map.fetch(session.resume, identity) do
-          {:ok, %{tags: tags}} -> Keyword.put(options, :resume_tags, tags)
+          {:ok, entry} -> Keyword.put(options, :resume_tags, resume_tags(entry))
           :error -> options
         end
 

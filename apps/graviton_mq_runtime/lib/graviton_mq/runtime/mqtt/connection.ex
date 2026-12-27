@@ -110,6 +110,14 @@ defmodule GravitonMQ.Runtime.MQTT.Connection do
 
   defp received(%{closing: true} = state, _bytes), do: {:noreply, state}
 
+  # A WebSocket binary message can span many MQTT packets. Feed bounded
+  # chunks, draining complete packets before admitting the next chunk.
+  defp received(%{transport: :ws} = state, <<chunk::binary-size(16_384), rest::binary>>)
+       when rest != <<>> do
+    {:noreply, next} = parse(%{state | buffer: state.buffer <> chunk})
+    received(next, rest)
+  end
+
   defp received(state, bytes) do
     if byte_size(state.buffer) + byte_size(bytes) <= state.config.limits.max_packet_size + 16_384,
       do: parse(%{state | buffer: state.buffer <> bytes}),
@@ -138,13 +146,17 @@ defmodule GravitonMQ.Runtime.MQTT.Connection do
           {:ok, ack_window} ->
             state = %{state | buffer: rest, ack_window: ack_window, version: packet.version}
 
-            if rest == <<>>,
-              do: {:noreply, arm(state)},
-              else:
-                (
-                  send(self(), :parse)
-                  {:noreply, state}
-                )
+            cond do
+              rest == <<>> ->
+                {:noreply, arm(state)}
+
+              match?(%{transport: :ws}, state) ->
+                parse(state)
+
+              true ->
+                send(self(), :parse)
+                {:noreply, state}
+            end
 
           {:error, _reason} ->
             {:noreply, %{state | buffer: <<>>, closing: true}}

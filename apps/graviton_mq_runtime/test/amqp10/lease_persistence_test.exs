@@ -9,7 +9,7 @@ defmodule GravitonMQ.Runtime.AMQP10.LeasePersistenceTest do
   alias GravitonMQ.Storage.WAL
 
   @address "orders"
-  @options [max_messages: 64, max_message_bytes: 4096, max_bytes: 262_144]
+  @options [max_messages: 128, max_message_bytes: 4096, max_bytes: 262_144]
 
   setup %{tmp_dir: dir} do
     Process.flag(:trap_exit, true)
@@ -124,7 +124,7 @@ defmodule GravitonMQ.Runtime.AMQP10.LeasePersistenceTest do
           {"duplicate",
            base ++
              [{:register_consumer, :op, duplicate, 2}, {:lease_deadline, :op, duplicate, 2, 1}]},
-          {"overflow", base ++ Enum.map(1..17, &enqueue/1) ++ [{:claim, :op, id, 1, 17, 65_536}]}
+          {"overflow", base ++ Enum.map(1..65, &enqueue/1) ++ [{:claim, :op, id, 1, 65, 65_536}]}
         ] do
       config = %{config | directory: Path.join(config.directory, name)}
       File.mkdir_p!(config.directory)

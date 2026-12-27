@@ -161,6 +161,30 @@ defmodule GravitonMQ.MQTTClient.PersistenceFaultTest do
       assert {:ok, <<0x40, 2, 0, 7>>} = :gen_tcp.recv(socket, 4, 2_000)
     end
 
+    test "#{version} restored QoS2 decisions follow this connection's PUBLISH order", context do
+      {first, socket} = connected!(context, version: @version)
+      :ok = Client.request(first, 1)
+      <<0x32, len, 0, 1, ?a, 0, 7, tail::binary>> = qos1(@version, false, ?a)
+      :ok = :gen_tcp.send(socket, <<0x34, len, 0, 1, ?a, 0, 7, tail::binary>>)
+      assert_receive {:graviton_mq, ^first, {:delivery, _, _}}, 2_000
+      kill!(first)
+
+      {second, socket} = connected!(context, version: @version, session_present: true)
+      assert_receive {:graviton_mq, ^second, {:recovered_delivery, saved, _, :await_host}}, 2_000
+      :ok = Client.ack(second, saved)
+      :ok = Client.request(second, 1)
+      fresh = <<0x34, len, 0, 1, ?a, 0, 3, tail::binary>>
+      replay = <<0x3C, len, 0, 1, ?a, 0, 7, tail::binary>>
+      :ok = :gen_tcp.send(socket, [fresh, replay])
+      assert_receive {:graviton_mq, ^second, {:delivery, live, %{packet_id: 3}}}, 2_000
+      assert {:error, :timeout} = :gen_tcp.recv(socket, 0, 50)
+      :ok = Client.ack(second, live)
+      assert {:ok, <<0x50, 2, 0, 3, 0x50, 2, 0, 7>>} = :gen_tcp.recv(socket, 8, 2_000)
+      :ok = :gen_tcp.send(socket, <<0x62, 2, 0, 3, 0x62, 2, 0, 7>>)
+      assert {:ok, <<0x70, 2, 0, 3, 0x70, 2, 0, 7>>} = :gen_tcp.recv(socket, 8, 2_000)
+      assert Client.status(second).deliveries == 0
+    end
+
     test "#{version} crash after retirement before PUBCOMP resumes without a second host delivery",
          context do
       {first, socket} = connected!(context, version: @version, max_deliveries: 1)

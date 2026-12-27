@@ -27,6 +27,7 @@ defmodule GravitonMQ.MQTT.Client do
     outbound: %{},
     incoming: %{},
     received_inflight: MapSet.new(),
+    pubrec_order: :queue.new(),
     puback_order: :queue.new(),
     deliveries: %{},
     subscriptions: %{},
@@ -473,6 +474,8 @@ defmodule GravitonMQ.MQTT.Client do
           # MQTT-4.3.3-11/12 and §4.9. Commit retirement before the send.
           # The peer can immediately use its credit with any identifier. A
           # lost PUBCOMP triggers another PUBREL, answered without delivery.
+          # A repeat PUBREC might still be waiting behind another delivery.
+          state = %{state | pubrec_order: :queue.delete(id, state.pubrec_order)}
           state = retire_delivery(state, packet.packet_id, id)
           {state, [{:send, reply, {:qos2_pubcomp, packet.packet_id, id}}]}
         else
@@ -606,6 +609,7 @@ defmodule GravitonMQ.MQTT.Client do
               reconnect_attempts: 0,
               disconnected_at: nil,
               received_inflight: MapSet.new(),
+              pubrec_order: :queue.new(),
               puback_order: :queue.new(),
               aliases:
                 TopicAlias.new(
@@ -762,6 +766,7 @@ defmodule GravitonMQ.MQTT.Client do
          deliveries: %{},
          subscriptions: %{},
          received_inflight: MapSet.new(),
+         pubrec_order: :queue.new(),
          puback_order: :queue.new()
      }, effects}
   end
@@ -970,20 +975,7 @@ defmodule GravitonMQ.MQTT.Client do
           true ->
             case reserve_received(state, id, qos) do
               {:ok, state} ->
-                cond do
-                  qos == 2 and entry.qos2_phase == :await_pubrel ->
-                    qos2_response(
-                      state,
-                      %Pubrec{packet_id: packet.packet_id},
-                      {:qos2_pubrec, packet.packet_id, id}
-                    )
-
-                  entry.ack_pending ->
-                    flush_acknowledgements(state, qos)
-
-                  true ->
-                    {state, []}
-                end
+                if entry.ack_pending, do: flush_acknowledgements(state, qos), else: {state, []}
 
               :full ->
                 terminal(state, :receive_maximum_exceeded, 0x93)
@@ -1008,21 +1000,25 @@ defmodule GravitonMQ.MQTT.Client do
 
   defp reserve_received(state, id, qos) do
     cond do
-      qos == 0 or MapSet.member?(state.received_inflight, id) ->
+      qos == 0 ->
         {:ok, state}
+
+      MapSet.member?(state.received_inflight, id) ->
+        # Coalesce repeated PUBLISH while its PUBREC is still queued.
+        if qos == 2 and state.deliveries[id].qos2_phase == :await_pubrel and
+             not :queue.member(id, state.pubrec_order),
+           do: {:ok, %{state | pubrec_order: :queue.in(id, state.pubrec_order)}},
+           else: {:ok, state}
 
       MapSet.size(state.received_inflight) >= state.receive_maximum ->
         :full
 
       true ->
-        order = if qos == 1, do: :queue.in(id, state.puback_order), else: state.puback_order
+        state = %{state | received_inflight: MapSet.put(state.received_inflight, id)}
 
-        {:ok,
-         %{
-           state
-           | received_inflight: MapSet.put(state.received_inflight, id),
-             puback_order: order
-         }}
+        if qos == 1,
+          do: {:ok, %{state | puback_order: :queue.in(id, state.puback_order)}},
+          else: {:ok, %{state | pubrec_order: :queue.in(id, state.pubrec_order)}}
     end
   end
 
@@ -1105,40 +1101,29 @@ defmodule GravitonMQ.MQTT.Client do
     end)
   end
 
-  # Delivery IDs survive a reconnect. A lost PUBACK, however, makes the
-  # sender's first retransmission a new delivery, possibly *after* a retained
-  # ID numerically. Order PUBACK by PUBLISH arrival on this connection.
+  # Delivery IDs survive a reconnect. Only PUBLISH received on this
+  # connection can solicit (or block) a PUBACK or PUBREC on it.
   defp flush_acknowledgements(state, 1), do: flush_pubacks(state, [])
+  defp flush_acknowledgements(state, 2), do: flush_pubrecs(state, [])
 
-  defp flush_acknowledgements(state, 2) do
-    state.deliveries
-    |> Enum.filter(fn {_id, entry} -> entry.packet.qos == 2 end)
-    |> Enum.sort_by(&elem(&1, 0))
-    |> Enum.reduce_while({state, []}, fn {id, entry}, {state, effects} ->
-      cond do
-        state.phase != :connected ->
-          {:halt, {state, effects}}
+  defp flush_pubrecs(state, effects) do
+    with :connected <- state.phase,
+         {{:value, id}, order} <- :queue.out(state.pubrec_order),
+         %{ack_pending: true, packet: %{packet_id: packet_id}} = entry <-
+           Map.fetch!(state.deliveries, id) do
+      packet = %Pubrec{packet_id: packet_id}
 
-        entry.ack_sent ->
-          {:cont, {state, effects}}
-
-        not entry.ack_pending or not MapSet.member?(state.received_inflight, id) ->
-          {:halt, {state, effects}}
-
-        true ->
-          packet = %Pubrec{packet_id: entry.packet.packet_id}
-          token = {:qos2_pubrec, entry.packet.packet_id, id}
-
-          if peer_fits?(state, packet) do
-            entry = %{entry | ack_sent: true, qos2_phase: :await_pubrel}
-            state = %{state | deliveries: Map.put(state.deliveries, id, entry)}
-            {:cont, {state, effects ++ [{:send, packet, token}]}}
-          else
-            {state, failure} = terminal(state, :peer_packet_size, nil)
-            {:halt, {state, effects ++ failure}}
-          end
+      if peer_fits?(state, packet) do
+        entry = %{entry | ack_sent: true, qos2_phase: :await_pubrel}
+        state = %{state | pubrec_order: order, deliveries: Map.put(state.deliveries, id, entry)}
+        flush_pubrecs(state, [{:send, packet, {:qos2_pubrec, packet_id, id}} | effects])
+      else
+        {state, failure} = terminal(state, :peer_packet_size, nil)
+        {state, Enum.reverse(effects, failure)}
       end
-    end)
+    else
+      _ -> {state, Enum.reverse(effects)}
+    end
   end
 
   defp flush_pubacks(state, effects) do

@@ -24,7 +24,11 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCredit do
           Map.put(state.consumer_progress, queue, now + @durable_grace)
       end
 
-    %{state | consumer_progress: deadlines}
+    state = %{state | consumer_progress: deadlines}
+
+    if event == :retire,
+      do: put_in(state.retire_progress[queue], now + @durable_grace),
+      else: state
   end
 
   def progress(state, queue, :retire, now),
@@ -44,6 +48,7 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCredit do
     durable = state.config.profile == :local_durable
 
     outstanding = Map.get(state.publications, queue, 0)
+    backlogged = status.ready >= @ready_per_consumer * status.consumers
 
     # A single status can wake many Links. Include grants made earlier
     # in this wave, and count ready messages against the same budget.
@@ -56,7 +61,7 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCredit do
       status.consumers == 0 or now >= Map.get(state.consumer_progress, queue, now) ->
         :grant
 
-      not busy and status.ready < @ready_per_consumer * status.consumers ->
+      not busy and not backlogged ->
         :grant
 
       is_nil(route.credit_due) or now < route.credit_due ->
@@ -64,6 +69,12 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCredit do
 
       not durable ->
         :grant
+
+      # An expired publisher can otherwise add 10 messages/s even while a
+      # slow consumer retires only 5/s. Give an actual backlog time to drain.
+      # Claims alone (including a release loop) never renew this guard.
+      backlogged and now < Map.get(state.retire_progress, queue, now) ->
+        :defer
 
       # An idle peer can hold a credit indefinitely. Keep probing, but never
       # reopen the entire window when many publishers age out together.

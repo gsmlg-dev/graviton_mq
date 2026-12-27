@@ -586,6 +586,127 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     end
   end
 
+  test "mixed FIFO operations share one barrier before receipts, claims, retires or reads",
+       context do
+    control = :ets.new(:mixed, [:public])
+    parent = self()
+
+    fault = fn
+      stage, _ when stage in [:append_write, :wal_sync, :checkpoint_sync, :directory_sync] ->
+        if :ets.member(control, :armed) do
+          :ets.update_counter(control, stage, 1, {stage, 0})
+
+          if stage == :directory_sync and :ets.insert_new(control, {:first, true}) do
+            send(parent, {:barrier, self()})
+
+            receive do
+              :release -> :ok
+            after
+              5_000 -> {:error, :timeout}
+            end
+          end
+        end
+
+        :ok
+
+      _, _ ->
+        :ok
+    end
+
+    config = config(context)
+    queue = open!(put_in(config.persistence.fault_injector, fault))
+    assert {:ok, lease} = Queue.register(queue, "reader", self())
+    assert {:ok, _} = enqueue(queue, "old", true)
+    assert {:ok, [{old, _, _}]} = Queue.claim(queue, "reader", lease, 1, 8192)
+    before = Queue.status(queue)
+    assert :ok = Queue.watch(queue, self())
+    exchange = :ets.new(:exchange, [:public])
+    claim = {:claim, "reader", lease, 1, 8192}
+    retire = {:settle, "reader", lease, old.id, %Outcome.Retire{}}
+    :ets.insert(control, {:armed, true})
+
+    [a, claimed, retired, b, read] =
+      burst(queue, exchange, [
+        command("a"),
+        claim,
+        retire,
+        command("b"),
+        :status
+      ])
+
+    assert_receive {:barrier, wal}, 5_000
+
+    for {request, token} <- [a, claimed, retired, b] do
+      assert :timeout = :gen_server.wait_response(request, 0)
+      assert [] == :ets.lookup(exchange, token)
+    end
+
+    refute_receive {:amqp10_queue_changed, ^queue}, 0
+    send(wal, :release)
+    assert_receive {:amqp10_queue_changed, ^queue}, 5_000
+    assert {:known, {:ok, {:accepted_durable, ref}}} = response(exchange, a)
+
+    assert {:known, {:ok, [{_, %{encoded_content: "a"}, %{attempt: 1}}]}} =
+             response(exchange, claimed)
+
+    assert {:known, :ok} = response(exchange, retired)
+    assert {:known, {:ok, {:accepted_durable, ^ref}}} = response(exchange, b)
+    assert {:known, %{ready: 1, inflight: 1, durable_through: ^ref}} = response(exchange, read)
+    assert ref.position == before.durable_through.position + 4
+    assert :ets.lookup_element(control, :append_write, 2) == 4
+
+    for stage <- [:wal_sync, :checkpoint_sync, :directory_sync] do
+      assert :ets.lookup_element(control, stage, 2) == 1
+    end
+
+    :ok = GenServer.stop(queue)
+    restored = open!(config)
+    assert {:ok, fresh} = Queue.register(restored, "reader", self())
+    assert {:ok, entries} = Queue.claim(restored, "reader", fresh, 3, 8192)
+
+    assert [{"b", 1}, {"a", 2}] ==
+             Enum.map(entries, fn {_, msg, meta} -> {msg.encoded_content, meta.attempt} end)
+  end
+
+  test "a torn mixed group exposes no successful effects and replays a valid prefix", context do
+    control = :ets.new(:mixed_fault, [:public])
+
+    fault = fn
+      :append_write, _ ->
+        if :ets.member(control, :armed) and :ets.update_counter(control, :armed, 1) == 3,
+          do: {:partial, 13},
+          else: :ok
+
+      _, _ ->
+        :ok
+    end
+
+    config = config(context)
+    queue = open!(put_in(config.persistence.fault_injector, fault))
+    assert {:ok, lease} = Queue.register(queue, "reader", self())
+    assert {:ok, _} = enqueue(queue, "old", true)
+    assert {:ok, [{old, _, _}]} = Queue.claim(queue, "reader", lease, 1, 8192)
+    before = Queue.status(queue)
+    exchange = :ets.new(:exchange, [:public])
+    claim = {:claim, "reader", lease, 1, 8192}
+    retire = {:settle, "reader", lease, old.id, %Outcome.Retire{}}
+    :ets.insert(control, {:armed, 0})
+
+    for item <- burst(queue, exchange, [command("new"), claim, retire]) do
+      assert {:known, {:error, :unknown_outcome}} = response(exchange, item)
+    end
+
+    assert %{storage: :failed, messages: 1, inflight: 1} = failed = Queue.status(queue)
+    assert failed.durable_through == before.durable_through
+    :ok = GenServer.stop(queue)
+    restored = open!(config)
+    assert {:ok, fresh} = Queue.register(restored, "reader", self())
+    assert {:ok, entries} = Queue.claim(restored, "reader", fresh, 2, 8192)
+
+    assert [{"old", 2}, {"new", 2}] ==
+             Enum.map(entries, fn {_, msg, meta} -> {msg.encoded_content, meta.attempt} end)
+  end
+
   test "an uncertain claim group releases no deliveries or watches before directory sync",
        context do
     parent = self()

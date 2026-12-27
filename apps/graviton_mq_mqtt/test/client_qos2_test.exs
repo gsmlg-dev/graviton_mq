@@ -330,6 +330,50 @@ defmodule GravitonMQ.MQTT.ClientQoS2Test do
     assert {_, [{:send, %Pubrec{packet_id: 3}, _}]} = packet(state, %{second | dup: true}, 26)
   end
 
+  test "a saved host decision cannot acknowledge a replay ahead of an earlier new PUBLISH" do
+    {state, _} = Client.transition(online(), {:demand, 2, 2})
+    old = %Publish{topic: "a", payload: "old", qos: 2, packet_id: 9}
+    fresh = %{old | packet_id: 3, payload: "fresh"}
+    {state, [{:notify, {:delivery, saved, _}}]} = packet(state, old)
+    {state, _} = resume(state)
+    {state, []} = Client.transition(state, {:ack, saved, 24})
+    {state, [{:notify, {:delivery, live, _}}]} = packet(state, fresh, 25)
+    {state, []} = packet(state, %{old | dup: true}, 26)
+    {state, []} = packet(state, %{old | dup: true}, 27)
+
+    {state, [{:send, %Pubrec{packet_id: 3}, _}, {:send, %Pubrec{packet_id: 9}, _}]} =
+      Client.transition(state, {:ack, live, 28})
+
+    assert {_, [{:send, %Pubrec{packet_id: 9}, _}]} = packet(state, %{old | dup: true}, 29)
+  end
+
+  test "a previous connection's unreplayed delivery cannot block new PUBREC" do
+    state = online([], connect_properties: [receive_maximum: 1])
+    {state, _} = Client.transition(state, {:demand, 2, 2})
+    old = %Publish{topic: "a", payload: "old", qos: 2, packet_id: 9}
+    {state, [{:notify, {:delivery, _, _}}]} = packet(state, old)
+    {state, _} = resume(state)
+    {state, [{:notify, {:delivery, fresh, _}}]} = packet(state, %{old | packet_id: 3}, 25)
+    {state, [{:send, %Pubrec{packet_id: 3}, _}]} = Client.transition(state, {:ack, fresh, 26})
+    {state, [{:send, %Pubcomp{packet_id: 3}, _}]} = packet(state, %Pubrel{packet_id: 3}, 27)
+    assert state.received_inflight == MapSet.new()
+    assert map_size(state.deliveries) == 1
+  end
+
+  test "an old PUBREL cancels a queued repeat PUBREC before identifier reuse" do
+    {state, _} = Client.transition(online(), {:demand, 3, 2})
+    old = %Publish{topic: "a", payload: "old", qos: 2, packet_id: 9}
+    {state, [{:notify, {:delivery, saved, _}}]} = packet(state, old)
+    {state, _} = Client.transition(state, {:ack, saved, 11})
+    {state, _} = resume(state)
+    {state, [{:notify, {:delivery, live, _}}]} = packet(state, %{old | packet_id: 3}, 25)
+    {state, []} = packet(state, %{old | dup: true}, 26)
+    {state, [{:send, %Pubcomp{packet_id: 9}, _}]} = packet(state, %Pubrel{packet_id: 9}, 27)
+    {state, [{:notify, {:delivery, reused, _}}]} = packet(state, %{old | payload: "new"}, 28)
+    {state, [{:send, %Pubrec{packet_id: 3}, _}]} = Client.transition(state, {:ack, live, 29})
+    assert {_, [{:send, %Pubrec{packet_id: 9}, _}]} = Client.transition(state, {:ack, reused, 30})
+  end
+
   test "Receive Maximum counts QoS1 and QoS2 together until final acknowledgement" do
     state = online([], max_deliveries: 1)
     {state, _} = packet(state, %Publish{topic: "a", payload: "x", qos: 2, packet_id: 1})

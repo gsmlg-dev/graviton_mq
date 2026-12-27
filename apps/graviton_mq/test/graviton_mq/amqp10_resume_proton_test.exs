@@ -38,9 +38,31 @@ defmodule GravitonMQ.AMQP10.ResumeProtonTest do
     await_disconnected(broker, 0, 0)
   end
 
+  test "Proton requests a suffix on a new Session and verifies the original encoded message",
+       %{broker: broker, port: port} do
+    assert peer([port, "offset"]) == "PASS resumed=1 accepted=1 offset=3"
+    await_disconnected(broker, 0, 0)
+  end
+
   test "closed Detach with an unsettled transfer preserves the connection and releases the claim",
        %{broker: broker, port: port} do
     assert peer([port, "detach"]) =~ ~r/^[0-9a-f]+$/
+    await_disconnected(broker, 0, 1)
+  end
+
+  test "a Proton sender resumes a partial publication and settlement removes its tag", %{
+    broker: broker,
+    port: port
+  } do
+    {output, status} =
+      System.cmd(
+        System.fetch_env!("GRAVITON_PROTON_PYTHON"),
+        [Path.expand("../support/amqp10_target_peer.py", __DIR__), port],
+        stderr_to_stdout: true
+      )
+
+    assert status == 0, output
+    assert String.trim(output) == "PASS target offset=7 accepted=1"
     await_disconnected(broker, 0, 1)
   end
 

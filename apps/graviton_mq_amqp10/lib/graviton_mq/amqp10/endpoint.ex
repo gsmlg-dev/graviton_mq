@@ -658,6 +658,8 @@ defmodule GravitonMQ.AMQP10.Endpoint do
       now_ms: state.now_ms,
       generation: state.generation,
       max_frame_size: state.peer_max_frame_size,
+      local_max_frame_size: state.options.max_frame_size,
+      max_control_frame_bytes: state.options.max_write_bytes - 512,
       max_data_frame_bytes: state.options.max_write_bytes - state.options.control_reserve_bytes,
       max_handle: Map.get(session, :remote_handle_max, 0xFFFF_FFFF),
       occupied_link_names: occupied_link_names(state, session.id),

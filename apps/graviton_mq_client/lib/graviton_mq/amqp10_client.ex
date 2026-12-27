@@ -9,7 +9,7 @@ defmodule GravitonMQ.AMQP10Client do
   socket connects and before the `sasl_timeout` deadline is armed. It must
   return promptly (e.g. read an already-loaded secret): a blocking provider
   blocks the owner and no SASL deadline bounds it; a raise or a non-binary
-  result disconnects with `:invalid_sasl_credentials`. PLAIN over `transport: :tcp`
+  result disconnects with `:invalid_sasl_credentials`. PLAIN over `:tcp` or `:ws`
   requires `allow_insecure_plain: true`; `sasl_timeout` (1..10_000 ms,
   default 5_000) bounds the exchange. A SASL client never falls back to raw
   AMQP. Failures disconnect with `{:sasl, :auth | :sys | :sys_perm | :sys_temp
@@ -17,7 +17,8 @@ defmodule GravitonMQ.AMQP10Client do
   `:sasl_protocol_error`, `:sasl_timeout` or `:invalid_sasl_credentials`.
   The profile uses non-dynamic termini (volatile by default), format-zero
   messages, unsettled senders and receiver-first settlement.
-  TCP and verified TLS are available.
+  TCP and verified TLS are available. With a host-provided HTTP.WebSocket
+  driver, use `:ws` or `:wss` and `websocket_path` (default `"/amqp"`).
 
   `reconnect: [max_attempts: 0..100 (default 0), delay: 1..60_000 (250),
   max_delay: delay..60_000 (5_000)]` opens a **new** Connection after a
@@ -44,11 +45,11 @@ defmodule GravitonMQ.AMQP10Client do
   counts in the restoration totals. A refused grant leaves the receiver
   attached. Initial attachments and same-Session reattachments after
   `suspend/3` always require manual credit. Unused credit never carries
-  over to a new Connection. Receiver delivery recovery is opt-in via
+  over to a new Connection. Sender and receiver delivery recovery are opt-in via
   `attach/5`. For process restart set `persistence: [directory: absolute_path]`
   on Linux. While restoring a checkpoint, `open_session/3`, `attach/5` and
   `recover_link/4` return `{:error, :restoring}` until `:restore_complete`.
-  Successful Session and Link declarations and resumable receiver
+  Successful Session and Link declarations and resumable delivery
   tags are synchronized before host notification. Use a private directory and
   keep both containers, address, port, transport and SASL identity stable.
   Neither credentials nor payloads are persisted.
@@ -99,17 +100,20 @@ defmodule GravitonMQ.AMQP10Client do
   @doc """
   Attach a named Link. Set `:address` to the AMQP string for the node.
 
-  A receiver may set `:resume_timeout` to 1..300 seconds to request a
-  resumable Source with expiry policy `link-detach`. Add `durable_terminus: true`
-  to request `unsettled-state` durability on that Source. A resumable Link
-  allows up to 16 unsettled deliveries subject to Session credit and byte
-  limits. It does not support `suspend/3`. The complete recovery Attach must
-  fit the peer's maximum frame size or restoration fails.
+  Set `:resume_timeout` to 1..300 seconds to request a resumable Source
+  (receiver) or Target (sender) with expiry policy `link-detach`. Add
+  `durable_terminus: true` to request `unsettled-state` durability from a
+  supporting peer. A resumable Link allows up to 64 concurrent deliveries
+  when both endpoints allow frames of at least 4 KiB, and 16 otherwise.
+  Session credit and byte limits also apply. It does not support `suspend/3`.
+  The complete recovery Attach must fit the peer frame limit.
 
   On reconnect the client sends a complete unsettled map to the original
   remote container only. Tags survive settlement interruptions, aborts
-  remove them and an optional client checkpoint preserves them across restarts. Each resumed delivery has a fresh delivery
-  reference and `metadata.resumed == true`. Settle it explicitly.
+  remove them and an optional client checkpoint preserves them across
+  restarts. Each resumed receiver delivery has a fresh reference and
+  `metadata.resumed == true`. Settle it explicitly.
+  For senders, inspect the `:sender_recovery` event and use `resume_message/6`.
   A changed container fails restoration with `:remote_container_changed`.
   A peer that cannot recover the Link must be handled by the caller.
   """
@@ -135,6 +139,8 @@ defmodule GravitonMQ.AMQP10Client do
   @doc """
   Send authoritative, already encoded format-zero message bytes.
 
+  On a resumable sender supply a distinct `:delivery_tag` as an AMQP binary
+  up to 32 bytes. Use `resume_message/6` for a recovered publication.
   A persistent client accepts an optional `:recovery_id` of 1–64 bytes.
   It records the ID before transmission and the outcome class before reporting
   completion. After process restart the observer receives
@@ -143,6 +149,21 @@ defmodule GravitonMQ.AMQP10Client do
   """
   def send_message(client, session, link_identity, encoded_message, options \\ []),
     do: command(client, {:session, session, {:send, link_identity, encoded_message, options}})
+
+  @doc """
+  Resume one unsettled publication on a restored sender.
+
+  After `{:restored, {:link, session, link}, result}` the observer receives
+  `{:sender_recovery, session, link, %{resumable: tags, unknown: missing}}`.
+  Supply one of the agreed AMQP binary tags and the original complete
+  encoded bytes. The client checks the saved SHA-256 digest and honors the
+  peer's requested position, fresh credit and negotiated limits. A new
+  operation reports the peer outcome. The interrupted operation is final.
+  Missing tags have an unknown outcome. A new send may duplicate them.
+  """
+  def resume_message(client, session, link, tag, encoded_message, options \\ []),
+    do:
+      command(client, {:session, session, {:resume_message, link, tag, encoded_message, options}})
 
   @doc """
   Forget a completed persistent publication by its host-supplied recovery ID.
@@ -171,7 +192,8 @@ defmodule GravitonMQ.AMQP10Client do
 
   The operation reports the old Session's End result. On success, inspect
   the observer's separate `{:restored, ...}` results for the new Session and
-  its Links, then grant fresh credit. Transfer replay starts at byte zero.
+  its Links, then grant fresh credit. A retained in-memory first fragment
+  allows a suffix replay. A process restart requests byte zero.
   A loss during End leaves the replacement identity in reconnect intent.
   """
   def replace_session(client, session, replacement),

@@ -179,6 +179,43 @@ defmodule GravitonMQ.MQTTClient.QoS2MosquittoTest do
     end
   end
 
+  test "reverse host ownership preserves PUBREC order on the Mosquitto wire", context do
+    broker = Peer.broker!(context.executables, context.directory, max_qos: 2)
+    proxy = start_supervised!({Proxy, upstream_port: broker.port, observer: self()})
+    client = client!(Proxy.port(proxy))
+    assert {:ok, subscription} = Client.subscribe(client, "qos2/order", qos: 2)
+    assert_receive {:graviton_mq, ^client, {:operation, ^subscription, {:ok, [2]}}}, 5_000
+    :ok = Client.request(client, 2)
+
+    [{first, first_id}, {second, second_id}] =
+      for payload <- ["one", "two"] do
+        Peer.publish!(context.executables, broker, "qos2/order", payload, 2)
+
+        assert_receive {:graviton_mq, ^client,
+                        {:delivery, handle, %Publish{qos: 2, packet_id: id, payload: ^payload}}},
+                       5_000
+
+        {handle, id}
+      end
+
+    :ok = Client.ack(client, second)
+    refute_receive {:puback_loss_proxy, ^proxy, {:ack_forwarded, :client, 5, 1, _}}, 100
+    :ok = Client.ack(client, first)
+
+    for expected <- [first_id, second_id] do
+      assert_receive {:puback_loss_proxy, ^proxy, {:ack_forwarded, :client, 5, 1, observed}},
+                     5_000
+
+      assert observed == expected
+
+      assert_receive {:puback_loss_proxy, ^proxy, {:ack_forwarded, :client, 7, 1, ^expected}},
+                     5_000
+    end
+
+    assert Client.status(client).deliveries == 0
+    :ok = Client.disconnect(client)
+  end
+
   test "incoming PUBREC waits for host ACK and lost PUBCOMP resumes without redelivery",
        context do
     broker = Peer.broker!(context.executables, context.directory, max_qos: 2)

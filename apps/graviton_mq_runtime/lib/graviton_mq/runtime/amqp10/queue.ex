@@ -11,8 +11,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   Memory admission returns `{:ok, :accepted_in_memory}` and retains no event
   log. Opt-in local durability returns `{:ok, {:accepted_durable, commit_ref}}`
   after the event WAL reaches that durable-through boundary. Up to 16 adjacent
-  enqueues share a sync and the same inclusive end reference. Single-credit
-  claims and retirements can each share a separate sync in groups of up to 16.
+  enqueues, single-credit claims and retirements share a sync in mailbox order.
+  Each enqueue receives the same inclusive end reference for its group.
   Every persistent transition is synchronized before its effects escape.
   Recovery streams real logical events, validates stable identities and
   releases lost leases before admission. Failed/unknown storage freezes
@@ -147,9 +147,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     end)
   end
 
-  # Only already queued requests of one kind share a commit. A self-message
-  # bounds the wait without selective receive. Other requests and every
-  # timer/monitor message cross the barrier before observing queue state.
+  # Stage adjacent one-event commands in mailbox order, including a claim of
+  # a just-staged enqueue. Each intermediate state is replayable on its own.
+  # Reads, other commands, timers and monitors still cross the barrier first.
   defp group_kind({:enqueue, _, _, _, _}), do: :enqueue
   defp group_kind({:claim, _, _, 1, _}), do: :claim
   defp group_kind({:settle, _, _, _, %Outcome.Retire{}}), do: :retire
@@ -164,9 +164,6 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     cond do
       is_nil(kind) or (is_integer(deadline) and deadline <= System.system_time(:millisecond)) ->
         dispatch_now(request, waiter, data)
-
-      data.group && data.group.kind != kind ->
-        dispatch(request, waiter, flush(data))
 
       # An idle single consumer needs no speculative copy, WAL size
       # estimate or extra round trip. Enqueues retain group telemetry.
@@ -209,7 +206,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
       if is_nil(data.group), do: send(self(), :flush_group)
 
       group = %{
-        kind: kind,
+        # Keep per-kind timing for homogeneous groups. A mixed group gets
+        # exactly one sample for its shared barrier.
+        kind: if(data.group && data.group.kind != kind, do: :mixed, else: kind),
         machine: next,
         events: [event | group.events],
         waiters: [{waiter, started, result} | group.waiters],
@@ -280,6 +279,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
         :enqueue -> :group_commit
         :claim -> :claim_group_commit
         :retire -> :retire_group_commit
+        :mixed -> :mixed_group_commit
       end
 
     GravitonMQ.Runtime.Telemetry.stage(stage, first, length(events))
@@ -615,7 +615,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   defp claim_limit(machine, id, count) do
     if Map.has_key?(machine.lease_deadlines, id) and
          (machine.lease_deadlines[id] != nil or not is_integer(count) or
-            Enum.count(machine.claims, fn {_, claim} -> claim.consumer_id == id end) + count > 16),
+            Enum.count(machine.claims, fn {_, claim} -> claim.consumer_id == id end) + count >
+              GravitonMQ.AMQP10.SessionEngine.max_resume_tags()),
        do: {:error, :recovery_limit},
        else: :ok
   end

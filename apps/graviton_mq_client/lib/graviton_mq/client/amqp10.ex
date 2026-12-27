@@ -4,15 +4,16 @@ defmodule GravitonMQ.Client.AMQP10 do
 
   @restore_window 8
 
-  alias GravitonMQ.AMQP10.{Endpoint, Frame, SessionEngine}
+  alias GravitonMQ.AMQP10.{Endpoint, Frame, SessionEngine, Value}
   alias GravitonMQ.AMQP10.Codec.{Error, Performative, Stream}
   alias GravitonMQ.AMQP10.Codec.Frame, as: FrameCodec
   alias GravitonMQ.AMQP10.SASL.{Machine, Plain}
   alias GravitonMQ.Client.AMQP10.{Checkpoint, Config, Intent, Reconnect}
-  alias GravitonMQ.Client.Transport
+  alias GravitonMQ.Client.{Transport, WebSocket}
 
   def start_link(options) do
     with {:ok, config} <- Config.build(options),
+         :ok <- WebSocket.available(config.transport),
          {:ok, endpoint} <- Endpoint.new(config.endpoint_options),
          {:ok, stream} <- Stream.new(config.limits, accept: accept(config)) do
       registration = if config.name, do: [name: config.name], else: []
@@ -41,6 +42,7 @@ defmodule GravitonMQ.Client.AMQP10 do
       sasl: nil,
       socket: nil,
       input: <<>>,
+      ws_receipt: nil,
       drain_pending: false,
       operations: %{},
       link_locks: %{},
@@ -74,8 +76,13 @@ defmodule GravitonMQ.Client.AMQP10 do
     {:noreply, connect(state)}
   end
 
+  defp open_socket(%{transport: t} = config) when t in [:ws, :wss],
+    do: WebSocket.connect(config, "amqp", config.max_input_bytes)
+
+  defp open_socket(config), do: Transport.connect(config)
+
   defp connect(state) do
-    case Transport.connect(state.config) do
+    case open_socket(state.config) do
       {:ok, socket} -> state |> Map.put(:socket, socket) |> begin() |> arm_socket()
       {:error, reason} -> step(state, {:transport_down, {:connect, transport_reason(reason)}})
     end
@@ -181,8 +188,13 @@ defmodule GravitonMQ.Client.AMQP10 do
         {:reply, {:error, :restoring}, state}
 
       true ->
-        with {:ok, command, id} <- publication(state, command) do
-          operation = %{caller: caller, declare: declaration(state, command), recovery_id: id}
+        with {:ok, command, sender} <- sender_command(state, command),
+             {:ok, command, id} <- publication(state, command) do
+          operation = %{
+            caller: caller,
+            declare: sender || declaration(state, command),
+            recovery_id: id
+          }
 
           case admit(state, command, operation) do
             {:ok, reference, state} -> {:reply, {:ok, reference}, state}
@@ -204,7 +216,8 @@ defmodule GravitonMQ.Client.AMQP10 do
          session = state.endpoint.connection.sessions_by_identity[sid],
          true <- map_size(session.operations) == 0,
          true <- map_size(session.links_by_identity) == length(links) do
-      limit = state.endpoint.peer_max_frame_size
+      limit =
+        min(state.endpoint.peer_max_frame_size, state.endpoint.options.max_write_bytes - 512)
 
       Enum.with_index(links)
       |> Enum.all?(fn {{identity, _, status}, handle} ->
@@ -218,6 +231,48 @@ defmodule GravitonMQ.Client.AMQP10 do
       _ -> false
     end
   end
+
+  # Only a separate resume command may use a tag retained across a loss.
+  # The body must be the same complete message, even if the peer requested
+  # just a suffix. SessionEngine owns wire slicing, windows and fresh IDs.
+  defp sender_command(state, {:session, sid, {:resume_message, link, tag, raw, opts}}) do
+    with true <- is_binary(raw) and Keyword.keyword?(opts),
+         false <- Keyword.has_key?(opts, :delivery_tag),
+         %{digests: digests} <- Intent.recovery(state.intent, sid, link),
+         {:ok, digest} <- Map.fetch(digests, tag),
+         {:ok, session} <- Map.fetch(state.endpoint.connection.sessions_by_identity, sid),
+         {:ok, live} <- Map.fetch(session.links_by_identity, link),
+         true <- tag in live.resume_tags and byte_size(raw) <= live.max_message_bytes,
+         true <- :crypto.hash(:sha256, raw) == digest do
+      tag = Value.binary(:binary.copy(tag.value))
+      command = {:session, sid, {:send, link, raw, Keyword.put(opts, :delivery_tag, tag)}}
+      {:ok, command, {:sender, sid, link, tag, :resume}}
+    else
+      _ -> {:error, :resume_not_admitted}
+    end
+  end
+
+  defp sender_command(state, {:session, sid, {:send, link, raw, opts}} = command) do
+    case Intent.recovery(state.intent, sid, link) do
+      nil ->
+        {:ok, command, nil}
+
+      %{digests: digests} ->
+        with true <- Keyword.keyword?(opts),
+             [%Value{type: :binary, value: bytes} = tag] <-
+               Keyword.get_values(opts, :delivery_tag),
+             true <- is_binary(bytes) and byte_size(bytes) <= 32 and tag == Value.binary(bytes),
+             false <- Map.has_key?(digests, tag) do
+          tag = Value.binary(:binary.copy(bytes))
+          outbound = {:session, sid, {:send, link, raw, Keyword.put(opts, :delivery_tag, tag)}}
+          {:ok, outbound, {:sender, sid, link, tag, :new}}
+        else
+          _ -> {:error, :send_not_admitted}
+        end
+    end
+  end
+
+  defp sender_command(_state, command), do: {:ok, command, nil}
 
   # A host correlation ID is local only. It cannot become a protocol tag.
   defp publication(state, {:session, sid, {:send, link, raw, options}} = command) do
@@ -315,6 +370,7 @@ defmodule GravitonMQ.Client.AMQP10 do
   defp link_identity({:attach, identity, _options}), do: identity
   defp link_identity({:recover_link, identity}), do: identity
   defp link_identity({:send, identity, _raw, _options}), do: identity
+  defp link_identity({:resume_message, identity, _, _, _}), do: identity
   defp link_identity({:demand, identity, _slots, _bytes}), do: identity
   defp link_identity({action, identity}) when action in [:detach, :suspend], do: identity
   defp link_identity(_command), do: nil
@@ -324,6 +380,7 @@ defmodule GravitonMQ.Client.AMQP10 do
   defp internal_tags?({:session, _, {:attach, _, options}}),
     do: Keyword.keyword?(options) and Keyword.has_key?(options, :resume_tags)
 
+  defp internal_tags?({:session, _, {:abort_resume, _, _}}), do: true
   defp internal_tags?(_), do: false
 
   # Only a successful completion declares (spec §3.5); an admitted detach or
@@ -391,8 +448,23 @@ defmodule GravitonMQ.Client.AMQP10 do
   defp prepare(state, _command, %{declare: {:replace_session, old, new}}),
     do: persist(%{state | intent: Intent.replace_session(state.intent, old, new)})
 
-  defp prepare(state, _command, %{recovery_id: id}) when is_binary(id),
-    do: persist(%{state | publications: Map.put(state.publications, id, :in_progress)})
+  defp prepare(state, {:session, sid, {:send, link, raw, _}}, owner) do
+    intent =
+      case owner.declare do
+        {:sender, ^sid, ^link, tag, :new} ->
+          Intent.put_publication(state.intent, sid, link, tag, :crypto.hash(:sha256, raw))
+
+        _ ->
+          state.intent
+      end
+
+    publications =
+      if owner.recovery_id,
+        do: Map.put(state.publications, owner.recovery_id, :in_progress),
+        else: state.publications
+
+    save_changes(state, %{state | intent: intent, publications: publications})
+  end
 
   defp prepare(state, command, _owner), do: save_changes(state, retract(state, command))
 
@@ -422,6 +494,37 @@ defmodule GravitonMQ.Client.AMQP10 do
 
   @impl true
   def handle_info(message, state), do: protect(fn -> info(message, state) end)
+
+  defp info(
+         {HTTP.WebSocket, socket,
+          %{
+            __struct__: HTTP.WebSocket.Event.Message,
+            data: %{__struct__: HTTP.WebSocket.ArrayBuffer, data: bytes}
+          }, ref},
+         %{socket: %{socket: socket}} = state
+       )
+       when is_binary(bytes) do
+    if state.stream.phase == :protocol_header and byte_size(bytes) != 8 do
+      {:noreply, route(state, {:transport_down, :websocket_protocol_header})}
+    else
+      # Return the transport credit only when every frame in this message
+      # has been consumed or its incomplete tail is in the bounded stream.
+      received(%{state | ws_receipt: ref}, bytes)
+    end
+  end
+
+  defp info(
+         {HTTP.WebSocket, socket, %{__struct__: HTTP.WebSocket.Event.Message}, _},
+         %{socket: %{socket: socket}} = state
+       ),
+       do: {:noreply, route(state, {:transport_down, :websocket_binary_required})}
+
+  defp info({HTTP.WebSocket, socket, %{__struct__: event}}, %{socket: %{socket: socket}} = state)
+       when event in [HTTP.WebSocket.Event.Close, HTTP.WebSocket.Event.Error],
+       do: {:noreply, route(state, {:transport_down, :closed})}
+
+  defp info({:DOWN, ref, :process, _, _}, %{socket: %{monitor: ref}} = state),
+    do: {:noreply, route(state, {:transport_down, :closed})}
 
   defp info({:tcp, socket, bytes}, %{socket: socket, config: %{transport: :tcp}} = state),
     do: received(state, bytes)
@@ -795,8 +898,11 @@ defmodule GravitonMQ.Client.AMQP10 do
     %{state | lost: reason, intent: Intent.stop(state.intent), restore_pending: false}
   end
 
-  # Full replay starts at byte zero even if the original transfer was
-  # interrupted after its first fragment. No partial payload is stored.
+  # A checkpoint only remembers the tag. A live owner can additionally
+  # offer one bounded prefix on reconnection or Session replacement.
+  defp effect({:event, {:session, sid, {:partial_prefix, identity, tag, prefix}}}, state),
+    do: %{state | intent: Intent.put_prefix(state.intent, sid, identity, tag, prefix)}
+
   defp effect({:event, {:session, sid, {:partial_started, identity, tag}}}, state),
     do: save_changes(state, %{state | intent: Intent.put_tag(state.intent, sid, identity, tag)})
 
@@ -835,8 +941,14 @@ defmodule GravitonMQ.Client.AMQP10 do
   defp write(state, generation, id, encoded) do
     result =
       case encoded do
-        {:ok, bytes} -> Transport.send(state.config.transport, state.socket, bytes)
-        {:error, error} -> {:error, {:encode, error.class, error.reason}}
+        {:ok, bytes} when state.config.transport in [:ws, :wss] and not is_nil(state.socket) ->
+          WebSocket.write(state.socket, bytes, state.config.send_timeout)
+
+        {:ok, bytes} ->
+          Transport.send(state.config.transport, state.socket, bytes)
+
+        {:error, error} ->
+          {:error, {:encode, error.class, error.reason}}
       end
 
     result =
@@ -880,6 +992,16 @@ defmodule GravitonMQ.Client.AMQP10 do
 
   defp arm_socket(%{socket: nil} = state), do: state
 
+  defp arm_socket(%{socket: %{socket: socket}, ws_receipt: ref} = state) when not is_nil(ref) do
+    state = %{state | ws_receipt: nil}
+
+    if WebSocket.acknowledge(socket, ref) == :ok,
+      do: state,
+      else: route(state, {:transport_down, :websocket_ack_failed})
+  end
+
+  defp arm_socket(%{config: %{transport: t}} = state) when t in [:ws, :wss], do: state
+
   defp arm_socket(state) do
     case Transport.active_once(state.config.transport, state.socket) do
       :ok -> state
@@ -888,11 +1010,13 @@ defmodule GravitonMQ.Client.AMQP10 do
   end
 
   defp close_socket(state) do
-    Transport.close(state.config.transport, state.socket)
+    if state.config.transport in [:ws, :wss] and not is_nil(state.socket),
+      do: WebSocket.close(state.socket),
+      else: Transport.close(state.config.transport, state.socket)
 
     Enum.reduce(
       Map.keys(state.timers),
-      %{state | socket: nil, input: <<>>, drain_pending: false},
+      %{state | socket: nil, input: <<>>, ws_receipt: nil, drain_pending: false},
       &cancel_timer(&2, &1)
     )
   end
@@ -974,6 +1098,7 @@ defmodule GravitonMQ.Client.AMQP10 do
   end
 
   defp restored(state, key, result) do
+    before = state.intent
     # A second disconnect may interrupt replay. Retain exactly the tags the
     # peer agreed to resume, including those still waiting for credit.
     state =
@@ -989,9 +1114,25 @@ defmodule GravitonMQ.Client.AMQP10 do
     credit = if is_nil(state.intent.replacement), do: state.config.reconnect_credit
     {intent, reports} = Intent.complete(state.intent, key, result, credit)
     state = persist(%{state | intent: intent})
-    Enum.each(reports, fn {key, result} -> notify(state, {:restored, key, result}) end)
+
+    Enum.each(reports, fn {key, result} ->
+      notify(state, {:restored, key, result})
+      report_sender(state, before, key)
+    end)
+
     state |> schedule_restore() |> finish_restore()
   end
+
+  defp report_sender(state, before, {:link, sid, {_, :sender} = link}) do
+    if entry = Intent.recovery(before, sid, link) do
+      kept = Intent.recovery(state.intent, sid, link)
+      common = if kept, do: kept.tags, else: []
+      detail = %{resumable: common, unknown: entry.tags -- common}
+      notify(state, {:sender_recovery, sid, link, detail})
+    end
+  end
+
+  defp report_sender(_, _, _), do: :ok
 
   defp finish_restore(state) do
     if Intent.finished?(state.intent) do
@@ -1007,6 +1148,19 @@ defmodule GravitonMQ.Client.AMQP10 do
 
   defp complete_publication(state, id, result),
     do: %{state | publications: Map.put(state.publications, id, Checkpoint.result(result))}
+
+  # Definite settlement removes the digest before notifying the caller.
+  # A lost send remains ambiguous. A resume that timed out before fresh
+  # credit was granted must keep the original attempt too.
+  defp declare(state, {:sender, sid, identity, tag, mode}, result) do
+    case result do
+      {:unknown, :receiver_settled_without_outcome} -> retire_sender(state, sid, identity, tag)
+      {:unknown, _} -> state
+      {:error, {:outcome_known, _, _}} -> retire_sender(state, sid, identity, tag)
+      {:error, _} when mode == :resume -> state
+      _ -> retire_sender(state, sid, identity, tag)
+    end
+  end
 
   defp declare(state, {:replace_session, old, _}, {:ok, old}),
     do: %{state | intent: Intent.replacement_ready(state.intent)}
@@ -1047,6 +1201,9 @@ defmodule GravitonMQ.Client.AMQP10 do
   end
 
   defp declare(state, _declaration, _result), do: state
+
+  defp retire_sender(state, sid, identity, tag),
+    do: %{state | intent: Intent.drop_tag(state.intent, sid, identity, tag)}
 
   # The peer ended or detached it: restoring it would resurrect it (D13).
   defp observe(state, {:session, sid, {kind, identity, _reason}})

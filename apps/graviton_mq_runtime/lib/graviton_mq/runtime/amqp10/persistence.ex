@@ -18,7 +18,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
   # A release names at most five 1,024-byte identities (node, event,
   # delivery, consumer and message), plus a fixed event envelope.
   @release_bound 6144
-  @max_retained_claims 16
+  @max_retained_claims GravitonMQ.AMQP10.SessionEngine.max_resume_tags()
   @snapshot "queue_snapshot/v1"
   @max_counter 18_446_744_073_709_551_615
 

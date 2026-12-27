@@ -17,6 +17,7 @@ client IDs, topics, reason strings, payloads or raw exception details.
 | `[:health]` | duration | status, mqtt, amqp10 |
 | `[:mqtt, :transition]` | duration, count, connections, sessions, prepared, writes | operation, storage, status |
 | `[:mqtt, :status]` | connections, sessions, retained, pending_deliveries, prepared | empty |
+| `[:amqp10, :status]` | connections, links, suspended_links, deferred_publishers, operations, queue_requests, queue_fences, queues, unavailable, unresponsive, storage_failures, consumers, messages, ready, inflight, bytes | empty |
 | `[:amqp10, :transition]` | duration, count | operation, phase |
 | `[:amqp10, :stage]` | duration, count | operation |
 | `[:amqp10, :queue]` | duration, messages, ready, inflight, bytes | status |
@@ -36,7 +37,7 @@ returns before the budget. Expiry stops only probe tasks. This samples
 local owners, configured listeners and AMQP queues. Remote reachability,
 client authentication and a future disk write require separate checks.
 The budget excludes the caller's synchronous health telemetry handlers.
-A probe also emits the existing MQTT status event when enabled.
+Probes can emit the status event for each enabled protocol.
 
 MQTT transition timing includes persistence and effect dispatch. A grouped
 authorization result carries the number of decisions. A subscriber ACK group
@@ -45,6 +46,16 @@ events are classified by incoming QoS. Storage is `:memory` or `:durable`.
 Status here reports the owner's storage health. For an application decision,
 use the operation result or protocol acknowledgement. The status event is
 emitted on a status request. Poll the aggregate only at the needed frequency.
+
+The AMQP status caller emits an aggregate after collecting queue replies.
+The Manager's counts and the individual queues' counts are sampled at
+different instants. `queues` includes fenced and timed-out queues. Check
+`unavailable` and `unresponsive` before interpreting the sums. Only queues
+that answered contribute consumers, messages, ready, inflight and bytes.
+`storage_failures` counts responding queues reporting failed storage.
+`queue_fences` is cumulative for this Manager. `deferred_publishers` counts
+Links waiting since a pressure-based deferral, including retries. A Link
+blocked only by hard queue capacity may never enter that count.
 
 AMQP endpoint timing measures the protocol transition before effects. Queue
 timing includes persistence. Authentication and authorization observations
@@ -57,7 +68,8 @@ WAL mode is `:events` or `:opaque`. The status categories are `:ok`, `:error`
 and `:unknown_outcome`. Use sync request counts to observe sharing at a single
 WAL owner. One snapshot may represent multiple MQTT decisions even when the
 WAL sees one request. A durable AMQP queue can issue one WAL request for
-up to 16 enqueues, single-credit claims or Retire settlements of a single kind.
+up to 16 enqueues, single-credit claims and Retire settlements in FIFO order.
+One group can include different operations.
 Compare `records` with `requests` on an append and
 correlate with queue results. An append alone is insufficient to count
 successfully synchronized publications. A large AMQP recovery can append multiple chunks before
@@ -70,14 +82,22 @@ metadata is the operation. Count is one except for a group.
 
 | Operation | Start and end |
 | --- | --- |
+| `:publisher_wait` | First soft deferral to normal decision to issue publisher demand |
+| `:publisher_probe` | First soft deferral to timed probe decision under pressure |
 | `:credit` | Publisher demand command to its completion |
 | `:transfer` | Send command to its resolution, potentially including remote settlement |
 | `:claim`, `:enqueue`, `:settle` | Queue request to the Manager receiving an on-time reply, including queue wait and storage work |
 | `:group_commit` | First staged enqueue to commit result before releasing replies, with the number of enqueues in the group |
 | `:claim_group_commit` | First staged single-credit claim to commit result, with claim count |
 | `:retire_group_commit` | First staged Retire settlement to commit result, with settlement count |
+| `:mixed_group_commit` | First staged command to commit result for a group of different kinds, with total record count |
 
-A serial claim or retirement that bypasses staging has no group sample.
+Publisher wait and probe are mutually exclusive. A publisher that never
+deferred, or lost its Link before credit was selected, produces neither.
+Inspect the two with `deferred_publishers` to include waiting Links.
+Mixed groups emit only the mixed timing. The other group timings count
+homogeneous groups. A serial claim or retirement that bypasses staging
+has no group sample.
 Grouped counts include attempted transitions. Check queue and WAL status
 separately for failures.
 

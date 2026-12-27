@@ -14,6 +14,32 @@ defmodule GravitonMQ.Runtime.AMQP10.ConnectionInputTest do
   @moduletag timeout: 10_000
   @header <<"AMQP", 0, 1, 0, 0>>
 
+  test "a first fragment near the mailbox budget falls back to the original tag" do
+    table = :ets.new(:commands, [:set, :public])
+    :ets.insert(table, {:credits, 0, 0})
+    handle = %{table: table, pid: self(), max_entries: 1, max_bytes: 65_536}
+    tag = Value.binary("interrupted")
+    link = {Value.string("publisher"), :receiver}
+    ref = make_ref()
+    token = make_ref()
+    prefix = :binary.copy("x", 65_480)
+
+    assert :ok =
+             Connection.command(
+               handle,
+               ref,
+               {:session, 1, {:accept_link, link, token, [{tag, prefix}]}}
+             )
+
+    assert_receive {:command, key}
+
+    assert [{^key, bytes, {:command, ^ref, {:session, 1, {:accept_link, ^link, ^token, [^tag]}}}}] =
+             :ets.lookup(table, key)
+
+    assert [{:credits, 1, ^bytes}] = :ets.lookup(table, :credits)
+    assert bytes < 1024
+  end
+
   test "an idle TCP connection receives no polling wakeups and still handles data and close" do
     {connection, peer} = connected!()
     peer_open(peer)

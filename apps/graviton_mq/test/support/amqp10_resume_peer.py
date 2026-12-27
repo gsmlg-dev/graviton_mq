@@ -77,12 +77,12 @@ def close_connection(sock):
     assert not any(close), close
 
 
-def receive(sock, mode, tag):
+def receive(sock, mode, tag, original=None):
     resuming = tag is not None
     # Use a new channel and local handle. Only the container and link name persist.
     channel = 1 if resuming else 0
     handle = uint(3 if resuming else 1)
-    if mode != "replace" or not resuming:
+    if mode not in ("replace", "offset") or not resuming:
         sock.sendall(HEADER)
         assert read(sock, 8) == HEADER
         send(sock, 0, OPEN, ["proton-resume", None, uint(16384), ushort(8)])
@@ -90,7 +90,9 @@ def receive(sock, mode, tag):
     remote, begin = begin_session(sock, channel)
     source = Described(ulong(0x28), ["orders", uint(0), symbol("link-detach"), uint(30)])
     target = Described(ulong(0x29), [])
-    unsettled = {tag: None} if resuming else None
+    # A three-byte prefix ends immediately after the first descriptor.
+    position = Described(ulong(0x23), [uint(0), ulong(3)]) if mode == "offset" and resuming else None
+    unsettled = {tag: position} if resuming else None
     send(sock, channel, ATTACH, [LINK, handle, True, ubyte(0), ubyte(0), source, target, unsettled])
     _, attach, _ = expect(sock, ATTACH, remote)
     assert attach[0] == LINK and attach[2] is False, attach
@@ -99,7 +101,7 @@ def receive(sock, mode, tag):
     address, durable, expiry, timeout = attach[5].value[:4]
     assert address == "orders" and durable in (None, 0), attach
     assert expiry == symbol("link-detach") and timeout == 30, attach
-    assert attach[7] == unsettled and not attach[8], attach
+    assert attach[7] == ({tag: None} if resuming else None) and not attach[8], attach
 
     # Leave one unused credit on the old link. A session-only echo checks
     # the new session has emitted no Transfer before we grant fresh credit.
@@ -114,6 +116,10 @@ def receive(sock, mode, tag):
     assert isinstance(fields[2], bytes) and fields[2], transfer
     assert not fields[4] and not fields[5] and not fields[9], transfer
     assert bool(fields[8]) == resuming, transfer
+    if position is not None:
+        assert fields[7] == position, transfer
+        assert len(original) > 3 and payload == original[3:], (payload, original)
+        payload = original[:3] + payload
     message = Message()
     message.decode(payload)
     assert message.body == "recover-me", message.body
@@ -128,13 +134,13 @@ def receive(sock, mode, tag):
         if mode == "detach":
             detach_link(sock, channel, remote, handle, attach[1])
         else:
-            assert mode in ("end", "replace")
+            assert mode in ("end", "replace", "offset")
             send(sock, channel, END, [])
             _, end, _ = expect(sock, END, remote)
             assert not any(end), end
-            if mode == "replace":
+            if mode in ("replace", "offset"):
                 # Begin a new Session without another protocol header or Open.
-                return receive(sock, mode, fields[2])
+                return receive(sock, mode, fields[2], payload)
         # An ambiguous outcome must not tear down the whole connection.
         begin_session(sock, 2)
         close_connection(sock)
@@ -145,7 +151,7 @@ def receive(sock, mode, tag):
     send(sock, channel, DISPOSITION, [True, fields[1], None, True, Described(ulong(0x24), [])])
     detach_link(sock, channel, remote, handle, attach[1])
     close_connection(sock)
-    print("PASS resumed=1 accepted=1", flush=True)
+    print("PASS resumed=1 accepted=1" + (" offset=3" if position else ""), flush=True)
 
 
 if __name__ == "__main__":

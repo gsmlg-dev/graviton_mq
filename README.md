@@ -46,7 +46,11 @@ Proton qualification and remaining limits are recorded in the matrix.
 AMQP supports opt-in client reconnect, TTL and absolute expiry in broker
 queues, and reattachment of quiescent Links on their original Session.
 An opt-in [receiver recovery profile](docs/AMQP10_CLIENT.md#receiver-link-recovery)
-resumes up to 16 unsettled deliveries across Connections. Combine a
+resumes up to 64 unsettled deliveries across Connections with frame limits
+of at least 4 KiB (16 with smaller frames). [Sender recovery](docs/AMQP10_CLIENT.md#sender-link-recovery)
+requires explicit replay of a shared tag. Both roles support the optional
+[WebSocket transport](docs/AMQP10_BROKER.md#optional-websocket-endpoint).
+Combine a
 [durable Source](docs/AMQP10_BROKER.md#recoverable-links) with a client
 checkpoint to resume across restarts of both owners. The checkpoint also
 supports application-assigned publication IDs for reconciling uncertain sends.
@@ -408,6 +412,10 @@ mix xref graph --format cycles --fail-above 0
 CI runs the same substantive checks with Elixir 1.18.4 and OTP 28.5.0.1.
 
 ## Releases and Hex packages
+
+[0.7.0](docs/releases/0.7.0.md) adds AMQP sender and partial Transfer
+recovery, mixed durable queue commits, slow consumer pacing and optional
+AMQP WebSocket transport. See the [qualification report](docs/qualification/2026-12-27-phase7.md).
 
 [0.6.0](docs/releases/0.6.0.md) adds MQTT QoS 2 crash recovery fixes,
 lower snapshot write volume, [AMQP receiver Session replacement](docs/AMQP10_CLIENT.md#replacing-a-receiver-session)

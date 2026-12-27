@@ -56,9 +56,16 @@ writes `results.json` under `--out` after shutdown.
   through final drain, including startup and warmup. Durations are in
   microseconds. WAL file, checkpoint and directory sync each contribute
   to total sync. Queue depth samples are event-weighted. `group_size`
-  counts publications per queue batch. `claim_group_size` and
-  `retire_group_size` measure staged consumer batches separately. Stages can overlap. Missing events
-  are omitted. Observation adds synchronous work to the broker.
+  counts publications in enqueue-only batches. `claim_group_size` and
+  `retire_group_size` measure single-kind consumer batches.
+  `mixed_group_size` counts all records in a mixed FIFO batch, with a
+  shared `mixed_group_commit_us` timing. Each staged batch belongs to
+  only one of these distributions. `publisher_wait_us` and
+  `publisher_probe_us` measure completed waits for normal and probe
+  decisions, respectively. Compare them with `credit_us` to separate
+  intentional pressure delays from Connection command latency. Stages can
+  overlap. Missing events are omitted. Observation adds synchronous work
+  to the broker.
 - Success requires a drained durable queue, accepted publications, progress
   by each undelayed receiver and complete per-publisher sequences, including
   warmup. A duplicate anywhere across receivers fails this profile. The

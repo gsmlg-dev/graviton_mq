@@ -1930,20 +1930,20 @@ defmodule GravitonMQ.AMQP10.SessionEngineTest do
     end
   end
 
-  test "receiver recovery requires a bounded timeout and up to 16 distinct binary tags" do
+  test "receiver recovery requires a bounded timeout and up to 64 distinct binary tags" do
     {state, _} = active()
     tag = Value.binary("t")
 
     for {role, opts} <- [
-          {:sender, [resume_timeout: 20]},
+          {:sender, [resume_timeout: 301]},
           {:receiver, [resume_timeout: 0]},
           {:receiver, [resume_timeout: 301]},
           {:receiver, [resume_timeout: 1.0]},
           {:receiver, [resume_tags: []]},
           {:receiver, [durable_terminus: true]},
           {:receiver, [resume_timeout: 1, durable_terminus: 2]},
-          {:sender, [resume_timeout: 1, durable_terminus: true]},
-          {:receiver, [resume_timeout: 1, resume_tags: for(n <- 1..17, do: Value.binary(<<n>>))]},
+          {:sender, [resume_timeout: 1, durable_terminus: 2]},
+          {:receiver, [resume_timeout: 1, resume_tags: for(n <- 1..65, do: Value.binary(<<n>>))]},
           {:receiver, [resume_timeout: 1, resume_tags: [tag, tag]]},
           {:receiver, [resume_timeout: 1, resume_tags: [Value.string("t")]]},
           {:receiver, [resume_timeout: 1, resume_tags: [Value.binary(:binary.copy("a", 33))]]}
@@ -1982,7 +1982,7 @@ defmodule GravitonMQ.AMQP10.SessionEngineTest do
           %{request | unsettled: Value.map([{tag, Value.null()}, {tag, Value.null()}])},
           %{
             request
-            | unsettled: Value.map(for n <- 1..17, do: {Value.binary(<<n>>), Value.null()})
+            | unsettled: Value.map(for n <- 1..65, do: {Value.binary(<<n>>), Value.null()})
           },
           %{request | source: %{request.source | timeout: Value.uint(301)}},
           %{request | source: %{request.source | durable: Value.uint(1)}},
@@ -2015,7 +2015,7 @@ defmodule GravitonMQ.AMQP10.SessionEngineTest do
           %{reply | incomplete_unsettled: Value.boolean(true)},
           %{
             reply
-            | unsettled: Value.map(for n <- 1..17, do: {Value.binary(<<n>>), Value.null()})
+            | unsettled: Value.map(for n <- 1..65, do: {Value.binary(<<n>>), Value.null()})
           },
           %{reply | unsettled: Value.map([{tag, accepted}])}
         ] do
@@ -2473,6 +2473,158 @@ defmodule GravitonMQ.AMQP10.SessionEngineTest do
     assert client.links_by_identity[receiver].resume_tags == [a]
     assert client.incoming_reserved_slots == 1
     assert client.incoming_bytes == 0
+  end
+
+  test "a complete Attach must fit the permanent control budget even when the peer allows more" do
+    {state, _} = active()
+    tags = for i <- 1..64, do: Value.binary(<<i::128>>)
+
+    command =
+      {:attach, identity("recover", :receiver),
+       [address: Value.string("q"), resume_timeout: 60, resume_tags: tags]}
+
+    context = Map.put(ctx(max_frame_size: 4096), :max_control_frame_bytes, 1024)
+
+    assert {^state, [{:complete, :bad, {:error, :attach_not_admitted}}]} =
+             SessionEngine.step(state, {:command, :bad, command}, context)
+  end
+
+  test "64 complete 32-byte tags cross a large Attach without truncation" do
+    ctx = ctx(max_frame_size: 4096)
+    tags = for i <- 1..64, do: Value.binary(<<i::256>>)
+
+    {client, receiver, broker, sender} =
+      resume_pair(tags, Enum.reverse(tags), [max_message_bytes: 64], ctx)
+
+    assert client.links_by_identity[receiver].resume_tags == tags
+    assert broker.links_by_identity[sender].resume_tags == Enum.reverse(tags)
+
+    {client, events} =
+      SessionEngine.step(client, {:command, :demand, {:demand, receiver, 64, 4096}}, ctx)
+
+    assert {:complete, :demand, {:ok, 64}} in events
+    assert client.incoming_reserved_slots == 64
+    {broker, _} = SessionEngine.step(broker, {:peer, peer_flow(0, 64, 100), <<>>}, ctx)
+
+    {client, broker} =
+      Enum.reduce(tags, {client, broker}, fn tag, {client, broker} ->
+        {broker, sent} =
+          SessionEngine.step(
+            broker,
+            {:command, tag, {:send, sender, "body", [delivery_tag: tag]}},
+            ctx
+          )
+
+        [{_, pdu, "body"}] = data_emits(sent)
+        {client, delivered} = SessionEngine.step(client, {:peer, wire_pdu(pdu), "body"}, ctx)
+
+        assert [{:delivery, ^receiver, _, "body", %{resumed: true, delivery_tag: ^tag}}] =
+                 deliveries(delivered)
+
+        {acknowledge_all(client, delivered), acknowledge_all(broker, sent)}
+      end)
+
+    assert map_size(client.incoming_by_id) == 64
+    assert map_size(broker.outgoing_by_id) == 64
+    assert broker.links_by_identity[sender].resume_tags == []
+    assert client.links_by_identity[receiver].resume_prefix == nil
+  end
+
+  test "Received uses original section boundaries and resumes only the suffix including at EOF" do
+    # First data section deliberately uses the non-compact binary constructor.
+    raw = <<0, 83, 117, 176, 0, 0, 0, 2, 65, 66, 0, 83, 117, 160, 3, 67, 68, 69>>
+    tag = Value.binary("tag")
+
+    for {cut, section, offset} <- [{1, 0, 1}, {8, 0, 8}, {10, 1, 0}, {15, 1, 5}, {18, 2, 0}] do
+      <<prefix::binary-size(cut), suffix::binary>> = raw
+      {client, receiver, broker, sender} = resume_pair([{tag, prefix}], [tag])
+
+      {client, _} =
+        SessionEngine.step(client, {:command, :d, {:demand, receiver, 1, 1_048_576}}, ctx())
+
+      {broker, _} = SessionEngine.step(broker, {:peer, peer_flow(0, 1, 100), <<>>}, ctx())
+
+      {_, sent} =
+        SessionEngine.step(
+          broker,
+          {:command, :send, {:send, sender, raw, [delivery_tag: tag]}},
+          ctx()
+        )
+
+      assert [{_, pdu, ^suffix}] = data_emits(sent)
+
+      assert pdu.state == %DeliveryState.Received{
+               section_number: Value.uint(section),
+               section_offset: Value.ulong(offset)
+             }
+
+      assert pdu.resume == Value.boolean(true)
+      {client, effects} = SessionEngine.step(client, {:peer, wire_pdu(pdu), suffix}, ctx())
+      assert [{:delivery, ^receiver, _, ^raw, %{resumed: true}}] = deliveries(effects)
+      assert client.incoming_bytes == byte_size(raw)
+      assert client.links_by_identity[receiver].resume_prefix == nil
+    end
+  end
+
+  test "unknown and beyond-section positions cannot splice bytes or consume sender credit" do
+    alias GravitonMQ.AMQP10.Codec.Message
+    raw = <<0, 83, 117, 160, 2, 65, 66, 0, 83, 117, 160, 1, 67>>
+    tag = Value.binary("t")
+
+    pos = fn n, o ->
+      %DeliveryState.Received{section_number: Value.uint(n), section_offset: Value.ulong(o)}
+    end
+
+    assert {:ok, 7} = Message.resume_offset(raw, pos.(0, 7))
+    assert {:ok, 7} = Message.resume_offset(raw, pos.(1, 0))
+    assert :error = Message.resume_offset(raw, pos.(0, 8))
+    assert :error = Message.resume_offset(raw, pos.(1234, 1))
+    assert :error = Message.received_position(:binary.copy("x", 65_537))
+    {client, receiver, broker, sender} = resume_pair([{tag, binary_part(raw, 0, 5)}], [tag])
+
+    {client, _} =
+      SessionEngine.step(client, {:command, :d, {:demand, receiver, 1, 1_048_576}}, ctx())
+
+    {broker, _} = SessionEngine.step(broker, {:peer, peer_flow(0, 1, 100), <<>>}, ctx())
+
+    assert {^broker, [{:complete, :send, {:error, :send_not_admitted}}]} =
+             SessionEngine.step(
+               broker,
+               {:command, :send, {:send, sender, <<0, 83, 117>>, [delivery_tag: tag]}},
+               ctx()
+             )
+
+    pdu = %{transfer(0, 9, "t", false) | resume: Value.boolean(true), state: pos.(0, 4)}
+    {_, events} = SessionEngine.step(client, {:peer, pdu, "bad"}, ctx())
+    assert deliveries(events) == []
+    assert Enum.any?(emits(events), &match?({_, %Detach{}, _}, &1))
+    {_, events} = SessionEngine.step(client, {:peer, %{pdu | state: nil}, raw}, ctx())
+    assert [{:delivery, ^receiver, _, ^raw, %{resumed: true}}] = deliveries(events)
+  end
+
+  test "position belongs to the first resumed frame, prefix is charged against message size" do
+    prefix = <<0, 83, 117, 160, 3, 65>>
+    tag = Value.binary("t")
+    {client, receiver, _, _} = resume_pair([{tag, prefix}], [tag], max_message_bytes: 8)
+    {client, _} = SessionEngine.step(client, {:command, :d, {:demand, receiver, 1, 8}}, ctx())
+    {:ok, pos} = GravitonMQ.AMQP10.Codec.Message.received_position(prefix)
+    pdu = %{transfer(0, 9, "t", true) | resume: Value.boolean(true), state: pos}
+    {client, effects} = SessionEngine.step(client, {:peer, pdu, "B"}, ctx())
+    assert {:link_event, {:partial_prefix, receiver, tag, prefix <> "B"}} in effects
+    assert client.incoming_bytes == 7
+
+    for {state, bytes} <- [{pos, "C"}, {nil, "CD"}] do
+      cont = %Transfer{handle: Value.uint(0), state: state}
+      {_, events} = SessionEngine.step(client, {:peer, cont, bytes}, ctx())
+      assert deliveries(events) == []
+      assert Enum.any?(emits(events), &match?({_, %Detach{}, _}, &1))
+    end
+
+    {_, events} =
+      SessionEngine.step(client, {:peer, %Transfer{handle: Value.uint(0)}, "C"}, ctx())
+
+    assert [{:delivery, ^receiver, _, raw, _}] = deliveries(events)
+    assert raw == prefix <> "BC"
   end
 
   defp wire_pdu(pdu) do

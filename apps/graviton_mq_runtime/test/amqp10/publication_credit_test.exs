@@ -6,7 +6,8 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCreditTest do
     config: %{profile: :local_durable},
     publications: %{q: 4},
     consumer_progress: %{q: 500},
-    next_grant: %{}
+    next_grant: %{},
+    retire_progress: %{}
   }
   @due %{queue: :q, credit_due: 0}
   @queue %{consumers: 1, ready: 0, free_messages: 100}
@@ -46,6 +47,43 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCreditTest do
     assert {:probe, 200} = PublicationCredit.decide(state, @due, @queue, 100)
     assert :grant = PublicationCredit.decide(state, @due, @queue, 500)
     assert :grant = PublicationCredit.decide(state, @due, %{@queue | consumers: 0, ready: 100}, 1)
+  end
+
+  test "a slow, retiring consumer is not outpaced by expired publisher probes" do
+    # Every 100 ms an overdue publisher can immediately use a new grant.
+    # Every 200 ms the sole consumer frees a slot. No pre-existing grants.
+    state = put_in(@busy.publications.q, 0)
+
+    {_, ready, accepted} =
+      Enum.reduce(0..59_900//100, {state, 2, 0}, fn now, {state, ready, accepted} ->
+        {state, ready} =
+          if rem(now, 200) == 0 do
+            {PublicationCredit.progress(state, :q, :retire, now), ready - 1}
+          else
+            {state, ready}
+          end
+
+        case PublicationCredit.decide(state, @due, %{@queue | ready: ready}, now) do
+          :grant -> {state, ready + 1, accepted + 1}
+          :defer -> {state, ready, accepted}
+          {:probe, next} -> {put_in(state.next_grant[:q], next), ready + 1, accepted + 1}
+        end
+      end)
+
+    assert {ready, accepted} == {2, 300}
+  end
+
+  test "the probe guard tracks retirement separately from claims and outstanding grants" do
+    queue = %{@queue | ready: 2}
+    retiring = PublicationCredit.progress(@busy, :q, :retire, 0)
+    assert :defer = PublicationCredit.decide(retiring, @due, queue, 499)
+    # A shallow queue with idle credits still needs a way to make progress.
+    assert {:probe, 400} = PublicationCredit.decide(retiring, @due, @queue, 300)
+    # Repeated claim/release cycles cannot block publishers indefinitely.
+    retrying = PublicationCredit.progress(retiring, :q, :claim, 400)
+    assert {:probe, 600} = PublicationCredit.decide(retrying, @due, queue, 500)
+    assert :grant = PublicationCredit.decide(retiring, @due, queue, 500)
+    assert :grant = PublicationCredit.decide(retiring, @due, %{queue | consumers: 0}, 1)
   end
 
   test "available slots need a low backlog, idle and memory queues keep their existing fallback" do

@@ -138,6 +138,7 @@ defmodule GravitonMQ.MQTT.Broker do
           send_quota: 0,
           sent_inflight: MapSet.new(),
           incoming: %{},
+          ack_order: %{1 => :queue.new(), 2 => :queue.new()},
           requests: %{},
           held: [],
           held_bytes: 0,
@@ -469,16 +470,16 @@ defmodule GravitonMQ.MQTT.Broker do
         disconnect(state, id, :packet_identifier_in_use, 0x82, now)
 
       packet.qos == 2 and Map.has_key?(session.incoming_qos2, packet.packet_id) ->
-        if previous == nil and map_size(conn.incoming) >= state.limits.receive_maximum do
-          disconnect(state, id, :receive_maximum_exceeded, 0x93, now)
-        else
-          state =
-            put_conn(state, id, %{
-              conn
-              | incoming: Map.put(conn.incoming, packet.packet_id, :qos2)
-            })
+        cond do
+          previous == nil and map_size(conn.incoming) >= state.limits.receive_maximum ->
+            disconnect(state, id, :receive_maximum_exceeded, 0x93, now)
 
-          send_packet(state, id, %Pubrec{packet_id: packet.packet_id}, :control, now)
+          previous == {:ready, 0} ->
+            {state, []}
+
+          true ->
+            state = queue_incoming(state, id, packet)
+            ack_incoming(state, id, 2, packet.packet_id, 0, now)
         end
 
       packet.qos > 0 and Map.has_key?(session.incoming_qos2, packet.packet_id) ->
@@ -500,14 +501,7 @@ defmodule GravitonMQ.MQTT.Broker do
         message = message(packet, bytes, {:network, conn.client_id}, now)
         source = {:network, id, conn.generation}
 
-        state =
-          if packet.qos > 0,
-            do:
-              put_conn(state, id, %{
-                conn
-                | incoming: Map.put(conn.incoming, packet.packet_id, packet)
-              }),
-            else: state
+        state = if packet.qos > 0, do: queue_incoming(state, id, packet), else: state
 
         publication(
           state,
@@ -746,7 +740,68 @@ defmodule GravitonMQ.MQTT.Broker do
 
   defp release_incoming(state, id, packet_id) do
     conn = state.connections[id]
-    put_conn(state, id, %{conn | incoming: Map.delete(conn.incoming, packet_id)})
+
+    # A queued repeat PUBREC is obsolete once its original PUBREL arrives.
+    orders =
+      if conn.incoming[packet_id] == {:ready, 0},
+        do: Map.update!(conn.ack_order, 2, &:queue.delete(packet_id, &1)),
+        else: conn.ack_order
+
+    put_conn(state, id, %{
+      conn
+      | incoming: Map.delete(conn.incoming, packet_id),
+        ack_order: orders
+    })
+  end
+
+  # MQTT-4.6.0-2/3. Authorization is asynchronous, while a replay or
+  # admission refusal can be decided immediately. Neither may overtake an
+  # earlier PUBLISH of the same QoS. Receive Maximum bounds both queues.
+  defp queue_incoming(state, id, packet) do
+    conn = state.connections[id]
+
+    put_conn(state, id, %{
+      conn
+      | incoming: Map.put(conn.incoming, packet.packet_id, packet),
+        ack_order: Map.update!(conn.ack_order, packet.qos, &:queue.in(packet.packet_id, &1))
+    })
+  end
+
+  defp ack_incoming(state, id, qos, packet_id, code, now) do
+    conn = state.connections[id]
+
+    state =
+      put_conn(state, id, %{conn | incoming: Map.put(conn.incoming, packet_id, {:ready, code})})
+
+    drain_acks(state, id, qos, now, [])
+  end
+
+  defp drain_acks(state, id, qos, now, effects) do
+    with %{} = conn <- state.connections[id],
+         {{:value, packet_id}, order} <- :queue.out(conn.ack_order[qos]),
+         {:ready, code} <- Map.fetch!(conn.incoming, packet_id) do
+      incoming =
+        if qos == 2 and code < 0x80,
+          do: Map.put(conn.incoming, packet_id, :qos2),
+          else: Map.delete(conn.incoming, packet_id)
+
+      state =
+        put_conn(state, id, %{
+          conn
+          | incoming: incoming,
+            ack_order: Map.put(conn.ack_order, qos, order)
+        })
+
+      packet =
+        if qos == 1,
+          do: %Puback{packet_id: packet_id, reason_code: code},
+          else: %Pubrec{packet_id: packet_id, reason_code: code}
+
+      {state, more} = send_packet(state, id, packet, :control, now)
+      drain_acks(state, id, qos, now, Enum.reverse(more, effects))
+    else
+      _ -> {state, Enum.reverse(effects)}
+    end
   end
 
   defp client_disconnect(state, id, packet, now) do
@@ -1769,8 +1824,7 @@ defmodule GravitonMQ.MQTT.Broker do
          %{source: {:network, id, _}, reply: %{qos: 1, packet_id: packet_id}},
          now
        ) do
-    state = release_incoming(state, id, packet_id)
-    send_packet(state, id, %Puback{packet_id: packet_id}, :control, now)
+    ack_incoming(state, id, 1, packet_id, 0, now)
   end
 
   defp publication_accepted(
@@ -1787,8 +1841,7 @@ defmodule GravitonMQ.MQTT.Broker do
         | incoming_qos2: Map.put(session.incoming_qos2, packet_id, true)
       })
 
-    state = put_conn(state, id, %{conn | incoming: Map.put(conn.incoming, packet_id, :qos2)})
-    send_packet(state, id, %Pubrec{packet_id: packet_id}, :control, now)
+    ack_incoming(state, id, 2, packet_id, 0, now)
   end
 
   defp publication_accepted(state, %{source: {:host, _}, reply: reply}, _now),
@@ -1805,14 +1858,7 @@ defmodule GravitonMQ.MQTT.Broker do
        when qos in [1, 2] and reason in [:denied, :capacity, :prepared_limit] do
     code = if reason == :denied, do: 0x87, else: 0x97
 
-    state = release_incoming(state, id, packet_id)
-
-    packet =
-      if qos == 1,
-        do: %Puback{packet_id: packet_id, reason_code: code},
-        else: %Pubrec{packet_id: packet_id, reason_code: code}
-
-    send_packet(state, id, packet, :control, now)
+    ack_incoming(state, id, qos, packet_id, code, now)
   end
 
   defp publication_failed(state, %{source: {:network, id, _}}, reason, now),

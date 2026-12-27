@@ -161,10 +161,10 @@ suspending a quiescent Link within the original Session.
 
 ### Recoverable Links
 
-Set `max_recoverable_links` in the AMQP options to enable receiver-initiated
-resumption. The default is zero and the maximum is 1024. Active and parked
-Links share this admission limit. Each occupies one queue consumer lease and
-up to 16 claims. Queue count and byte limits still apply. The Manager retains
+Set `max_recoverable_links` in the AMQP options to enable resumption.
+The default is zero and the maximum is 1024. Active and parked Sources and
+Targets share this admission limit. Each recoverable Source occupies one
+queue consumer lease with up to 64 claims. Queue count and byte limits still apply. The Manager retains
 references and deadlines for these deliveries and prepares only one pending
 outbound view at a time. `amqp10_status/1` reports `suspended_links`.
 
@@ -187,10 +187,18 @@ The client can [replace a receiver Session](AMQP10_CLIENT.md#replacing-a-receive
 without reconnecting. End parks the old Session's recoverable Sources.
 The replacement Begin and Attach use fresh Session state. Reusing a channel
 number does not preserve credit or delivery IDs. Authorization and the
-original lease deadline still apply. An unfinished Transfer is replayed
-from byte zero only if the receiver reports its tag and the claim survives.
+original lease deadline still apply. To resume an unfinished Transfer the
+receiver must report its tag and the queue must still hold the claim.
 
-Each complete unsettled map can contain 0–16 unique binary tags with null state.
+Complete unsettled maps support up to 64 unique binary tags per side.
+The active window stays at 16 if either frame limit or the local writer's
+control capacity after its 512-byte reserve is below 4096 bytes.
+The entire Attach must fit one frame. A receiver can offer a `Received`
+section number and byte offset for a retained prefix. The sender validates
+the position against the encoded sections and repeats it on the first
+resumed Transfer when sending a suffix. A null state requests a restart at
+byte zero. The broker uses a full replay when forwarding a TTL header
+because updating the remaining TTL can change the encoded prefix.
 The queue releases unmatched local claims and ignores peer-only tags.
 Common claims replay in original claim order, each with its own tag, a new
 delivery ID and `resume=true` on the first Transfer. Grant fresh credit.
@@ -199,8 +207,23 @@ of the Source releases any remaining claims for ordinary queue processing.
 If a common tag expires after Attach but before replay, the sender uses a
 zero-payload resumed, aborted Transfer on fresh credit and retires that
 claim. Other tags on the Link remain eligible.
-There is no sender-initiated recovery, partial offset, configuration-only
-durability, durable Target, incomplete map or transaction support.
+
+### Recovering a publication
+
+A [resumable sender](AMQP10_CLIENT.md#sender-link-recovery) requests a
+volatile Target with link-detach expiry and a 1–300 second timeout. End or
+connection loss may park a single interrupted publication on that Link.
+The broker retains the tag and at most 64 KiB of first-fragment bytes in
+memory. After reauthorization it returns only an overlapping tag. Resume
+from the agreed position with fresh credit, or replay that tag from zero.
+The broker counts the reconstructed message against its byte limits.
+An abort or complete Transfer clears this partial state. The ordinary
+queue acceptance and durability rules apply after reassembly.
+
+A missing tag leaves the publication outcome unknown. Reconcile it by
+business ID before retrying. Target state does not survive a broker restart.
+Configuration-only durability, durable Targets, incomplete maps and
+transactions remain unsupported.
 
 The queue WAL is the only persistence boundary. The opaque consumer ID
 contains a versioned identity digest, principal digest, timeout and nonce.
@@ -350,11 +373,11 @@ incarnation/identities and exact retirement/rejection/release/Modified decisions
 are retained. Append ordering alone never establishes successful acceptance.
 
 A queue batches adjacent enqueues, single-credit claims or Retire settlements
-already in its mailbox. Each group contains one kind of operation. The limit
+already in its mailbox. A group can mix all three in FIFO order. The limit
 is 16 requests, an 8 MiB budget or available log headroom, whichever comes
 first. Claims also charge their retained reply and crash-release reservation.
 An idle consumer proceeds directly. A self-message bounds the wait without
-a timer. A change of kind, a read, multi-claim, other settlement, disconnect,
+a timer. A read, multi-claim, other settlement, disconnect,
 timer, monitor or due expiry flushes the group first. Large individual events
 still use the configured record limit.
 
@@ -374,9 +397,13 @@ starts a 500 ms grace period. A successful claim or retirement renews it.
 Empty retries cannot extend it, even if all claim slots are full. A memory
 queue uses 100 ms following retirement.
 
-A deferred publisher becomes eligible for a probe after one second. Under
-sustained pressure a durable queue allows one such grant per 100 ms across
-all publishers, considering older deadlines first. A monotonic sequence
+A deferred publisher becomes eligible for a probe after one second. When
+the durable queue has at least two ready messages per consumer and a
+retirement in the last 500 ms, probes wait for the backlog to drain.
+Claims alone cannot extend this guard. Otherwise, while the soft window
+is full a durable queue allows one probe per 100 ms across all publishers,
+considering older deadlines first. Status exposes `deferred_publishers`.
+See the [wait and commit measurements](TELEMETRY.md). A monotonic sequence
 at first deferral breaks ties within a millisecond. A one-second wait therefore
 does not guarantee a grant. This prevents a burst when many deadlines expire
 together. Memory queues keep the per-publisher fallback. Normal grants resume
@@ -421,6 +448,22 @@ passed for `696dca0` on a local NixOS Linux host on 2026-11-08. Dead-letter acti
 durability and hardware power-loss qualification remain outside this increment.
 G6 integrated gates and installed consumers are recorded separately from
 focused Proton/process/VM recovery evidence.
+
+## Optional WebSocket endpoint
+
+Mount `GravitonMQ.AMQP10WebSocket` as a Plug on Gaoxy HTTP with
+`instance: broker` and the desired path (clients default to `/amqp`).
+The host owns TLS, origin checks and HTTP access policy. Use a trusted
+HTTPS scheme for WSS. The AMQP authenticator sees the peer IP and
+`:ws` or `:wss`, with no verified peer certificate. The same connection
+pool, SASL policy and queue authorizer serve both transports. An insecure
+PLAIN mount requires explicit opt-in. The host must support Gaoxy write
+receipts. The writer waits for a successful push before releasing credits.
+
+Require the case-sensitive `amqp` subprotocol and binary messages.
+Send each eight-byte SASL or AMQP protocol header separately. Protocol
+frames may span messages or share a message. `max_message_size` defaults
+to 1 MiB. Align this with the AMQP input and frame limits on both ends.
 
 ## Bounds and transport
 

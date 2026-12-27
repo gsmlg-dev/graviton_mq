@@ -40,8 +40,13 @@ defmodule GravitonMQ.Client.AMQP10.Checkpoint do
 
     opts = config.endpoint_options
 
+    transport =
+      if config.transport in [:ws, :wss],
+        do: {config.transport, config.websocket_path},
+        else: config.transport
+
     fields =
-      {opts[:container_id], config.host, config.port, opts[:hostname], config.transport, sasl}
+      {opts[:container_id], config.host, config.port, opts[:hostname], transport, sasl}
 
     :crypto.hash(:sha256, :erlang.term_to_binary(fields, [:deterministic]))
   end
@@ -77,8 +82,14 @@ defmodule GravitonMQ.Client.AMQP10.Checkpoint do
   defp encode_link({{name, role} = identity, options, _status}, resume) do
     tags =
       case Map.fetch(resume, identity) do
-        {:ok, entry} -> Enum.map(entry.tags, & &1.value)
-        :error -> nil
+        {:ok, entry} when role == :sender ->
+          Enum.map(entry.tags, &{&1.value, Map.fetch!(entry.digests, &1)})
+
+        {:ok, entry} ->
+          Enum.map(entry.tags, & &1.value)
+
+        :error ->
+          nil
       end
 
     {name.value, role, options[:address].value, options[:max_message_bytes], options[:timeout],
@@ -166,8 +177,7 @@ defmodule GravitonMQ.Client.AMQP10.Checkpoint do
 
           intent = Intent.put_link(intent, sid, identity, options, Value.string(peer))
 
-          {:cont,
-           Enum.reduce(tags || [], intent, &Intent.put_tag(&2, sid, identity, Value.binary(&1)))}
+          {:cont, restore_tags(intent, sid, identity, tags)}
         else
           {:halt, :invalid}
         end
@@ -180,15 +190,33 @@ defmodule GravitonMQ.Client.AMQP10.Checkpoint do
   defp valid_string?(value),
     do: is_binary(value) and byte_size(value) <= 255 and String.valid?(value)
 
+  # The existing envelope remains readable. The previously disallowed
+  # resumable sender stores ordered {tag, SHA-256} pairs in its tags field.
+  # A receiver still stores only binary tags, even when it has a RAM prefix.
+  defp restore_tags(intent, sid, identity, tags) do
+    Enum.reduce(tags || [], intent, fn
+      {tag, digest}, acc -> Intent.put_publication(acc, sid, identity, Value.binary(tag), digest)
+      tag, acc -> Intent.put_tag(acc, sid, identity, Value.binary(tag))
+    end)
+  end
+
   defp valid_recovery?(_, nil, false, nil), do: true
 
-  defp valid_recovery?(:receiver, timeout, durable, tags)
-       when timeout in 1..300 and is_boolean(durable) and is_list(tags),
-       do:
-         length(tags) <= 16 and Enum.uniq(tags) == tags and
-           Enum.all?(tags, &(is_binary(&1) and byte_size(&1) <= 32))
+  defp valid_recovery?(role, timeout, durable, tags)
+       when timeout in 1..300 and is_boolean(durable) and is_list(tags) do
+    length(tags) <= SessionEngine.max_resume_tags() and
+      Enum.all?(tags, &valid_tag?(role, &1)) and
+      Enum.uniq_by(tags, fn
+        {tag, _} -> tag
+        tag -> tag
+      end) == tags
+  end
 
   defp valid_recovery?(_, _, _, _), do: false
+
+  defp valid_tag?(:receiver, tag), do: is_binary(tag) and byte_size(tag) <= 32
+  defp valid_tag?(:sender, {tag, <<_::256>>}), do: is_binary(tag) and byte_size(tag) <= 32
+  defp valid_tag?(_, _), do: false
 
   defp valid_peer?(peer),
     do: is_binary(peer) and byte_size(peer) in 1..255 and String.valid?(peer)

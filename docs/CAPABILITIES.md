@@ -1,5 +1,20 @@
 # Capability and qualification matrix
 
+## [0.7.0 GitHub source release](releases/0.7.0.md)
+
+These entries supersede the corresponding limits in earlier versions.
+
+| Area | Available | Boundary |
+| --- | --- | --- |
+| [AMQP sender recovery](AMQP10_CLIENT.md#sender-link-recovery) | Reconcile delivery tags and explicitly resume the original bytes after reauthorization | Tag and digest in client checkpoints, volatile broker Target, no inference from missing tags |
+| [AMQP receiver recovery](AMQP10_BROKER.md#recoverable-links) | Up to 64 tags per complete map, first-fragment recovery using Received positions | Frame and control limits below 4 KiB retain a 16-slot active window. One volatile prefix per Link up to 64 KiB |
+| [AMQP over WebSocket](AMQP10_BROKER.md#optional-websocket-endpoint) | Optional Gaoxy Plug and HTTP.WebSocket client with binary frames and push receipts | Host owns TLS and origin policy. Real WS exchange exercised with an isolated host memory sampler. AMQP WSS has configuration coverage only |
+| [Durable queues](TELEMETRY.md) | FIFO groups mixing enqueue, single claim and Retire. Pace overdue grants while a ready backlog drains. Measure mixed syncs and publisher waits | Up to 16 operations, 8 MiB and WAL headroom. No hard latency guarantee |
+| [MQTT 5.0 and 3.1.1](MQTT_BROKER.md) | Order acknowledgements by current connection arrival, process multiple MQTT packets in large WebSocket messages | Existing per-packet limits apply. Application decisions can delay later acknowledgements |
+| [Durability qualification](../scripts/qualification/durable_soak.md) | Reproducible four-role Linux soak with post-restart evidence checks | Target-volume 24-hour and physical power interruption tests remain outstanding |
+
+See [qualification and limits](qualification/2026-12-27-phase7.md).
+
 ## [0.6.0 GitHub source release](releases/0.6.0.md)
 
 The following rows supersede earlier recovery, batching and pacing limits.

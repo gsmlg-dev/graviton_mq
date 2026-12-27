@@ -10,6 +10,7 @@ defmodule GravitonMQ.TelemetryTest do
 
     names = [
       [:graviton_mq, :health],
+      [:graviton_mq, :amqp10, :status],
       [:graviton_mq, :mqtt, :transition],
       [:graviton_mq, :mqtt, :auth],
       [:graviton_mq, :mqtt, :status],
@@ -33,6 +34,60 @@ defmodule GravitonMQ.TelemetryTest do
     assert report == %{status: :ready, mqtt: :disabled, amqp10: :ready}
     assert_receive {[:graviton_mq, :health], %{duration: duration} = measurements, ^report}
     assert is_integer(duration) and duration >= 0 and map_size(measurements) == 1
+  end
+
+  test "AMQP status preserves partial coverage while omitting addresses and identities" do
+    broker =
+      start_supervised!(
+        {GravitonMQ,
+         name: nil,
+         runtime_supervisor_name: nil,
+         amqp10: [auth: :anonymous, container_id: "secret", queues: ["one", "two"]]}
+      )
+
+    assert {:ok, status} = GravitonMQ.amqp10_status(broker)
+    assert_receive {[:graviton_mq, :amqp10, :status], %{queues: 2, messages: 0}, meta}
+    assert meta == %{}
+
+    queue = %{
+      status.queues["one"]
+      | messages: 3,
+        ready: 2,
+        inflight: 1,
+        consumers: 1,
+        storage: :failed,
+        bytes: 300
+    }
+
+    queues = %{
+      "one" => queue,
+      "two" => queue,
+      "secret" => :unavailable,
+      "blocked" => :unresponsive
+    }
+
+    GravitonMQ.Runtime.Telemetry.amqp_status(%{status | queues: queues})
+    assert_receive {[:graviton_mq, :amqp10, :status], counts, metadata}
+    assert metadata == %{}
+
+    assert counts == %{
+             connections: 0,
+             links: 0,
+             suspended_links: 0,
+             deferred_publishers: 0,
+             operations: 0,
+             queue_requests: 0,
+             queue_fences: 0,
+             queues: 4,
+             unavailable: 1,
+             unresponsive: 1,
+             storage_failures: 2,
+             messages: 6,
+             ready: 4,
+             inflight: 2,
+             consumers: 2,
+             bytes: 600
+           }
   end
 
   test "MQTT events expose counts and fixed labels for live network traffic" do

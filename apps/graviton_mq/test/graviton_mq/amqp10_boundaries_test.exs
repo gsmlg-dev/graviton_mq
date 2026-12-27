@@ -128,14 +128,23 @@ defmodule GravitonMQ.AMQP10.RuntimeBoundariesTest do
         shell
       end)
 
+      id = make_ref()
+
+      :ok =
+        :telemetry.attach(id, [:graviton_mq, :amqp10, :stage], &__MODULE__.record_stage/4, self())
+
+      on_exit(fn -> :telemetry.detach(id) end)
       extra = attach!(client, "waiting", :sender)
       assert {:ok, publish} = Client.send_message(client, 0, extra, message("one"))
+      eventually!(fn -> Broker.status(manager).deferred_publishers == 1 end)
       refute_receive {:graviton_mq, ^client, {:operation, ^publish, _}}, 100
       assert {:ok, _} = operation(Client.detach(client, 0, hd(senders)), client)
 
-      assert_receive {:graviton_mq, ^client, {:operation, ^publish, {:ok, %Outcome.Accepted{}}}},
-                     700
-
+      # Time the actual admission decision independently of the disk. The
+      # one-second pressure fallback would emit :publisher_probe instead.
+      assert_receive {:stage, %{operation: :publisher_wait}, %{count: 1, duration: elapsed}}, 700
+      assert elapsed > 0
+      assert {:ok, %Outcome.Accepted{}} = operation({:ok, publish}, client)
       eventually!(fn -> credited.(extra) end)
       assert %{messages: 1} = Queue.status(queue)
     end

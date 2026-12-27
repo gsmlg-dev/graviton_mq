@@ -12,6 +12,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
 
   # A busy Connection may miss one capacity query; its routes are retried after
   # this delay instead of closing the Connection or spinning the pump.
+  @max_retained_claims GravitonMQ.AMQP10.SessionEngine.max_resume_tags()
   @capacity_timeout 25
   @capacity_retry 50
   # Soft queue pressure. Never revoke credit. Bound both the time since
@@ -63,7 +64,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
             {address, queue_status(table, Map.fetch!(requests, address), deadline)}
         end)
 
-      %{result | queues: queues}
+      status = %{result | queues: queues}
+      Telemetry.amqp_status(status)
+      status
     after
       :ets.delete(table)
     end
@@ -126,6 +129,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
          pump_again: false,
          pump_busy: MapSet.new(),
          consumer_progress: %{},
+         retire_progress: %{},
          next_grant: %{},
          publications: %{},
          last_consumer: %{},
@@ -193,6 +197,20 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   end
 
   @impl true
+  def handle_call(:web_socket_config, _from, shell) do
+    config =
+      Map.take(data(shell).config, [
+        :connect_timeout,
+        :send_timeout,
+        :max_input_bytes,
+        :max_input_frames_per_turn,
+        :endpoint_options,
+        :sasl
+      ])
+
+    {:reply, config, shell}
+  end
+
   def handle_call({:status, table, token}, {caller, _}, shell) do
     protect(fn ->
       if :ets.info(table, :owner) == caller and :ets.info(table, :protection) == :public do
@@ -203,6 +221,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
           connections: map_size(state.connections),
           links: map_size(state.routes),
           suspended_links: map_size(state.parked),
+          deferred_publishers:
+            Enum.count(state.routes, fn {_, route} -> is_integer(route.credit_started) end),
           auth_jobs: map_size(state.jobs),
           authenticating: MapSet.size(state.authenticating),
           sasl_failures: state.sasl_failures,
@@ -566,11 +586,13 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
               pending_delivery: nil,
               recovery: recovery(state, key, pdu),
               previous_expiry: nil,
+              partial_publication: nil,
               transfers: %{},
               replay: [],
               settling: 0,
               credit_due: nil,
               credit_order: nil,
+              credit_started: nil,
               credit: false,
               receiving: false
             }
@@ -618,12 +640,28 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
          |> remove_route({connection, sid, identity})
          |> release_names(fn key -> key == {connection, sid, identity} end)
 
+  # A publishing Link has one granted delivery at a time. Its prefix is
+  # volatile, bounded independently of the message limit, and never appears
+  # in status, the queue or the WAL. Forget it before enqueue admission.
+  defp event(connection, {:event, {:session, sid, {:partial_started, identity, tag}}}, state),
+    do: remember_partial(state, {connection, sid, identity}, tag)
+
+  defp event(
+         connection,
+         {:event, {:session, sid, {:partial_prefix, identity, tag, bytes}}},
+         state
+       ),
+       do: remember_partial(state, {connection, sid, identity}, {tag, bytes})
+
   defp event(connection, {:event, {:session, sid, {:aborted, identity, _}}}, state) do
     key = {connection, sid, identity}
 
     case Map.get(state.routes, key) do
-      nil -> state
-      route -> put_route(state, key, %{route | credit: false, receiving: false})
+      nil ->
+        state
+
+      route ->
+        put_route(state, key, %{route | credit: false, receiving: false, partial_publication: nil})
     end
   end
 
@@ -643,7 +681,13 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
 
     case Map.get(state.routes, key) do
       %{phase: :active, role: :receiver, queue_ref: nil} = route ->
-        state = put_route(state, key, %{route | credit: false, receiving: true})
+        state =
+          put_route(state, key, %{
+            route
+            | credit: false,
+              receiving: true,
+              partial_publication: nil
+          })
 
         case prepare_message(route, raw, metadata, state.config) do
           {:enqueue, message} ->
@@ -686,6 +730,16 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   end
 
   defp event(_, _, state), do: state
+
+  defp remember_partial(state, key, entry) do
+    case state.routes[key] do
+      %{phase: :active, role: :receiver, recovery: request} = route when not is_nil(request) ->
+        put_route(state, key, %{route | partial_publication: entry})
+
+      _ ->
+        state
+    end
+  end
 
   defp active_name?(state, {connection, _, identity} = key) do
     peer = Map.fetch!(state.connections, connection).peer_container_id
@@ -752,8 +806,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
 
     cond do
       fenced?(state, route.queue) -> reject(state, key, unavailable())
-      route.role == :receiver -> accept(state, key, route)
       route.recovery != nil -> recover_or_register(state, route)
+      route.role == :receiver -> accept(state, key, route)
       true -> register(state, key, route)
     end
   end
@@ -780,6 +834,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
 
     command =
       case route.recovery do
+        %{tags: tags} when is_list(tags) and route.role == :receiver ->
+          {:accept_link, elem(key, 2), route.token, List.wrap(route.partial_publication)}
+
         %{tags: tags} when is_list(tags) ->
           local = for ref <- route.replay, do: Value.binary(Terminus.tag(route.consumer, ref))
           {:accept_link, elem(key, 2), route.token, local}
@@ -791,26 +848,28 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     issue(state, key, :accept, command)
   end
 
-  # Only a broker sender with an explicitly expiring source can retain a
-  # lease. The endpoint already validated the complete, null-state Attach.
-  defp recovery(state, {connection, _, {_, :sender} = identity}, %{
-         source: %{timeout: %Value{value: seconds}, durable: durability},
-         unsettled: unsettled
-       })
-       when is_integer(seconds) and seconds > 0 do
-    record = Map.fetch!(state.connections, connection)
-    tags = if unsettled, do: Enum.map(unsettled.value, &elem(&1, 0))
+  # Sources retain queue claims. A Target retains only the unfinished
+  # publication. An absent tag cannot prove an earlier publish succeeded.
+  defp recovery(state, {connection, _, {_, role} = identity}, pdu) do
+    terminus = if role == :sender, do: pdu.source, else: pdu.target
 
-    %{
-      id: Terminus.key(state.config.container_id, record.peer_container_id, identity),
-      seconds: seconds,
-      durable: durability == Value.uint(2),
-      principal: Terminus.principal(record.principal),
-      tags: tags
-    }
+    case terminus do
+      %{timeout: %Value{value: seconds}, expiry_policy: %Value{value: "link-detach"}}
+      when seconds in 1..300 ->
+        record = Map.fetch!(state.connections, connection)
+
+        %{
+          id: Terminus.key(state.config.container_id, record.peer_container_id, identity),
+          seconds: seconds,
+          durable: terminus.durable == Value.uint(2),
+          principal: Terminus.principal(record.principal),
+          tags: if(pdu.unsettled, do: Enum.map(pdu.unsettled.value, &elem(&1, 0)))
+        }
+
+      _ ->
+        nil
+    end
   end
-
-  defp recovery(_, _, _), do: nil
 
   defp recover_or_register(state, %{recovery: request, key: key} = route) do
     state = expire_if_due(state, request.id)
@@ -819,6 +878,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     cond do
       state.config.max_recoverable_links == 0 ->
         reject(state, key, error("amqp:not-implemented", "link recovery is disabled"))
+
+      request.durable and route.role == :receiver ->
+        reject(state, key, error("amqp:not-implemented", "durable publishing target unavailable"))
 
       request.durable and state.config.profile != :local_durable ->
         reject(
@@ -837,14 +899,33 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
               r.recovery != nil and r.phase != :authorizing
             end)
 
-        if occupied < state.config.max_recoverable_links,
-          do: register(state, key, route),
-          else:
+        cond do
+          occupied >= state.config.max_recoverable_links ->
             reject(state, key, error("amqp:resource-limit-exceeded", "recovery limit reached"))
+
+          route.role == :receiver ->
+            accept(state, key, route)
+
+          true ->
+            register(state, key, route)
+        end
 
       is_nil(saved) or saved.queue != route.queue or saved.principal != request.principal or
         saved.seconds != request.seconds or saved.durable != request.durable ->
-        reject(state, key, error("amqp:not-found", "matching source unavailable"))
+        reject(state, key, error("amqp:not-found", "matching terminus unavailable"))
+
+      route.role == :receiver ->
+        # The old transfer may no longer be unsettled at its sender.
+        entry = saved.partial_publication
+        tag = if is_tuple(entry), do: elem(entry, 0), else: entry
+
+        route = %{
+          route
+          | previous_expiry: saved.expires,
+            partial_publication: if(tag in request.tags, do: entry)
+        }
+
+        state |> forget_link(request.id) |> accept(key, route)
 
       true ->
         route = %{
@@ -895,6 +976,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
         queue: route.queue,
         expires: route.previous_expiry || wall_now() + request.seconds * 1_000,
         transfers: route.transfers,
+        partial_publication: route.partial_publication,
         consumer: route.consumer,
         generation: route.generation
       })
@@ -907,6 +989,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   end
 
   defp park_route(state, key, _), do: remove_route(state, key)
+
+  defp park_claims(state, %{consumer: nil}), do: state
 
   defp park_claims(state, saved) do
     message = {:park, saved.consumer, saved.generation, saved.expires, Map.keys(saved.transfers)}
@@ -1530,17 +1614,22 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
                       if state.config.profile == :local_durable,
                         do: System.unique_integer([:monotonic])
 
-                    %{route | credit_due: now + @publisher_grace, credit_order: order}
+                    %{
+                      route
+                      | credit_due: now + @publisher_grace,
+                        credit_order: order,
+                        credit_started: System.monotonic_time()
+                    }
                   end
 
                 {state |> put_route(key, route) |> retry_pump(), false}
 
               :grant ->
-                grant(state, key, route, maximum)
+                grant(state, key, route, maximum, :publisher_wait)
 
               {:probe, next} ->
                 next_grant = Map.put(state.next_grant, route.queue, next)
-                grant(%{state | next_grant: next_grant}, key, route, maximum)
+                grant(%{state | next_grant: next_grant}, key, route, maximum, :publisher_probe)
             end
 
           _ ->
@@ -1579,8 +1668,12 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     end
   end
 
-  defp grant(state, key, route, maximum) do
-    state = put_route(state, key, %{route | credit_due: nil, credit_order: nil})
+  defp grant(state, key, route, maximum, stage) do
+    if route.credit_started, do: Telemetry.stage(stage, route.credit_started)
+
+    state =
+      put_route(state, key, %{route | credit_due: nil, credit_order: nil, credit_started: nil})
+
     {issue(state, key, :demand, {:demand, elem(key, 2), 1, maximum}), true}
   end
 
@@ -1651,7 +1744,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   end
 
   defp pump_sender(state, _key, %{transfers: transfers}, _capacity, _status)
-       when map_size(transfers) >= 16,
+       when map_size(transfers) >= @max_retained_claims,
        do: {state, false}
 
   # Collect competing consumers over the whole wave. A status request per
@@ -2024,6 +2117,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
             consumer_waiters: Map.delete(state.consumer_waiters, queue),
             last_consumer: Map.delete(state.last_consumer, queue),
             consumer_progress: Map.delete(state.consumer_progress, queue),
+            retire_progress: Map.delete(state.retire_progress, queue),
             next_grant: Map.delete(state.next_grant, queue),
             status_waiters: Map.delete(state.status_waiters, queue),
             status_batches: Map.delete(state.status_batches, queue)

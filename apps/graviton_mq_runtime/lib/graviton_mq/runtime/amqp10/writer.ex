@@ -107,6 +107,34 @@ defmodule GravitonMQ.Runtime.AMQP10.Writer do
   def format_status(status),
     do: Map.merge(status, %{state: :redacted, message: :redacted, reason: :redacted, log: []})
 
+  # The SASL machine combines the protocol header and Mechanisms in one
+  # effect. WSB requires a separate binary message for the header. Hold
+  # the original write until both pushes have succeeded.
+  defp socket_send(t, socket, <<"AMQP", 3, 1, 0, 0, frame::binary>>)
+       when t in [:ws, :wss] and frame != <<>> do
+    with :ok <- socket_send(t, socket, <<"AMQP", 3, 1, 0, 0>>),
+         do: socket_send(t, socket, frame)
+  end
+
+  defp socket_send(t, {host, timeout}, bytes) when t in [:ws, :wss] do
+    token = make_ref()
+    ref = Process.monitor(host)
+    send(host, {:amqp10_ws_write, self(), token, bytes})
+
+    # The endpoint and writer hold the frame until the host acknowledges its push.
+    try do
+      receive do
+        {:gaoxy_websocket_written, ^token, :ok} -> :ok
+        {:gaoxy_websocket_written, ^token, _} -> {:error, :closed}
+        {:DOWN, ^ref, :process, _, _} -> {:error, :closed}
+      after
+        timeout -> {:error, :timeout}
+      end
+    after
+      Process.demonitor(ref, [:flush])
+    end
+  end
+
   defp socket_send(:tcp, socket, bytes), do: :gen_tcp.send(socket, bytes)
   defp socket_send(:tls, socket, bytes), do: SSL.send(socket, bytes)
 

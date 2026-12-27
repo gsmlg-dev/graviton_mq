@@ -191,6 +191,14 @@ before sending PUBREC. Until the first PUBREC the client requires DUP
 and matching message content after alias resolution, allowing the remaining
 expiry interval to change. Later duplicate PUBLISH packets repeat PUBREC
 without another host delivery. PUBREL proceeds directly to PUBCOMP.
+
+Both protocol versions order PUBREC by PUBLISH arrival on the current
+connection. A recovered delivery only joins this queue when its PUBLISH
+arrives. The client's saved delivery IDs and the order of host decisions
+do not determine wire order. If PUBREL arrives while a repeat PUBREC is
+waiting, the client cancels that reply before releasing the identifier.
+The queue is transient and requires no checkpoint migration.
+
 For outbound QoS2,
 after positive PUBREC the client resumes PUBREL with that ID, without replaying
 PUBLISH. Send and receive quotas reset on each connection. Under MQTT 5

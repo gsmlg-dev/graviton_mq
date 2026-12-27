@@ -26,6 +26,24 @@ defmodule GravitonMQ.Runtime.AMQP10.Connection do
   def command(owner, reference, command) when is_pid(owner),
     do: command(command_handle(owner), reference, command)
 
+  # A legal first fragment can almost fill the input budget by itself.
+  # If the encoded mailbox envelope would overflow, request byte zero.
+  # Never drop tags or admit an uncharged prefix.
+  def command(
+        handle,
+        reference,
+        {:session, sid, {:accept_link, link, token, [{tag, bytes}]}} = command
+      )
+      when is_binary(bytes) do
+    case offer(handle, {:command, reference, command}, :command) do
+      {:error, :mailbox_full} ->
+        command(handle, reference, {:session, sid, {:accept_link, link, token, [tag]}})
+
+      result ->
+        result
+    end
+  end
+
   def command(handle, reference, command),
     do: offer(handle, {:command, reference, command}, :command)
 
@@ -74,6 +92,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Connection do
         authentication: nil,
         transport: transport,
         socket: nil,
+        host_monitor: nil,
         writer: nil,
         writer_handle: nil,
         input: <<>>,
@@ -114,6 +133,18 @@ defmodule GravitonMQ.Runtime.AMQP10.Connection do
   @impl true
   def handle_call(request, from, shell),
     do: protect(fn -> wrap(call(request, from, data(shell)), shell) end)
+
+  defp call({:ws_bytes, bytes}, {host, _}, %{socket: host, transport: t} = state)
+       when t in [:ws, :wss] and is_binary(bytes) do
+    if state.stream.phase == :protocol_header and byte_size(bytes) != 8 do
+      {:reply, {:error, :websocket_protocol_header}, state}
+    else
+      case received(%{state | read_armed: false}, bytes) do
+        {:noreply, next} -> {:reply, :ok, next}
+        stop -> stop
+      end
+    end
+  end
 
   defp call(:command_handle, _from, state), do: {:reply, state.commands, state}
 
@@ -193,14 +224,28 @@ defmodule GravitonMQ.Runtime.AMQP10.Connection do
        when kind in [:tcp_passive, :ssl_passive] and not is_nil(socket),
        do: continue(resume_input(%{state | read_armed: false}))
 
+  defp info({:ws_closed, host}, %{socket: host, transport: t} = state) when t in [:ws, :wss],
+    do: continue(route(state, {:transport_down, :closed}))
+
+  defp info({:DOWN, ref, :process, host, _}, %{socket: host, host_monitor: ref} = state)
+       when is_reference(ref),
+       do: continue(route(state, {:transport_down, :closed}))
+
   defp info({:accepted, socket}, %{socket: nil, writer: nil} = state) do
     Process.cancel_timer(state.accept_timer)
     state = %{state | accept_timer: nil, accept_token: nil, socket: socket}
 
+    {state, target} =
+      if state.transport in [:ws, :wss] do
+        {%{state | host_monitor: Process.monitor(socket)}, {socket, state.config.send_timeout}}
+      else
+        {state, socket}
+      end
+
     options = [
       owner: self(),
       generation: state.endpoint.generation,
-      socket: socket,
+      socket: target,
       transport: state.transport,
       max_frames: state.endpoint.options.max_write_frames,
       max_bytes: state.endpoint.options.max_write_bytes
@@ -544,6 +589,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Connection do
       case state.transport do
         :tcp -> :inet.peername(state.socket)
         :tls -> SSL.peername(state.socket)
+        t when t in [:ws, :wss] -> {:ok, {state.config.peer, nil}}
       end
 
     context =
@@ -692,6 +738,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Connection do
         socket_options(state.transport, state.config.send_timeout)
       )
 
+  defp socket_options(t, _) when t in [:ws, :wss], do: []
+
   defp socket_options(:tcp, send_timeout),
     do: [
       :binary,
@@ -705,6 +753,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Connection do
   defp socket_options(:tls, send_timeout),
     do: [active: false, send_timeout: send_timeout, send_timeout_close: true]
 
+  defp setopts(t, _, _) when t in [:ws, :wss], do: :ok
   defp setopts(:tcp, socket, options), do: :inet.setopts(socket, options)
   defp setopts(:tls, socket, options), do: SSL.setopts(socket, options)
   defp arm_socket(%{socket: nil} = state), do: state
@@ -727,6 +776,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Connection do
       case state.transport do
         :tcp -> :gen_tcp.close(state.socket)
         :tls -> SSL.close(state.socket)
+        t when t in [:ws, :wss] -> Process.demonitor(state.host_monitor, [:flush])
       end
     end
 

@@ -25,7 +25,10 @@ broker supervisor. The host chooses the route (the client defaults to
 listener starts automatically. The endpoint requires subprotocol `mqtt`
 and binary messages. It passes bytes to the same MQTT connection machinery
 as TCP. The frame and reassembled message limit defaults to 1,048,576 bytes
-and is configurable via `:max_message_size`. MQTT packet limits still apply.
+and is configurable via `:max_message_size`. A packet may span messages, and
+one message may carry several packets. The reader applies `:max_packet_size`
+to each MQTT packet and drains complete packets in bounded input chunks
+before returning control to the WebSocket host.
 The adapter supplies the remote IP, without a verified TLS client certificate.
 Configure MQTT authentication accordingly.
 
@@ -340,9 +343,9 @@ Telemetry handlers short.
 
 Alias tables belong to one Network Connection and are never persisted. Aliases
 resolve after the packet passes the malformed-packet and size checks and before
-every PUBLISH-semantic check. An alias above the advertised maximum gets
-DISCONNECT 0x94 and an empty topic with an unknown alias 0x82; an alias of 0 is
-already rejected by the codec as a malformed packet (DISCONNECT 0x81). Subscribers
+every PUBLISH-semantic check. Alias zero and aliases above the advertised
+maximum cause DISCONNECT 0x94. An empty topic with an unknown alias causes
+DISCONNECT 0x82. Subscribers
 receive full topics. Outbound aliases are off by default; when enabled they use
 the first N distinct topics per connection and never replace them. A
 publication is delivered only if its full-topic form fits the client's Maximum
@@ -453,7 +456,11 @@ Published. Received content and properties remain separate from protocol ACKs.
 An expired unsent message is removed; already-sent QoS1/2 responsibility remains
 until settlement. QoS2 uses receiver method B: atomic memory admission and
 forwarding precede PUBREC, with a session-owned identifier marker suppressing
-duplicate forwarding until PUBREL. PUBCOMP retires that marker. On reconnect,
+duplicate forwarding until PUBREL. PUBCOMP retires that marker.
+The broker emits PUBACK and PUBREC in PUBLISH arrival order within each
+QoS on the current connection. An immediate quota refusal or repeat PUBREC
+waits for earlier authorization decisions. Queued replies occupy receive
+slots and expire with the connection. On reconnect,
 outgoing messages retry PUBLISH with DUP before PUBREC, or PUBREL afterwards.
 Receive Maximum remains occupied until PUBCOMP; connection quotas reset when
 the transport changes. Oversized outbound application messages are discarded
