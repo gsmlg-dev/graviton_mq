@@ -236,6 +236,9 @@ defmodule GravitonMQ.Runtime.AMQP10.ConnectionInputTest do
   # An ex_ssl server socket handed to a Connection; header and Open exchanged.
   defp tls_connected!(options) do
     {socket, peer} = TLS.server_pair!(TLS.certificates!(), recbuf: 8_192)
+    # Bound the fill phase independently of the host TCP send buffer.
+    # Keep the real blocked send, Close and timeout assertions below.
+    :ok = SSL.setopts(socket, sndbuf: 8_192)
     on_exit(fn -> :ssl.close(peer) end)
 
     connection =

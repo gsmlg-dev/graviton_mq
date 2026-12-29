@@ -26,6 +26,11 @@ mqtt =
     max_connections: 256,
     max_sessions: 256,
     max_inflight: 1_024,
+    # One subscriber may have a full window queued before its writer
+    # runs. Allow 16 KiB bodies plus headers and control packets.
+    max_writer_packets: 1_024 + 64,
+    max_writer_bytes: 20 * 1_048_576,
+    max_write_bytes: 20 * 1_048_576,
     max_pending_deliveries: 262_144,
     max_pending_bytes: 268_435_456,
     max_session_bytes: 268_435_456

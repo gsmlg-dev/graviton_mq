@@ -138,3 +138,14 @@ per-receipt stage events, so only the two event count checks are omitted.
   later sequences per gap. Overflow, unknown results, missing data or an
   unexpected sequence fail the run. Failures produce a reason and a nonzero
   exit code. No throughput or latency objective is asserted.
+
+## MQTT capacity in the baseline profiles
+
+The smoke, fan-in and full profiles use one MQTT subscriber. The broker can
+have 1,024 QoS 1 deliveries in flight even with only eight publishers.
+The benchmark reserves space for that window plus 64 control packets in
+each writer. Its per-writer and aggregate write byte limits are 20 MiB,
+enough for one window of 16 KiB bodies plus protocol overhead. Production
+defaults are unchanged. Use the same benchmark scripts for both versions
+when comparing results. A disconnect or an unsuccessful acknowledgement
+still fails the run.

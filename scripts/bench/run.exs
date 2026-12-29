@@ -790,6 +790,21 @@ defmodule GravitonMQBench.Run do
   defp sample(samples, n) when is_map(samples), do: Histogram.add(samples, n)
   defp sample(samples, n), do: [n | samples]
 
+  defp mqtt_delivery_result!(_client, _command, :ok), do: :ok
+
+  defp mqtt_delivery_result!(client, command, error) do
+    # A delivery already queued at the observer may precede the disconnect.
+    # Preserve that first failure even when its notification is still queued.
+    reason =
+      receive do
+        {:graviton_mq, ^client, {:disconnected, why}} -> why
+      after
+        0 -> :not_reported
+      end
+
+    raise "subscriber #{command} failed #{inspect(error)}, disconnect #{inspect(reason)}"
+  end
+
   # Subscriber/receiver: one connection, consumes everything.
   defp subscriber(parent, %{protocol: :mqtt} = scenario, broker, address, _bytes) do
     {:ok, client} =
@@ -814,11 +829,11 @@ defmodule GravitonMQBench.Run do
       receive do
         {:graviton_mq, ^client, {:delivery, delivery, packet}} ->
           state = received(state, packet.payload)
-          :ok = MQTT.ack(client, delivery)
+          mqtt_delivery_result!(client, :ack, MQTT.ack(client, delivery))
           state = completed(state)
 
           if freed + 1 >= 256 do
-            :ok = MQTT.request(client, freed + 1)
+            mqtt_delivery_result!(client, :request, MQTT.request(client, freed + 1))
             {0, state}
           else
             {freed + 1, state}
