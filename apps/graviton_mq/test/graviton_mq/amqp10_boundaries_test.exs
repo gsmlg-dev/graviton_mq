@@ -173,6 +173,16 @@ defmodule GravitonMQ.AMQP10.RuntimeBoundariesTest do
     assert_receive {:graviton_mq, ^subscriber, {:delivery, ref, 0, ^receiver, ^raw, _}}, 3_000
     assert {:ok, _} = operation(Client.settle(subscriber, ref, %Outcome.Accepted{}), subscriber)
 
+    for op <- [:pump, :queue_status, :pump_status] do
+      assert_receive {:stage, %{operation: ^op} = metadata,
+                      %{duration: elapsed, count: n} = measures}
+                     when n > 0,
+                     3_000
+
+      assert map_size(metadata) == 1 and map_size(measures) == 2
+      assert is_integer(elapsed) and elapsed >= 0 and n <= 2
+    end
+
     for op <- [:credit, :publisher_grant, :group_commit, :enqueue, :claim, :transfer, :settle] do
       assert_receive {:stage, %{operation: ^op} = metadata, measurements}, 3_000
       assert map_size(metadata) == 1
@@ -393,6 +403,56 @@ defmodule GravitonMQ.AMQP10.RuntimeBoundariesTest do
              operation(Client.settle(recovered, delivery, %Outcome.Accepted{}), recovered)
 
     eventually!(fn -> Queue.status(queue).messages == 0 end)
+  end
+
+  test "a burst before the first slice schedules one wave and keeps the route table private" do
+    instance = broker!(max_pump_actions: 1)
+    {_queue, manager} = owners(instance)
+    client = client!(instance)
+    for index <- 1..3, do: attach!(client, "idle-#{index}", :receiver)
+    eventually!(fn -> match?(%{links: 3, operations: 0}, Broker.status(manager)) end)
+
+    caller = self()
+    tag = make_ref()
+
+    eventually!(fn ->
+      :sys.replace_state(manager, fn shell ->
+        state = :ets.lookup_element(shell.table, :state, 2)
+        send(caller, {tag, state.pump_scheduled, state.routes, Map.keys(state.connections)})
+        shell
+      end)
+
+      receive do
+        {^tag, false, table, [connection]} ->
+          assert :ets.info(table, :protection) == :private
+          assert_raise ArgumentError, fn -> :ets.tab2list(table) end
+          send(caller, {tag, connection})
+          true
+
+        {^tag, _, _, _} ->
+          false
+      end
+    end)
+
+    assert_receive {^tag, connection}
+
+    id = make_ref()
+
+    :ok =
+      :telemetry.attach(id, [:graviton_mq, :amqp10, :stage], &__MODULE__.record_stage/4, self())
+
+    on_exit(fn -> :telemetry.detach(id) end)
+
+    :ok = :sys.suspend(manager)
+
+    try do
+      for _ <- 1..32, do: send(manager, {:amqp10_endpoint_ready, connection})
+    after
+      :ok = :sys.resume(manager)
+    end
+
+    for _ <- 1..3, do: assert_receive({:stage, %{operation: :pump}, %{count: 1}}, 1_000)
+    refute_receive {:stage, %{operation: :pump}, _}, 100
   end
 
   test "a pump wave limits inspected zero-credit Links, including Links that do no work" do

@@ -50,9 +50,19 @@ defmodule GravitonMQ do
   def unsubscribe(instance, subscription),
     do: GravitonMQ.Runtime.MQTT.unsubscribe(instance, subscription)
 
+  @doc """
+  Returns the enabled MQTT broker's local status. A broker or listener call
+  timeout returns `{:error, :timeout}`. An unavailable supervision tree
+  returns `{:error, :not_running}`.
+  """
   def status(instance), do: GravitonMQ.Runtime.MQTT.status(instance)
 
-  @doc "Returns the explicitly enabled AMQP broker's bounded status and responsibility profile."
+  @doc """
+  Returns the enabled AMQP broker's status and responsibility profile.
+  A manager or listener call timeout returns `{:error, :timeout}`. A successful
+  status response can include queue entries of `:unresponsive` (no usable
+  reply within the shared budget) or `:unavailable` (fenced queue).
+  """
   def amqp10_status(instance), do: GravitonMQ.Runtime.AMQP10.status(instance)
 
   @typedoc "Health of one protocol as observed by the local broker probe."

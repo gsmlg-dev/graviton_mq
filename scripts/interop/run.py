@@ -89,6 +89,51 @@ def stop(process):
             process.wait(timeout=5)
 
 
+def sample_volumes(volumes, instance, logs):
+    """Track the peer and evidence filesystems independently, even when shared."""
+    for name, path in (("peer_instance", instance), ("peer_logs", logs)):
+        sample = volumes.setdefault(name, {"samples": 0, "errors": 0})
+        try:
+            usage = shutil.disk_usage(path)
+        except OSError:
+            sample["errors"] += 1
+            continue
+        sample.setdefault("initial_free_bytes", usage.free)
+        sample.update(samples=sample["samples"] + 1, total_bytes=usage.total,
+                      last_free_bytes=usage.free,
+                      min_free_bytes=min(sample.get("min_free_bytes", usage.free), usage.free))
+
+
+def run_command(command, env, sample):
+    # Never change the child's deadline or use a successful sample as evidence
+    # of command success. As in subprocess.run, clean up the child on interruption.
+    with subprocess.Popen(command, env=env) as child:
+        try:
+            while True:
+                try:
+                    return child.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    sample()
+        except BaseException:
+            child.kill()
+            raise
+
+
+def artemis_pressure(path):
+    # Bound diagnostic I/O and never copy log text or addresses into artifacts.
+    limit = 1024 * 1024
+    try:
+        with path.open("rb") as log:
+            size = log.seek(0, os.SEEK_END)
+            log.seek(max(0, size - limit))
+            tail = log.read(limit)
+    except OSError:
+        return None
+    codes = re.findall(rb"\[org\.apache\.activemq\.artemis\.core\.server\] (AMQ222210|AMQ222212):", tail)
+    return {"truncated": size > limit, "AMQ222210": codes.count(b"AMQ222210"),
+            "AMQ222212": codes.count(b"AMQ222212")}
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--directory", type=Path, required=True)
@@ -101,7 +146,7 @@ def main():
     artemis = Path(env["GRAVITON_ARTEMIS_HOME"]) / "bin/artemis"
     instance = Path(tempfile.mkdtemp(prefix="graviton-interop-"))
     amqp, mqtt = None, None
-    evidence = {"artemis": "2.41.0", "mosquitto": "2.1.2", "paho": "2.1.0", "proton": "0.40.0", "command": command}
+    evidence = {"artemis": "2.41.0", "mosquitto": "2.1.2", "paho": "2.1.0", "proton": "0.40.0", "volumes": {}}
     env["JAVA_ARGS"] = "-Xms64m -Xmx256m -XX:ActiveProcessorCount=2 -Djava.net.preferIPv4Stack=true -Dlog4j2.disableJmx=true"
     try:
         version = subprocess.check_output([str(artemis), "version"], env=env, text=True, timeout=30)
@@ -184,22 +229,26 @@ def main():
                             raise TimeoutError("Mosquitto listener did not start")
                         time.sleep(0.05)
                 env["GRAVITON_MQTT_TEST_PORT"] = str(mqtt_port)
-                evidence.update(artemis_security_enabled=True, artemis_guest_credentials_invalidate=True, amqp_port=port, amqp_tls_port=tls_port, mqtt_port=mqtt_port, amqp_pid=amqp.pid, mqtt_pid=mqtt.pid,
+                evidence.update(artemis_security_enabled=True, artemis_guest_credentials_invalidate=True,
                                 amqp_tls_verified=True)
-                print(json.dumps(evidence, sort_keys=True), flush=True)
+                sample_volumes(evidence["volumes"], instance, args.logs)
+                print(json.dumps(dict(evidence, amqp_port=port, amqp_tls_port=tls_port, mqtt_port=mqtt_port,
+                                      amqp_pid=amqp.pid, mqtt_pid=mqtt.pid), sort_keys=True), flush=True)
                 if command:
-                    result = subprocess.run(command, env=env)
-                    evidence["command_exit_code"] = result.returncode
+                    result = run_command(command, env, lambda: sample_volumes(evidence["volumes"], instance, args.logs))
+                    evidence["command_exit_code"] = result
                     for name, process in (("artemis", amqp), ("mosquitto", mqtt)):
                         code = process.poll()
                         evidence[name + "_exit_before_cleanup"] = code
                         if code is not None:
                             print(f"{name} exited before cleanup with code {code}", flush=True)
-                    return result.returncode or int(any(process.returncode is not None for process in (mqtt, amqp)))
+                    return result or int(any(process.returncode is not None for process in (mqtt, amqp)))
                 return 0
     finally:
+        sample_volumes(evidence["volumes"], instance, args.logs)
         stop(mqtt)
         stop(amqp)
+        evidence["artemis_pressure"] = artemis_pressure(args.logs / "artemis.log") if amqp else None
         shutil.rmtree(instance)
         evidence.update(peers_stopped=all(process is None or process.poll() is not None for process in [mqtt, amqp]), instance_removed=not instance.exists())
         (args.logs / "evidence.json").write_text(json.dumps(evidence, indent=2) + "\n")

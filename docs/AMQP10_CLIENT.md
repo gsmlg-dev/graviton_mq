@@ -68,6 +68,30 @@ operation interrupted by timeout, transport loss, or endpoint closure returns
 is interrupted, `{:error, {:outcome_known, outcome, reason}}` preserves it.
 The client never automatically replays an uncertain publication.
 
+### Publisher backpressure
+
+Use `try_send_message/5` with the same arguments as `send_message/5` when
+the caller should retain work until the Link can start a Transfer. The owner
+checks admission and starts the send in one turn, so concurrent callers
+cannot each consume the same credit. An otherwise valid send that would
+wait for Link credit, a Session window or writer capacity returns
+`{:error, :backpressure}`. It leaves no queued bytes, operation, timer,
+delivery tag or checkpoint record. No completion follows. The caller can
+retry the same tag and recovery ID after another operation completes or
+after a bounded delay. Limit the overall retry time. An undersized writer
+budget may never fit the first Transfer. A call timeout or exit leaves the
+outcome unknown because the owner may still execute a queued command.
+Only an explicit backpressure refusal gives the retry guarantee above.
+
+Local limits and validation errors such as `:operation_limit` and
+`:send_not_admitted` still apply. An admitted send returns
+`{:ok, reference}` and uses the usual completion, timeout and recovery
+rules. Checkpoint and socket writes can still take time. Later fragments
+may wait for more Session window. Use `send_message/5` to allow bounded
+queueing before the first Transfer and `resume_message/6` for recovery.
+
+### Receiving deliveries
+
 The observer receives:
 
 ```elixir

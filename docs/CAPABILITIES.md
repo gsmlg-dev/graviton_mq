@@ -1,5 +1,14 @@
 # Capability and qualification matrix
 
+## [0.11.0 GitHub source release](releases/0.11.0.md)
+
+| Area | Available | Boundary |
+| --- | --- | --- |
+| [AMQP scheduling](AMQP10_BROKER.md#publisher-scheduling) | Private Link rows, one ticket snapshot per wave, queue-specific follow-up and stale flush suppression | The shared status still requires a ticket scan. Link actions are sliced. Existing grants and durable receipt rules are unchanged |
+| [AMQP client](AMQP10_CLIENT.md#publisher-backpressure) | `try_send_message/5` refuses a send that would queue before its first Transfer | Later fragments, network writes and checkpoints can wait. A call exit leaves an unknown outcome |
+| [Status](TELEMETRY.md) | MQTT and AMQP status call timeouts report `:timeout`. Soak failures retain the last valid sample and bounded diagnostics | A queue can independently report `:unavailable` or `:unresponsive`. A sample cannot establish the cause of a timeout |
+| [Qualification](qualification/2026-12-29-phase11.md) | Three releases, nine workload cells, three rounds, eight upgrade baselines | Host-specific measurements. Production-volume endurance and power-loss testing remain separate |
+
 ## [0.10.0 GitHub source release](releases/0.10.0.md)
 
 | Area | Available | Boundary |

@@ -423,6 +423,9 @@ defmodule GravitonMQBench.FairnessTest do
           publication_checkpoint: 1,
           publication_resume: 1,
           publication_activate: 1,
+          pump: 12,
+          pump_status: 8,
+          queue_status: 64,
           publisher_grant: 8,
           publisher_retry: 1,
           publisher_wait: 1,
@@ -453,6 +456,14 @@ defmodule GravitonMQBench.FairnessTest do
     assert result["publisher_retry_us"].p99 == 56
     assert result["publisher_grant_us"].p99 == 56
     assert result.publisher_grant_size.p99 == 8
+    assert result.pump_size.p99 == 12
+    assert result.pump_status_size.p99 == 8
+    assert result.queue_status_waiters.p99 == 64
+
+    for metric <- ~w(pump_us pump_status_us queue_status_us) do
+      assert result[metric].p99 == 56
+    end
+
     assert result.claim_group_size.p99 == 4
     assert result.retire_group_size.p99 == 3
     assert result["claim_group_commit_us"].p99 == 56

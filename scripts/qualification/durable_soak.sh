@@ -23,7 +23,11 @@ cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.."
 {
   date -u +%FT%TZ
   printf 'version=%s seconds=%s lock=%s\n' "$(cat VERSION)" "$seconds" "${GRAVITON_MQ_LINUX_LOCK:-dual}"
+  printf 'WAL and evidence volume\n'
   findmnt --target "$logs" --noheadings --output FSTYPE,VFS-OPTIONS
+  printf 'Temporary peer instance volume\n'
+  peer_tmp=$(python3 -c 'import tempfile; print(tempfile.gettempdir())')
+  findmnt --target "$peer_tmp" --noheadings --output FSTYPE,VFS-OPTIONS
   elixir --version
 } > "$logs/environment.txt"
 
@@ -57,6 +61,9 @@ check(peers["command_exit_code"] == 0 and peers["peers_stopped"] and peers["inst
       "peer cleanup")
 for name in ("artemis", "mosquitto"):
     check(peers[name + "_exit_before_cleanup"] is None, f"early {name} exit")
+for volume in ("peer_instance", "peer_logs"):
+    check(peers["volumes"][volume]["samples"] >= 2, f"missing {volume} measurements")
+check(peers["artemis_pressure"] is not None, "missing Artemis pressure evidence")
 check(result["status"] == "PASS" and result["duration_ms"] >= duration * 1000, "summary or duration")
 for key in ("workers_stopped", "broker_stopped", "python_peers_stopped"):
     check(result["cleanup"][key] is True, key)

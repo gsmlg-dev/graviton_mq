@@ -44,6 +44,7 @@ defmodule GravitonMQ.Runtime.Health do
       {:ok, %{storage: :ready}} -> :ready
       {:ok, %{storage: :failed}} -> :storage_error
       {:ok, %{queues: queues}} -> queues |> Map.values() |> queue_health()
+      {:error, :timeout} -> :timeout
       {:error, reason} when reason in [:mqtt_not_enabled, :amqp10_not_enabled] -> :disabled
       _ -> :unavailable
     end

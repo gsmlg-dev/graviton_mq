@@ -159,7 +159,15 @@ defmodule GravitonMQ.Client.AMQP10 do
     end
   end
 
-  defp call({:command, command}, {caller, _tag}, state) do
+  defp call({:command, command}, {caller, _tag}, state),
+    do: host_command(state, caller, command, :normal)
+
+  defp call({:try_send, sid, link, raw, opts}, {caller, _tag}, state),
+    do: host_command(state, caller, {:session, sid, {:send, link, raw, opts}}, :immediate)
+
+  defp call(_request, _from, state), do: {:reply, {:error, :unsupported_command}, state}
+
+  defp host_command(state, caller, command, mode) do
     cond do
       offline?(state) ->
         offline_command(state, command, caller)
@@ -196,7 +204,7 @@ defmodule GravitonMQ.Client.AMQP10 do
             recovery_id: id
           }
 
-          case admit(state, command, operation) do
+          case admit(state, command, operation, mode) do
             {:ok, reference, state} -> {:reply, {:ok, reference}, state}
             {:error, reason, state} -> {:reply, {:error, reason}, state}
           end
@@ -205,8 +213,6 @@ defmodule GravitonMQ.Client.AMQP10 do
         end
     end
   end
-
-  defp call(_request, _from, state), do: {:reply, {:error, :unsupported_command}, state}
 
   # Never discard senders, suspended Links, peer-initiated Links, or a
   # settlement still in progress as a side effect of moving receivers.
@@ -416,14 +422,14 @@ defmodule GravitonMQ.Client.AMQP10 do
   # Shared by host commands and restoration. `owner` is stored with the
   # operation: `%{caller: pid, declare: declaration | nil}` for the host,
   # `%{caller: :restore, item: key}` for restoration.
-  defp admit(state, command, owner) do
+  defp admit(state, command, owner, mode \\ :normal) do
     if map_size(state.operations) >= state.config.max_operations do
       {:error, :operation_limit, state}
     else
       reference = make_ref()
       before = state.endpoint.phase
       event = {:command, reference, command}
-      {endpoint, effects, link_locks} = transition(state, event)
+      {endpoint, effects, link_locks} = transition(state, event, mode)
 
       rejected =
         Enum.find_value(effects, fn
@@ -658,7 +664,7 @@ defmodule GravitonMQ.Client.AMQP10 do
     %{state | drain_pending: true}
   end
 
-  defp transition(state, event) do
+  defp transition(state, event, mode \\ :normal) do
     facts = %{generation: state.endpoint.generation, now_ms: now(), event: event}
 
     facts =
@@ -668,6 +674,25 @@ defmodule GravitonMQ.Client.AMQP10 do
 
     {endpoint, effects} = Endpoint.step(state.endpoint, facts)
 
+    # Check this exact operation before any timer, lock, checkpoint or wire
+    # effect escapes. Another queued send may have consumed the last credit.
+    # A rejected command has no pending operation and keeps its usual error.
+    if mode == :immediate and queued_send?(endpoint, event) do
+      {:command, ref, _} = event
+      {state.endpoint, [{:operation, ref, {:error, :backpressure}}], state.link_locks}
+    else
+      lock_transition(state, facts, endpoint, effects)
+    end
+  end
+
+  defp queued_send?(endpoint, {:command, ref, {:session, sid, _}}) do
+    match?(
+      %{^sid => %{operations: %{^ref => %{kind: :send, emitted: false}}}},
+      endpoint.connection.sessions_by_identity
+    )
+  end
+
+  defp lock_transition(state, %{event: event} = facts, endpoint, effects) do
     case reserve_link_names(endpoint, state.link_locks) do
       {:ok, locks} ->
         {endpoint, effects, retire_link_names(endpoint, locks)}

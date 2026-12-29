@@ -94,21 +94,60 @@ per-receipt stage events, so the two receipt event count checks are omitted.
 Clients 0.8.0 and 0.9.0 also lack first-Transfer timing and omit the
 two latency segments described below.
 
-To compare scheduling policies, run the following matrix from each
-compiled checkout with `DRIVER` set to the same absolute path to the
-current `run.exs`. Choose a separate `OUT` for each checkout and repeat
-in reverse order.
+### Repeated scheduling comparison
+
+From the 0.11.0 checkout on Linux, compile each checkout separately in
+the same Mix environment. Put `TMPDIR` on the volume to measure, set
+`OUT` to a new absolute directory outside the checkouts, and run the
+[comparison](../qualification/publisher_windows.sh) on one idle host.
+The example assumes sibling worktrees for the two released tags.
 
 ```sh
-for publishers in 1 8 64; do
-  for window in 1 4 16; do
-    mix run --no-compile --no-start "$DRIVER" --profile fairness \
-      --durable-target --publishers "$publishers" --publish-window "$window" \
-      --publish-timeout 180 --duration 120 --consumers 4 --credit 1 --slow-ms 200 \
-      --data-dir "$DATA" --out "$OUT/p$publishers-w$window" || exit 1
-  done
+for tree in ../v0.9.0 ../v0.10.0 .; do
+  (cd "$tree" && mix deps.get && mix compile --force --warnings-as-errors) || exit 1
 done
+python3 -B scripts/qualification/publisher_windows_test.py
+TMPDIR="$DATA" bash scripts/qualification/publisher_windows.sh ../v0.9.0 ../v0.10.0 "$OUT"
 ```
+
+The fourth argument sets measurement seconds (default 120). The optional
+fifth argument selects one publisher count. For example, append `40 64`
+for a shorter 64-publisher comparison. Keep all three versions in the
+same invocation. Each run uses the current driver, a fresh broker and
+data directory, four receivers with one credit each, one receiver delayed
+by 200 ms, one second of warmup and a 180-second send deadline.
+
+The full matrix measures 1, 8 and 64 publishers at windows 1, 4 and 16,
+three times per version. Each round visits all cells with versions
+interleaved. Each version runs first, second and last once per cell.
+Budget 81 measurement windows plus VM startup, warmup and drain.
+Raw reports go to `$OUT/v<version>-p<count>-w<window>-r<repeat>/results.json`.
+Only a completed matrix produces `$OUT/summary.json`. Each log record
+has a prefix followed by one JSON object.
+
+- `CREDIT_RESULT` (`samples`) reports one validated run. `starts` and
+  `completions` count in-window events. Latency histograms report p99,
+  group sizes and granted slots report p50, and queue depth fields
+  `max_ready` and `max_pending` report maxima. `syncs` counts sync events.
+- `CREDIT_MEDIAN` (`medians`) reports the median of three run values for
+  each metric present in all three runs, plus the lowest sender Jain
+  index and highest idle count. A median p99 summarizes three p99s.
+- `CREDIT_COMPARISON` (`comparisons`) divides the current median by each
+  baseline median. Higher throughput and lower latency or drain ratios
+  are better. Throughput ratios use completion counts over equal durations
+  to avoid rate rounding. A zero denominator yields a null latency ratio.
+  Only 0.10.0 supplies the baseline for pre- and post-Transfer ratios.
+
+A failed send, missing outcome, duplicate, incomplete drain, missing
+receipt or timing sample, or idle receiver fails the comparison. Every
+version needs measured starts and completions. An idle publisher fails
+the current build. Baseline idle counts remain visible even if only one
+repeat shows starvation. For each 64-publisher window, `targets` reports
+whether all current Jain values reached 0.99, whether median throughput
+reached 95% of 0.9.0 and whether both median acceptance and end-to-end
+p99 improved over 0.10.0. These performance targets are observations
+sensitive to the host, storage and sample duration. They do not determine
+the exit status.
 
 At 64 publishers and window 16, up to 1,024 operations can be waiting at
 cutoff. Set a finite timeout appropriate to the volume. The send deadline
@@ -190,7 +229,12 @@ A timeout or a disconnect still fails the run.
   granted slots. `publisher_retry_us` tracks Session credit retries.
   Compare them with `credit_us` to separate intentional pressure delays
   from Connection command latency. Stages can
-  overlap. Missing events are omitted. Observation adds synchronous work
+  overlap. On 0.11.0 and later, compare `pump_us`, `queue_status_us` and
+  `pump_status_us` with their event counts. The raw histograms
+  `pump_size`, `queue_status_waiters` and `pump_status_size` count direct
+  visits, tickets in a shared reply and tickets inspected per reply slice.
+  The repeated comparison reports their timing p99, the number of samples
+  and the median waiter count. Missing events are omitted. Observation adds synchronous work
   to the broker.
 - Success requires a drained durable queue, accepted publications, progress
   by each undelayed receiver and complete per-publisher sequences, including

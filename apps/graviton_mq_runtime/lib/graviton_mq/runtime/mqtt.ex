@@ -47,6 +47,7 @@ defmodule GravitonMQ.Runtime.MQTT do
 
         {:ok, Map.put(status, :listeners, listeners)}
       catch
+        :exit, {:timeout, _} -> {:error, :timeout}
         :exit, _reason -> {:error, :not_running}
       end
     end

@@ -81,6 +81,9 @@ defmodule GravitonMQ.Runtime.Telemetry do
              :publication_group_commit,
              :publication_resume,
              :publication_activate,
+             :pump,
+             :queue_status,
+             :pump_status,
              :publisher_probe
            ] do
     :telemetry.execute(

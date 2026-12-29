@@ -48,6 +48,7 @@ defmodule GravitonMQ.Runtime.AMQP10 do
 
         {:ok, Map.put(Broker.status(broker, started), :listeners, listeners)}
       catch
+        :exit, {:timeout, _} -> {:error, :timeout}
         :exit, _ -> {:error, :not_running}
       end
     end

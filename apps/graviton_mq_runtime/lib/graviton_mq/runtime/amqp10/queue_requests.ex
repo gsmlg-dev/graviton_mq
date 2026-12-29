@@ -58,14 +58,35 @@ defmodule GravitonMQ.Runtime.AMQP10.QueueRequests do
         {:waiting, entry, %{requests | waiting: waiting, size: requests.size - 1}}
 
       {nil, _waiting} ->
-        case Enum.split_with(entries(requests, queue), &(&1.id == id)) do
-          {[entry], rest} ->
-            {:pending, entry, put(%{requests | size: requests.size - 1}, queue, rest)}
+        # The normal FIFO reply need not traverse and rebuild the tail.
+        case :queue.out(Map.get(requests.pending, queue, :queue.new())) do
+          {{:value, %{id: ^id} = entry}, fifo} ->
+            next = put_fifo(requests, queue, fifo)
+            {:pending, entry, %{next | size: next.size - 1}}
 
-          {[], _rest} ->
-            {:unknown, requests}
+          _ ->
+            resolve_other(requests, queue, id)
         end
     end
+  end
+
+  defp resolve_other(requests, queue, id) do
+    case Enum.split_with(entries(requests, queue), &(&1.id == id)) do
+      {[entry], rest} ->
+        {:pending, entry, put(%{requests | size: requests.size - 1}, queue, rest)}
+
+      {[], _rest} ->
+        {:unknown, requests}
+    end
+  end
+
+  defp put_fifo(requests, queue, fifo) do
+    pending =
+      if :queue.is_empty(fifo),
+        do: Map.delete(requests.pending, queue),
+        else: Map.put(requests.pending, queue, fifo)
+
+    %{requests | pending: pending}
   end
 
   # Take one due entry at a time. Handling its outcome may fence the queue,
@@ -73,12 +94,7 @@ defmodule GravitonMQ.Runtime.AMQP10.QueueRequests do
   def expire_head(%__MODULE__{} = requests, queue, now) when is_integer(now) do
     case :queue.out(Map.get(requests.pending, queue, :queue.new())) do
       {{:value, %{deadline: deadline} = entry}, fifo} when deadline <= now ->
-        pending =
-          if :queue.is_empty(fifo),
-            do: Map.delete(requests.pending, queue),
-            else: Map.put(requests.pending, queue, fifo)
-
-        {entry, wait(%{requests | pending: pending}, [entry])}
+        {entry, wait(put_fifo(requests, queue, fifo), [entry])}
 
       _ ->
         :none

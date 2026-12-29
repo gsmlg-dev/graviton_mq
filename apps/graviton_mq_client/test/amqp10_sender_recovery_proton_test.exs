@@ -12,11 +12,30 @@ defmodule GravitonMQ.AMQP10Client.SenderRecoveryProtonTest do
   @peer Path.join(__DIR__, "support/amqp_sender_recovery_peer.py")
 
   test "a Proton receiver resumes a cut sender after byte six and validates the original body" do
+    recover_fragment(&Client.send_message/5)
+  end
+
+  test "immediate admission preserves recovery after the first Transfer and a transport loss" do
+    recover_fragment(&try_until_credit/5)
+  end
+
+  defp try_until_credit(client, session, link, bytes, opts, attempts \\ 200) do
+    case Client.try_send_message(client, session, link, bytes, opts) do
+      {:error, :backpressure} when attempts > 0 ->
+        Process.sleep(10)
+        try_until_credit(client, session, link, bytes, opts, attempts - 1)
+
+      result ->
+        result
+    end
+  end
+
+  defp recover_fragment(publish) do
     {peer, client, link} = sender!(false)
     tag = Value.binary("tag-one")
     body = :binary.copy("0123456789", 128)
     {:ok, raw} = Message.encode_sections([{:data, Value.binary(body)}])
-    assert {:ok, original} = Client.send_message(client, 1, link, raw, delivery_tag: tag)
+    assert {:ok, original} = publish.(client, 1, link, raw, delivery_tag: tag)
     assert_receive {:graviton_mq, ^client, {:operation, ^original, {:unknown, _}}}, 5_000
 
     assert_receive {:graviton_mq, ^client,

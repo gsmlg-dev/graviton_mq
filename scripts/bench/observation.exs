@@ -37,6 +37,9 @@ defmodule GravitonMQBench.Observation do
              :publisher_grant,
              :publisher_retry,
              :publisher_wait,
+             :pump,
+             :queue_status,
+             :pump_status,
              :publisher_probe
            ] do
     duration(table, op, m.duration)
@@ -47,6 +50,9 @@ defmodule GravitonMQBench.Observation do
       :retire_group_commit -> record(table, :retire_group_size, m.count)
       :mixed_group_commit -> record(table, :mixed_group_size, m.count)
       :publication_group_commit -> record(table, :publication_group_size, m.count)
+      :pump -> record(table, :pump_size, m.count)
+      :pump_status -> record(table, :pump_status_size, m.count)
+      :queue_status -> record(table, :queue_status_waiters, m.count)
       :publisher_grant -> record(table, :publisher_grant_size, m.count)
       _ -> :ok
     end

@@ -34,6 +34,23 @@ defmodule GravitonMQ.Runtime.AMQP10.QueueRequestsTest do
     assert QueueRequests.size(requests) == 0
   end
 
+  test "out-of-order and unknown responses preserve the head, deadlines and exact size" do
+    {first, requests} = add!(QueueRequests.new(), :a, :publish, 100)
+    {middle, requests} = add!(requests, :a, :claim, 110)
+    {last, requests} = add!(requests, :a, :publication_retire, 120)
+
+    assert {:unknown, ^requests} = QueueRequests.resolve(requests, :b, middle.id)
+    assert {:pending, ^middle, requests} = QueueRequests.resolve(requests, :a, middle.id)
+    assert {:unknown, ^requests} = QueueRequests.resolve(requests, :a, middle.id)
+    assert QueueRequests.size(requests) == 2
+    assert QueueRequests.next_deadline(requests, :a) == 100
+    assert {:pending, ^first, requests} = QueueRequests.resolve(requests, :a, first.id)
+    assert QueueRequests.next_deadline(requests, :a) == 120
+    assert {^last, requests} = QueueRequests.expire_head(requests, :a, 120)
+    assert {:waiting, ^last, requests} = QueueRequests.resolve(requests, :a, last.id)
+    assert QueueRequests.size(requests) == 0 and requests.pending == %{}
+  end
+
   test "expire returns only due head entries, which stay counted until their late reply" do
     {first, requests} = add!(QueueRequests.new(), :a, :settle, 100)
     {second, requests} = add!(requests, :a, :claim, 200)

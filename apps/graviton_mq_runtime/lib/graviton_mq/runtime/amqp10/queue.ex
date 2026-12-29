@@ -113,7 +113,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
           {:stop, data.storage_failure}
         else
           true = :ets.insert(table, {:state, data})
-          {:ok, %{table: table}}
+          {:ok, %{table: table, wakeup: nil, group_marker: nil}}
         end
       else
         {:error, reason} -> {:stop, reason}
@@ -132,8 +132,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
         {:ok, message} ->
           data = :ets.lookup_element(state.table, :state, 2)
           next = dispatch(message, {from, table, token}, data)
-          true = :ets.insert(state.table, {:state, arm_expiry(next)})
-          {:noreply, state}
+          {:noreply, save(state, next)}
 
         :abandoned ->
           {:reply, :ok, state}
@@ -144,8 +143,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   def handle_call(_message, _from, state) do
     protect(fn ->
       data = :ets.lookup_element(state.table, :state, 2)
-      true = :ets.insert(state.table, {:state, arm_expiry(flush(data))})
-      {:reply, {:error, :unsupported_command}, state}
+      {:reply, {:error, :unsupported_command}, save(state, flush(data))}
     end)
   end
 
@@ -204,17 +202,17 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
          group =
            data.group ||
              %{
+               marker: make_ref(),
                events: [],
                waiters: [],
                remaining: min(@group_bytes, Persistence.group_budget(data.persistence, pending))
              },
          true <- size + charge <= group.remaining do
-      if is_nil(data.group), do: send(self(), :flush_group)
-
       group = %{
         # Keep per-kind timing for homogeneous groups. A mixed group gets
         # exactly one sample for its shared barrier.
         kind: if(data.group && data.group.kind != kind, do: :mixed, else: kind),
+        marker: group.marker,
         machine: next,
         events: [event | group.events],
         waiters: [{waiter, started, result} | group.waiters],
@@ -653,15 +651,45 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
 
   defp call(_message, _from, state), do: {:reply, {:error, :unsupported_command}, state}
 
+  # Keep only opaque markers in the public shell. A read, watch_ack, timer
+  # or full batch can commit a group before its wakeup reaches the head.
+  # Leave at most one wakeup in the mailbox, even across many such barriers.
+  defp save(state, data) do
+    true = :ets.insert(state.table, {:state, arm_expiry(data)})
+    arm_group(%{state | group_marker: data.group && data.group.marker})
+  end
+
+  defp arm_group(%{wakeup: nil, group_marker: marker} = state) when is_reference(marker) do
+    send(self(), {:flush_group, marker})
+    %{state | wakeup: marker}
+  end
+
+  defp arm_group(state), do: state
+
   @impl true
-  def handle_info(message, state) do
+  def handle_info(
+        {:flush_group, marker} = message,
+        %{wakeup: marker, group_marker: marker} = state
+      )
+      when is_reference(marker),
+      do: flush_before_info(message, %{state | wakeup: nil})
+
+  # An old wakeup must not split a later group. If needed, give that
+  # group its own mailbox boundary without touching the queue contents.
+  def handle_info({:flush_group, marker}, %{wakeup: marker} = state),
+    do: {:noreply, arm_group(%{state | wakeup: nil})}
+
+  def handle_info({:flush_group, _}, state), do: {:noreply, state}
+
+  def handle_info(message, state), do: flush_before_info(message, state)
+
+  defp flush_before_info(message, state) do
     protect(fn ->
       data = :ets.lookup_element(state.table, :state, 2)
 
       case info(message, flush(data)) do
         {:noreply, data} ->
-          true = :ets.insert(state.table, {:state, arm_expiry(data)})
-          {:noreply, state}
+          {:noreply, save(state, data)}
 
         {:stop, reason, data} ->
           true = :ets.insert(state.table, {:state, data})

@@ -412,7 +412,9 @@ of the one-second target for scheduler delay and collecting results. Blocking
 supervisor or listener calls can exceed this target. Also,
 the Manager round trip keeps its 5-second call timeout, so if the Manager
 itself is unresponsive, `amqp10_status/1` can still wait up to 5 seconds (and
-then reports `{:error, :not_running}`).
+then reports `{:error, :timeout}`). A missing broker still reports
+`{:error, :not_running}`. Callers that handled only the latter error need
+to handle the timeout separately from a stopped service.
 
 Upgrade note (S3): hosts matching queue status values must handle
 `:unresponsive`, and a definitively not-executed enqueue is now settled
@@ -455,7 +457,10 @@ all four in FIFO order. The limit
 is 16 requests, an 8 MiB budget or available log headroom, whichever comes
 first. Claims also charge their retained reply and crash-release reservation.
 An idle consumer proceeds directly. A self-message bounds the wait without
-a timer. A read, multi-claim, other settlement, disconnect,
+a timer. There is at most one flush wakeup per queue. Each group has a
+unique marker. If a barrier already committed the group, its old wakeup
+can arm the current group once without splitting it. A read, multi-claim,
+other settlement, disconnect,
 timer, monitor or due expiry flushes the group first. Large individual events
 still use the configured record limit.
 
@@ -467,10 +472,24 @@ group. Applications must reconcile uncertain outcomes.
 
 ### Publisher scheduling
 
+The Manager keeps each Link and its compact scheduling entry together
+in a private ETS row. One callback can update a Link without copying
+every other Link's recovery data. The first pump slice collects eligible
+consumers and resumable outcomes. Wakeups before that slice coalesce.
+Changes during a split wave can request one more pass.
+
 The Manager gives each publishing Link a ticket when it becomes eligible
 for its next grant. A ticket lasts until demand succeeds or the Link
 goes away. Each pump gathers waiters across all batches before asking
-for queue status. Consumers rotate first, then publishers in ticket order.
+for queue status. It snapshots ordinary publisher tickets together at
+the end of the wave. A publisher with no spare Session or Connection
+capacity waits for a release. A previously blocked queue can still be
+checked so its oldest ticket can regain priority. Consumers rotate first,
+then publishers in ticket order. A wakeup during a split status response
+requests a follow-up for that queue alone. Each slice checks attachment
+and ticket identity again before acting. `max_pump_actions` bounds direct
+route visits and status dispatches per slice. Selecting compact keys and
+ordering tickets still scale with the number of Links.
 A status reply belongs to one attachment and grant round. Replies from
 different queues can race. The Manager leaves a slot for each older
 eligible waiter up to its Session's free budget. A full or throttled queue

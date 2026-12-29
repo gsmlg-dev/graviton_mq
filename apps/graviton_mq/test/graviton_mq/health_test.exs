@@ -30,8 +30,41 @@ defmodule GravitonMQ.HealthTest do
     ref = Process.monitor(dead)
     assert_receive {:DOWN, ^ref, _, _, _}
 
+    assert {:error, :not_running} = GravitonMQ.status(dead)
+    assert {:error, :not_running} = GravitonMQ.amqp10_status(dead)
+
     assert %{status: :degraded, mqtt: :unavailable, amqp10: :unavailable} =
              GravitonMQ.health(dead)
+  end
+
+  test "owner call timeouts stay distinct even when health has a longer budget" do
+    instance = broker(mqtt: @mqtt, amqp10: @amqp)
+    {:ok, %{owner: mqtt}} = GravitonMQ.status(instance)
+
+    amqp =
+      instance
+      |> child(Runtime.Supervisor)
+      |> child(Runtime.AMQP10.Supervisor)
+      |> child(Runtime.AMQP10.Broker)
+
+    :ok = :sys.suspend(mqtt)
+    :ok = :sys.suspend(amqp)
+
+    try do
+      mqtt_status = Task.async(fn -> GravitonMQ.status(instance) end)
+      amqp_status = Task.async(fn -> GravitonMQ.amqp10_status(instance) end)
+
+      assert %{status: :degraded, mqtt: :timeout, amqp10: :timeout} =
+               GravitonMQ.health(instance, 10_000)
+
+      assert {:error, :timeout} = Task.await(mqtt_status)
+      assert {:error, :timeout} = Task.await(amqp_status)
+    after
+      :sys.resume(amqp)
+      :sys.resume(mqtt)
+    end
+
+    assert %{status: :ready} = GravitonMQ.health(instance)
   end
 
   test "a blocked protocol cannot mask a healthy sibling or leave a late reply" do
@@ -75,6 +108,9 @@ defmodule GravitonMQ.HealthTest do
       [{id, _, _, _}] = Supervisor.which_children(supervisor)
       :ok = Supervisor.terminate_child(supervisor, id)
     end
+
+    assert {:error, :not_running} = GravitonMQ.status(instance)
+    assert {:error, :not_running} = GravitonMQ.amqp10_status(instance)
 
     assert %{status: :degraded, mqtt: :unavailable, amqp10: :unavailable} =
              GravitonMQ.health(instance)

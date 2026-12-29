@@ -245,7 +245,7 @@ if stage == "write", do: File.write!(marker, version)
 
 baseline = File.read!(marker)
 
-if baseline in ["0.8.0", "0.9.0"] do
+if baseline in ["0.8.0", "0.9.0", "0.10.0"] do
   defmodule PublisherUpgrade do
     alias GravitonMQ.Core.{Message, Outcome}
     alias GravitonMQ.Runtime.AMQP10.{Persistence, Queue, Terminus}
@@ -270,8 +270,11 @@ if baseline in ["0.8.0", "0.9.0"] do
       }
 
       case baseline do
-        "0.8.0" -> singleton(stage, config)
-        "0.9.0" -> window(stage, %{config | queue_options: [max_messages: 16]})
+        "0.8.0" ->
+          singleton(stage, config)
+
+        v when v in ["0.9.0", "0.10.0"] ->
+          window(stage, %{config | queue_options: [max_messages: 16]})
       end
     end
 

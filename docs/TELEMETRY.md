@@ -40,6 +40,12 @@ client authentication and a future disk write require separate checks.
 The budget excludes the caller's synchronous health telemetry handlers.
 Probes can emit the status event for each enabled protocol.
 
+Direct `status/1` and `amqp10_status/1` owner or listener calls return
+`{:error, :timeout}` on a call timeout, distinct from a missing instance
+(`{:error, :not_running}`). Within a successful AMQP response, a queue
+missing the shared 750 ms deadline can report `:unresponsive`. A fenced
+queue reports `:unavailable`. The soak driver treats both as failures.
+
 MQTT transition timing includes persistence and effect dispatch. A grouped
 authorization result carries the number of decisions. A subscriber ACK group
 uses `:control` with the number of packets in the group. Individual publication
@@ -100,10 +106,14 @@ one final sync. No event replaces an acknowledgement or a durable CommitRef.
 ## Durable queue and storage timing
 
 The AMQP stage event measures elapsed time at the owner boundary. Its only
-metadata is the operation. Count is one except for a group or a credit grant.
+metadata is the operation. Count is one except for scheduling stages,
+groups and credit grants.
 
 | Operation | Start and end |
 | --- | --- |
+| `:pump` | One direct scheduling slice, including ticket collection and submission on the last slice. Count is direct route visits and can be zero |
+| `:queue_status` | Shared internal status submission through receipt and ordering. Count is candidate tickets before stale checks |
+| `:pump_status` | One slice dispatching a shared reply. Count is tickets inspected, including stale entries |
 | `:publisher_wait` | First soft deferral to normal decision to issue publisher demand |
 | `:publisher_probe` | First soft deferral to timed probe decision under pressure |
 | `:credit` | Publisher demand command to its completion |

@@ -413,6 +413,12 @@ CI runs the same substantive checks with Elixir 1.18.4 and OTP 28.5.0.1.
 
 ## Releases and Hex packages
 
+[0.11.0](docs/releases/0.11.0.md) reduces repeated AMQP queue scheduling,
+adds [publisher backpressure](docs/AMQP10_CLIENT.md#publisher-backpressure)
+and distinguishes status timeouts from stopped owners. See the
+[qualification procedure](docs/qualification/2026-12-29-phase11.md)
+for the repeated three-version comparison and failure diagnostics.
+
 [0.10.0](docs/releases/0.10.0.md) shares AMQP publisher credit across Links,
 Sessions and queues. The durable window still defaults to one. See the
 [scheduling and recovery checks](docs/qualification/2026-12-29-phase10.md)

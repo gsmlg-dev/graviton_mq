@@ -2,7 +2,10 @@
 # mix run --no-start scripts/interop/soak.exs --duration 10 --rate 10 --payload-bytes 2048 --logs /tmp/soak
 # Optional --durable exercises both local broker WALs and reopens the drained stores.
 # Power loss, TLS, clustering and external broker persistence are outside this probe.
+Code.require_file("soak_diagnostics.exs", __DIR__)
+
 defmodule GravitonMQ.Interop.Soak do
+  alias GravitonMQ.Interop.SoakDiagnostics, as: Diagnostics
   alias GravitonMQ.AMQP10.{Outcome, Value}
   alias GravitonMQ.AMQP10.Codec.Message
   alias GravitonMQ.AMQP10Client, as: AMQP
@@ -21,28 +24,52 @@ defmodule GravitonMQ.Interop.Soak do
     {:ok, _} = Application.ensure_all_started(:ssl)
     if config.durable, do: File.mkdir!(Path.join(config.logs, "stores"))
     {:ok, _} = Application.ensure_all_started(:telemetry)
+    # The top-level broker is linked to this driver. Keep the coordinator
+    # alive long enough to record a broker exit and stop independent peers.
+    previous = Process.flag(:trap_exit, true)
+
+    try do
+      execute(config, samples)
+    after
+      Process.flag(:trap_exit, previous)
+    end
+  end
+
+  defp execute(config, samples) do
     {handler, counters} = track_wal()
     Process.put(:soak_workers, [])
     Process.put(:soak_os_pids, [])
     Process.put(:soak_broker, nil)
+    Process.put(:soak_started, nil)
+    Process.put(:soak_last_sample, nil)
+    Process.put(:soak_phase, :setup)
     baseline = resources()
 
     outcome =
       try do
         {:ok, broker} = broker(config)
         Process.put(:soak_broker, broker)
-        {:ok, %{listeners: [%{port: mqtt_port}]}} = GravitonMQ.status(broker)
-        {:ok, %{listeners: [%{port: amqp_port}]}} = GravitonMQ.amqp10_status(broker)
+
+        {_, [%{port: mqtt_port}], [%{port: amqp_port}]} =
+          inspect_brokers!(broker, config.address)
+
         parent = self()
         start_worker(:mqtt_client, fn -> mqtt_client(parent, config) end)
         start_worker(:amqp_client, fn -> amqp_client(parent, config) end)
         start_worker(:mqtt_broker, fn -> python_peer(parent, :mqtt, mqtt_port, config) end)
         start_worker(:amqp_broker, fn -> python_peer(parent, :amqp, amqp_port, config) end)
         workers = Process.get(:soak_workers)
-        ready(MapSet.new(), now() + 20_000)
+        ready(broker, MapSet.new(), now() + 20_000)
         started = now()
+        Process.put(:soak_started, started)
+        Process.put(:soak_phase, :traffic)
         for worker <- workers, do: send(worker.pid, {:go, started})
-        record(samples, %{event: :start, config: Map.drop(config, [:logs]), baseline: baseline})
+
+        record(samples, %{
+          event: :start,
+          config: Map.drop(config, [:logs, :address]),
+          baseline: baseline
+        })
 
         results =
           collect(
@@ -57,54 +84,65 @@ defmodule GravitonMQ.Interop.Soak do
             started
           )
 
+        Process.put(:soak_phase, :drain)
         eventually(fn -> drained?(broker, config.address) end, now() + 5_000)
 
         duration = now() - started
         final = broker_status(broker, config.address)
-        %{status: :ready, mqtt: :ready, amqp10: :ready} = GravitonMQ.health(broker)
+        verify_health!(broker)
         wal = wal_counts(counters)
+        Process.put(:soak_phase, :reopen)
         reopened = verify_stores(broker, config, wal)
 
-        {:ok,
-         %{
-           status: :PASS,
-           duration_ms: duration,
-           wal: wal,
-           reopened: reopened,
-           roles: results,
-           final_broker: final
-         }}
+        %{
+          status: :PASS,
+          duration_ms: duration,
+          wal: wal,
+          reopened: reopened,
+          roles: results,
+          final_broker: final
+        }
       rescue
-        error -> {:error, error, __STACKTRACE__}
+        error -> failed(Diagnostics.failure(error), counters)
+      catch
+        :exit, _ -> failed(%{source: :driver, reason: :exit}, counters)
       after
         :telemetry.detach(handler)
       end
 
-    cleanup = cleanup()
+    Process.put(:soak_phase, :cleanup)
+    cleanup = cleanup(outcome.status)
 
-    summary =
-      case outcome do
-        {:ok, summary} ->
-          if Enum.all?(Map.values(cleanup)),
-            do: Map.put(summary, :cleanup, cleanup),
-            else: Map.merge(summary, %{cleanup: cleanup, status: :FAIL})
-
-        {:error, error, _stack} ->
-          %{status: :FAIL, error: Exception.message(error), cleanup: cleanup}
+    # Preserve the first failure even if cleanup also failed.
+    outcome =
+      if outcome.status == :PASS and not Enum.all?(Map.values(cleanup)) do
+        Map.merge(outcome, failed(%{source: :cleanup, reason: :incomplete}, counters))
+      else
+        outcome
       end
 
+    summary = Map.put(outcome, :cleanup, cleanup)
     record(Path.join(config.logs, "summary.json"), summary)
     IO.puts(json(summary))
 
-    case outcome do
-      {:ok, _} ->
-        unless cleanup.workers_stopped and cleanup.broker_stopped and
-                 cleanup.python_peers_stopped,
-               do: raise("soak cleanup could not be confirmed")
+    if summary.status != :PASS,
+      do: raise("soak failed: #{summary.error.source} #{summary.error.reason}")
+  end
 
-      {:error, error, stack} ->
-        reraise(error, stack)
-    end
+  defp failed(error, counters) do
+    started = Process.get(:soak_started)
+    broker = Process.get(:soak_broker)
+
+    %{
+      status: :FAIL,
+      error: error,
+      phase: Process.get(:soak_phase),
+      elapsed_ms: if(started, do: now() - started),
+      broker_alive: is_pid(broker) and Process.alive?(broker),
+      last_sample: Process.get(:soak_last_sample),
+      host: Diagnostics.host(),
+      wal: wal_counts(counters)
+    }
   end
 
   defp options(arguments) do
@@ -208,7 +246,7 @@ defmodule GravitonMQ.Interop.Soak do
   defp verify_stores(broker, config, wal) do
     for {role, counts} <- wal do
       unless counts.errors == 0 and counts.sync > 0 and counts.records > 0,
-        do: raise("invalid #{role} WAL activity: #{inspect(counts)}")
+        do: Diagnostics.fail!(role, :invalid_wal_activity)
     end
 
     :ok = Supervisor.stop(broker, :normal, 5_000)
@@ -216,7 +254,7 @@ defmodule GravitonMQ.Interop.Soak do
     Process.put(:soak_broker, fresh)
     eventually(fn -> drained?(fresh, config.address) end, now() + 5_000)
     status = broker_status(fresh, config.address)
-    %{status: :ready, mqtt: :ready, amqp10: :ready} = GravitonMQ.health(fresh)
+    verify_health!(fresh)
     true = status.mqtt.sessions == 1
     status
   end
@@ -287,9 +325,9 @@ defmodule GravitonMQ.Interop.Soak do
           send(parent, {:done, self(), role, result})
         rescue
           error ->
-            send(parent, {:failed, self(), role, Exception.format(:error, error, __STACKTRACE__)})
+            send(parent, {:failed, role, Diagnostics.failure(error).reason})
         catch
-          kind, reason -> send(parent, {:failed, self(), role, inspect({kind, reason})})
+          kind, _ -> send(parent, {:failed, role, kind})
         end
       end)
 
@@ -336,7 +374,7 @@ defmodule GravitonMQ.Interop.Soak do
 
               :ok = MQTT.ack(client, delivery)
           after
-            5_000 -> raise("MQTT client delivery timeout")
+            5_000 -> Diagnostics.fail!(:client, :delivery_timeout)
           end
 
           eventually(fn -> MQTT.status(client).deliveries == 0 end, now() + 5_000)
@@ -409,7 +447,7 @@ defmodule GravitonMQ.Interop.Soak do
                 true = IO.iodata_to_binary(bodies) == body
                 ref
             after
-              5_000 -> raise("AMQP client delivery timeout")
+              5_000 -> Diagnostics.fail!(:client, :delivery_timeout)
             end
 
           {:ok, %Outcome.Accepted{}} =
@@ -444,10 +482,10 @@ defmodule GravitonMQ.Interop.Soak do
       {:graviton_mq, ^client, {:connected, _peer}} ->
         :ok
 
-      {:graviton_mq, ^client, {:disconnected, reason}} ->
-        raise("connect failed: #{inspect(reason)}")
+      {:graviton_mq, ^client, {:disconnected, _}} ->
+        Diagnostics.fail!(:client, :connect_failed)
     after
-      5_000 -> raise("client connection timeout")
+      5_000 -> Diagnostics.fail!(:client, :connect_timeout)
     end
   end
 
@@ -456,22 +494,22 @@ defmodule GravitonMQ.Interop.Soak do
       {:graviton_mq, ^client, {:operation, ^reference, result}} ->
         result
 
-      {:graviton_mq, ^client, {:disconnected, reason}} ->
-        raise("operation interrupted: #{inspect(reason)}")
+      {:graviton_mq, ^client, {:disconnected, _}} ->
+        Diagnostics.fail!(:client, :operation_interrupted)
 
       :stop ->
         raise("soak role stopped")
     after
-      5_000 -> raise("client operation timeout")
+      5_000 -> Diagnostics.fail!(:client, :operation_timeout)
     end
   end
 
-  defp operation(client, result) do
+  defp operation(client, _result) do
     receive do
-      {:graviton_mq, ^client, {:disconnected, reason}} ->
-        raise("client disconnected before admission: #{inspect(reason)}")
+      {:graviton_mq, ^client, {:disconnected, _}} ->
+        Diagnostics.fail!(:client, :disconnected)
     after
-      0 -> raise("command admission failed: #{inspect(result)}")
+      0 -> Diagnostics.fail!(:client, :admission_failed)
     end
   end
 
@@ -489,7 +527,8 @@ defmodule GravitonMQ.Interop.Soak do
     result =
       iterations(config, parent, role, roundtrip, start, start + config.duration * 1000, state)
 
-    true = result.iterations >= max(2, div(config.duration * config.rate, 4))
+    if result.iterations < max(2, div(config.duration * config.rate, 4)),
+      do: Diagnostics.fail!(role, :insufficient_progress)
 
     result
     |> Map.delete(:hash)
@@ -602,7 +641,7 @@ defmodule GravitonMQ.Interop.Soak do
             end
 
           "error" ->
-            raise("#{role} independent peer: #{event["error"]}")
+            Diagnostics.fail!(:independent_peer, :peer_error)
 
           "progress" ->
             send(parent, {:progress, self(), broker_role(role), event})
@@ -623,39 +662,42 @@ defmodule GravitonMQ.Interop.Soak do
       {^port, {:exit_status, 0}} when not is_nil(result) ->
         result
 
-      {^port, {:exit_status, status}} ->
-        raise("independent #{role} peer exited #{status} before successful completion")
+      {^port, {:exit_status, _status}} ->
+        Diagnostics.fail!(:independent_peer, :early_exit)
 
       :stop ->
         if Port.info(port), do: Port.command(port, "STOP\n")
         peer_events(port, parent, role, now() + 6_000, result)
     after
-      max(0, deadline - now()) -> raise("independent #{role} peer exceeded role deadline")
+      max(0, deadline - now()) -> Diagnostics.fail!(:independent_peer, :peer_timeout)
     end
   end
 
   defp broker_role(:mqtt), do: :mqtt_broker
   defp broker_role(:amqp), do: :amqp_broker
 
-  defp ready(ready, deadline) do
+  defp ready(broker, ready, deadline) do
     if MapSet.size(ready) == length(@roles) do
       :ok
     else
       receive do
         {:ready, pid} ->
-          ready(MapSet.put(ready, pid), deadline)
+          ready(broker, MapSet.put(ready, pid), deadline)
 
         {:os_peer, _pid, os_pid} ->
           Process.put(:soak_os_pids, [os_pid | Process.get(:soak_os_pids)])
-          ready(ready, deadline)
+          ready(broker, ready, deadline)
 
-        {:failed, _pid, role, reason} ->
-          raise("#{role} setup failed: #{reason}")
+        {:failed, role, reason} ->
+          Diagnostics.fail!(role, reason)
 
-        {:DOWN, _monitor, :process, _pid, reason} ->
-          raise("soak worker ended during setup: #{inspect(reason)}")
+        {:EXIT, ^broker, _} ->
+          Diagnostics.fail!(:broker, :not_running)
+
+        {:DOWN, _monitor, :process, pid, _reason} ->
+          worker_down!(pid)
       after
-        max(0, deadline - now()) -> raise("four-role setup timeout")
+        max(0, deadline - now()) -> Diagnostics.fail!(:driver, :setup_timeout)
       end
     end
   end
@@ -676,27 +718,41 @@ defmodule GravitonMQ.Interop.Soak do
         results
 
       now() >= deadline ->
-        raise("soak overall deadline exceeded")
+        Diagnostics.fail!(:driver, :overall_timeout)
 
       now() >= next_sample ->
         sample = resources()
-        true = sample.beam_bytes <= baseline.beam_bytes + 134_217_728
-        true = sample.processes <= baseline.processes + 256
-        true = sample.fds <= baseline.fds + 64
-        true = sample.ports <= baseline.ports + 64
-        true = sample.rss_bytes <= 536_870_912
-        true = sample.mailbox <= 512
-        status = broker_status(broker, config.address)
-        true = status.mqtt.pending_deliveries <= 8 and status.mqtt.prepared <= 8
-        true = status.amqp.queue.messages <= 8 and status.amqp.queue.inflight <= 4
 
-        record(samples, %{
+        for {field, bound} <- [
+              beam_bytes: baseline.beam_bytes + 134_217_728,
+              processes: baseline.processes + 256,
+              fds: baseline.fds + 64,
+              ports: baseline.ports + 64,
+              rss_bytes: 536_870_912,
+              mailbox: 512
+            ] do
+          if Map.fetch!(sample, field) > bound, do: Diagnostics.fail!(:resource_limit, field)
+        end
+
+        status = broker_status(broker, config.address)
+
+        if status.mqtt.pending_deliveries > 8 or status.mqtt.prepared > 8,
+          do: Diagnostics.fail!(:mqtt_status, :backlog_limit)
+
+        if status.amqp.queue.messages > 8 or status.amqp.queue.inflight > 4,
+          do: Diagnostics.fail!(:amqp_queue, :backlog_limit)
+
+        entry = %{
           event: :sample,
           elapsed_ms: now() - started,
           resources: sample,
+          host: Diagnostics.host(),
           progress: progress,
           broker: status
-        })
+        }
+
+        record(samples, entry)
+        Process.put(:soak_last_sample, entry)
 
         collect(
           broker,
@@ -714,7 +770,10 @@ defmodule GravitonMQ.Interop.Soak do
         receive do
           {:progress, pid, role, count} ->
             info = Process.info(pid, [:memory, :message_queue_len]) || []
-            if info != [], do: true = Keyword.fetch!(info, :message_queue_len) <= 64
+
+            if info != [] and Keyword.fetch!(info, :message_queue_len) > 64,
+              do: Diagnostics.fail!(role, :mailbox_limit)
+
             entry = %{progress: count, worker: Map.new(info)}
 
             collect(
@@ -742,8 +801,11 @@ defmodule GravitonMQ.Interop.Soak do
               next_sample
             )
 
-          {:failed, _pid, role, reason} ->
-            raise("#{role} failed: #{reason}")
+          {:failed, role, reason} ->
+            Diagnostics.fail!(role, reason)
+
+          {:EXIT, ^broker, _} ->
+            Diagnostics.fail!(:broker, :not_running)
 
           {:DOWN, _monitor, :process, _pid, :normal} ->
             collect(
@@ -758,8 +820,8 @@ defmodule GravitonMQ.Interop.Soak do
               next_sample
             )
 
-          {:DOWN, _monitor, :process, _pid, reason} ->
-            raise("soak worker failed: #{inspect(reason)}")
+          {:DOWN, _monitor, :process, pid, _reason} ->
+            worker_down!(pid)
         after
           min(250, max(0, next_sample - now())) ->
             collect(
@@ -777,19 +839,30 @@ defmodule GravitonMQ.Interop.Soak do
     end
   end
 
-  defp broker_status(broker, address) do
-    {:ok, mqtt} = GravitonMQ.status(broker)
-    {:ok, amqp} = GravitonMQ.amqp10_status(broker)
+  defp worker_down!(pid) do
+    worker = Enum.find(Process.get(:soak_workers), &(&1.pid == pid))
+    Diagnostics.fail!(worker.role, :worker_exit)
+  end
 
-    %{
-      mqtt: Map.take(mqtt, [:connections, :sessions, :pending_deliveries, :prepared, :retained]),
-      amqp: %{
-        connections: amqp.connections,
-        operations: amqp.operations,
-        links: amqp.links,
-        queue: Map.take(Map.fetch!(amqp.queues, address), [:messages, :ready, :inflight, :bytes])
-      }
-    }
+  defp verify_health!(broker) do
+    case GravitonMQ.health(broker) do
+      %{status: :ready, mqtt: :ready, amqp10: :ready} -> :ok
+      %{mqtt: reason} when reason != :ready -> Diagnostics.fail!(:mqtt_health, reason)
+      %{amqp10: reason} -> Diagnostics.fail!(:amqp_health, reason)
+    end
+  end
+
+  defp inspect_brokers!(broker, address) do
+    Diagnostics.inspect_brokers!(
+      address,
+      fn -> GravitonMQ.status(broker) end,
+      fn -> GravitonMQ.amqp10_status(broker) end
+    )
+  end
+
+  defp broker_status(broker, address) do
+    {status, _, _} = inspect_brokers!(broker, address)
+    status
   end
 
   defp drained?(broker, address) do
@@ -815,7 +888,7 @@ defmodule GravitonMQ.Interop.Soak do
     }
   end
 
-  defp cleanup do
+  defp cleanup(status) do
     workers = Process.get(:soak_workers, [])
     for worker <- workers, Process.alive?(worker.pid), do: send(worker.pid, :stop)
     deadline = now() + 8_000
@@ -831,13 +904,23 @@ defmodule GravitonMQ.Interop.Soak do
     for os_pid <- os_pids, do: wait_for_exit(os_pid, deadline)
 
     broker = Process.get(:soak_broker)
-    if is_pid(broker) and Process.alive?(broker), do: Supervisor.stop(broker, :normal, 5_000)
 
     %{
       workers_stopped: Enum.all?(workers, &(not Process.alive?(&1.pid))),
-      broker_stopped: is_nil(broker) or not Process.alive?(broker),
+      broker_stopped: stop_broker(broker, status),
       python_peers_stopped: Enum.all?(os_pids, &(not File.exists?("/proc/#{&1}")))
     }
+  end
+
+  # A failed shutdown must not discard an earlier diagnostic.
+  defp stop_broker(nil, _), do: true
+
+  defp stop_broker(broker, status) do
+    # Require a successful orderly stop for a passing run.
+    if status == :PASS or Process.alive?(broker), do: Supervisor.stop(broker, :normal, 5_000)
+    not Process.alive?(broker)
+  catch
+    :exit, _ -> false
   end
 
   defp wait_for_exit(os_pid, deadline) do
@@ -860,7 +943,7 @@ defmodule GravitonMQ.Interop.Soak do
 
   defp eventually(predicate, deadline) do
     unless predicate.() do
-      if now() >= deadline, do: raise("soak drain deadline exceeded")
+      if now() >= deadline, do: Diagnostics.fail!(:driver, :drain_timeout)
       Process.sleep(10)
       eventually(predicate, deadline)
     end

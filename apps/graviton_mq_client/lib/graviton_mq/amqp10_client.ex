@@ -156,6 +156,23 @@ defmodule GravitonMQ.AMQP10Client do
     do: command(client, {:session, session, {:send, link_identity, encoded_message, options}})
 
   @doc """
+  Like `send_message/5`, with no queueing before the first Transfer.
+
+  Returns `{:error, :backpressure}` if an otherwise admissible send would
+  have to wait for credit, a Session window or writer capacity. This result
+  leaves no pending operation or checkpoint entry. The caller retains the
+  message and may retry with the same tag and recovery ID.
+
+  An admitted send returns `{:ok, reference}` and follows ordinary settlement
+  and timeout rules. A fragmented message may still wait between frames.
+  Checkpoint and transport writes can take time during this call. A call
+  timeout or exit leaves the outcome unknown. It does not cancel a command
+  that has already reached the owner.
+  """
+  def try_send_message(client, session, link_identity, encoded_message, options \\ []),
+    do: GenServer.call(client, {:try_send, session, link_identity, encoded_message, options})
+
+  @doc """
   Resume one unsettled publication on a restored sender.
 
   After `{:restored, {:link, session, link}, result}` the observer receives

@@ -63,6 +63,12 @@ jobs:
       - name: Check benchmark accounting and telemetry histograms
         run: mix run --no-start scripts/bench/fairness_test.exs
 
+      - name: Check soak diagnostics and repeated publisher comparisons
+        run: |
+          elixir scripts/interop/soak_diagnostics_test.exs
+          python3 -B scripts/interop/run_test.py
+          python3 -B scripts/qualification/publisher_windows_test.py
+
       - name: Performance baseline smoke (correctness gate only, no thresholds)
         run: mix run --no-start scripts/bench/run.exs --profile smoke --data-dir "$RUNNER_TEMP/s5a-data" --out "$RUNNER_TEMP/s5a-smoke"
 
@@ -72,6 +78,8 @@ jobs:
     strategy:
       matrix:
         include:
+          - version: 0.10.0
+            sha: c9b19dcd7c59afc05ce17b0247b7252bb07e9a49
           - version: 0.9.0
             sha: c96a41d3a3de71c5f8962ac621285abd8512f14f
           - version: 0.8.0
@@ -191,9 +199,9 @@ jobs:
   publisher-comparison:
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      startsWith(github.event.head_commit.message, 'release(source): v0.10.0')
+      startsWith(github.event.head_commit.message, 'release(source): v0.11.0')
     runs-on: ubuntu-24.04
-    timeout-minutes: 80
+    timeout-minutes: 120
     env:
       ERL_FLAGS: "+S 4:4"
     steps:
@@ -203,19 +211,26 @@ jobs:
       - uses: actions/checkout@v7
         with:
           ref: c96a41d3a3de71c5f8962ac621285abd8512f14f
-          path: .credit-baseline
+          path: .credit-090
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: c9b19dcd7c59afc05ce17b0247b7252bb07e9a49
+          path: .credit-0100
           persist-credentials: false
       - uses: erlef/setup-beam@v1
         with:
           version-file: .tool-versions
           version-type: strict
-      - name: Compile both publisher versions
+      - name: Compile three publisher versions
         run: |
-          (cd .credit-baseline && mix deps.get && mix compile --force --warnings-as-errors)
+          for baseline in .credit-090 .credit-0100; do
+            (cd "$baseline" && mix deps.get && mix compile --force --warnings-as-errors)
+          done
           mix deps.get
           mix compile --force --warnings-as-errors
       - name: Compare durable publishers on one filesystem
-        run: bash scripts/qualification/publisher_windows.sh .credit-baseline "$RUNNER_TEMP/publisher-windows"
+        run: bash scripts/qualification/publisher_windows.sh .credit-090 .credit-0100 "$RUNNER_TEMP/publisher-windows" 40
         env:
           TMPDIR: ${{ runner.temp }}
       - name: Preserve per-publisher results
@@ -223,7 +238,9 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: publisher-windows
-          path: ${{ runner.temp }}/publisher-windows/*/results.json
+          path: |
+            ${{ runner.temp }}/publisher-windows/*/results.json
+            ${{ runner.temp }}/publisher-windows/summary.json
 
   publish-source:
     needs: [checks, upgrade, interoperability, publisher-comparison]
@@ -233,7 +250,7 @@ jobs:
       needs.interoperability.result == 'success' &&
       (needs.publisher-comparison.result == 'success' ||
        (needs.publisher-comparison.result == 'skipped' &&
-        !startsWith(github.event.head_commit.message, 'release(source): v0.10.0'))) &&
+        !startsWith(github.event.head_commit.message, 'release(source): v0.11.0'))) &&
       github.repository == 'gsmlg-dev/graviton_mq' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       startsWith(github.event.head_commit.message, 'release(source): v')

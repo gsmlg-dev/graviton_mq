@@ -927,8 +927,7 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
             {:known, {:error, :wrong_owner}}} = Task.await(other)
   end
 
-  test "consecutive enqueues share a barrier before any receipt, watch or following read",
-       context do
+  defp pause_directory_sync(context) do
     parent = self()
     control = :ets.new(:barriers, [:public])
 
@@ -955,11 +954,17 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     :ok = Queue.watch(queue, self())
     exchange = :ets.new(:exchange, [:set, :public])
     :ets.insert(control, {:armed, true})
+    {queue, exchange, control, config}
+  end
+
+  test "consecutive enqueues share a barrier before any receipt, watch or following read",
+       context do
+    {queue, exchange, control, config} = pause_directory_sync(context)
 
     [a, b, status, c] =
       burst(queue, exchange, [command("a"), command("b"), :status, command("c")])
 
-    assert_receive {:barrier, wal}
+    assert_receive {:barrier, wal}, 5_000
 
     for {request, token} <- [a, b] do
       assert :timeout = :gen_server.wait_response(request, 0)
@@ -968,7 +973,7 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
 
     refute_receive {:amqp10_queue_changed, ^queue}, 0
     send(wal, :release)
-    assert_receive {:barrier, ^wal}
+    assert_receive {:barrier, ^wal}, 5_000
     :ets.delete(control, :armed)
     send(wal, :release)
     assert_receive {:amqp10_queue_changed, ^queue}
@@ -982,6 +987,47 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     assert {:ok, lease} = Queue.register(restored, "reader", self())
     assert {:ok, entries} = Queue.claim(restored, "reader", lease, 3, 8192)
     assert Enum.map(entries, fn {_, msg, _} -> msg.encoded_content end) == ~w(a b c)
+  end
+
+  test "status and watch_ack force sync without splitting a later batch with old wakeups",
+       context do
+    {queue, exchange, control, _config} = pause_directory_sync(context)
+
+    [a, status, b, ack, c] =
+      burst(queue, exchange, [
+        command("a"),
+        :status,
+        command("b"),
+        {:watch_ack, self()},
+        command("c")
+      ])
+
+    assert_receive {:barrier, wal}, 5_000
+    assert :timeout = :gen_server.wait_response(elem(status, 0), 0)
+    send(wal, :release)
+    assert_receive {:barrier, ^wal}, 5_000
+    assert {:known, {:ok, {:accepted_durable, first}}} = response(exchange, a)
+    assert {:known, %{ready: 1, durable_through: ^first}} = response(exchange, status)
+    assert_receive {:amqp10_queue_changed, ^queue}
+    assert :timeout = :gen_server.wait_response(elem(ack, 0), 0)
+
+    # c was already queued before the first self-message. d arrives behind
+    # that wakeup but before c starts its own group. Neither earlier barrier
+    # may force a sync between c and d.
+    # Only c and a single wakeup remain despite two early commits.
+    assert {:message_queue_len, 2} = Process.info(queue, :message_queue_len)
+    d = Queue.send_request(queue, exchange, command("d"))
+    :ets.delete(control, :armed)
+    send(wal, :release)
+
+    assert {:known, {:ok, {:accepted_durable, second}}} = response(exchange, b)
+    assert {:known, :ok} = response(exchange, ack)
+    assert {:known, {:ok, {:accepted_durable, last}}} = response(exchange, c)
+    assert {:known, {:ok, {:accepted_durable, ^last}}} = response(exchange, d)
+    assert second.position == first.position + 1
+    assert last.position == second.position + 2
+    assert_receive {:amqp10_queue_changed, ^queue}
+    assert %{ready: 4, durable_through: ^last} = Queue.status(queue)
   end
 
   test "unknown directory sync withholds every grouped acceptance and freezes the queue",

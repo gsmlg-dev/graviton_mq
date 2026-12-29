@@ -485,6 +485,119 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
     end
   end
 
+  describe "immediate sender admission" do
+    @tag :tmp_dir
+    test "no credit leaves no send, timer, tag or checkpoint record and retry can settle", %{
+      tmp_dir: dir
+    } do
+      {_, client, socket, link} = resumable_sender!(true, persistence: [directory: dir])
+      tag = Value.binary("fresh")
+      opts = [delivery_tag: tag, recovery_id: "attempt"]
+      path = Path.join(dir, "checkpoint")
+      saved = File.read!(path)
+      timers = :sys.get_state(client).timers
+
+      assert {:error, :send_not_admitted} = Client.try_send_message(client, 1, link, "no tag")
+
+      for _ <- 1..20 do
+        assert {:error, :backpressure} =
+                 Client.try_send_message(client, 1, link, "deferred", opts)
+      end
+
+      assert Client.status(client).pending == 0
+      assert :sys.get_state(client).timers == timers
+      assert File.read!(path) == saved
+      assert {:error, :unknown_publication} = Client.ack_publication(client, "attempt")
+
+      :ok = :gen_tcp.send(socket, grant(1))
+      await_credit!(client, link, 1)
+      assert [] == drain_frames(socket)
+      assert {:ok, op} = Client.try_send_message(client, 1, link, "retry", opts)
+      assert {%Transfer{delivery_tag: ^tag, delivery_id: id}, "retry"} = recv_transfer!(socket)
+      assert {:error, :publication_in_progress} = Client.ack_publication(client, "attempt")
+      refute_received {:graviton_mq, ^client, {:operation, _, _}}
+      confirm_sender!(socket, id)
+      assert_receive {:graviton_mq, ^client, {:operation, ^op, {:ok, %Accepted{}}}}, 1_000
+      assert :ok = Client.ack_publication(client, "attempt")
+    end
+
+    test "writer control reserve cannot be spent on the first Transfer" do
+      {listener, client} = client!(max_write_bytes: 1025, control_reserve_bytes: 1024)
+      socket = handshake!(listener, client)
+      session!(client, socket, 1)
+      link = sender!(client, socket, 0, "out", 9)
+      :ok = :gen_tcp.send(socket, grant(1))
+      await_credit!(client, link, 1)
+
+      assert {:error, :backpressure} = Client.try_send_message(client, 1, link, "held")
+      assert Client.status(client).pending == 0
+      assert [] == drain_frames(socket)
+      await_credit!(client, link, 1)
+    end
+
+    test "a closed Session window blocks a credited Link while a regular send can queue" do
+      {listener, client} = client!([])
+      socket = handshake!(listener, client)
+      session!(client, socket, 1)
+      link = sender!(client, socket, 0, "out", 9)
+      :ok = :gen_tcp.send(socket, grant(1, 0))
+      await_credit!(client, link, 1)
+
+      assert {:error, :backpressure} = Client.try_send_message(client, 1, link, "blocked")
+      assert {:ok, queued} = Client.send_message(client, 1, link, "regular")
+      assert Client.status(client).pending == 1
+      assert [] == drain_frames(socket)
+
+      :ok = :gen_tcp.send(socket, grant(1))
+      assert {%Transfer{delivery_id: id}, "regular"} = recv_transfer!(socket)
+      :ok = :gen_tcp.send(socket, accept(id))
+      assert_receive {:graviton_mq, ^client, {:operation, ^queued, {:ok, %Accepted{}}}}, 1_000
+      assert Client.status(client).pending == 0
+    end
+
+    test "concurrent attempts for a single credit admit only the caller that starts a Transfer" do
+      {_, client, socket, link} = resumable_sender!(true)
+      :ok = :gen_tcp.send(socket, grant(1))
+      await_credit!(client, link, 1)
+
+      callers =
+        for i <- 1..8 do
+          Task.async(fn ->
+            opts = [delivery_tag: Value.binary(<<i>>)]
+
+            case Client.try_send_message(client, 1, link, <<i>>, opts) do
+              {:ok, ref} ->
+                assert_receive {:graviton_mq, ^client, {:operation, ^ref, {:ok, %Accepted{}}}},
+                               2_000
+
+                {:settled, i}
+
+              {:error, reason} ->
+                reason
+            end
+          end)
+        end
+
+      assert {%Transfer{delivery_id: id, delivery_tag: tag}, <<winner>>} = recv_transfer!(socket)
+      assert tag == Value.binary(<<winner>>)
+      confirm_sender!(socket, id)
+
+      assert Enum.frequencies(Task.await_many(callers)) == %{
+               {:settled, winner} => 1,
+               backpressure: 7
+             }
+
+      assert Client.status(client).pending == 0
+    end
+  end
+
+  defp await_credit!(client, link, expected) do
+    eventually!(fn ->
+      session = :sys.get_state(client).endpoint.connection.sessions_by_identity[1]
+      session.links_by_identity[link].credit == expected
+    end)
+  end
+
   describe "sender recovery" do
     test "common tags require explicit matching replay and new credit, missing tags stay unknown" do
       {listener, client, socket, link} = resumable_sender!()
@@ -932,11 +1045,11 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
           initial_delivery_count: nil
       })
 
-  defp grant(credit),
+  defp grant(credit, window \\ 16),
     do:
       frame(%Flow{
         next_incoming_id: Value.uint(0),
-        incoming_window: Value.uint(16),
+        incoming_window: Value.uint(window),
         next_outgoing_id: Value.uint(0),
         outgoing_window: Value.uint(16),
         handle: Value.uint(9),
