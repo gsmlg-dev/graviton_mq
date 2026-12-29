@@ -12,7 +12,7 @@ defmodule GravitonMQ.MQTT.Broker do
   alias GravitonMQ.MQTT.Packet.{Connect, Connack, Publish, Puback, Subscribe, Suback}
   alias GravitonMQ.MQTT.Packet.{Unsubscribe, Unsuback, Pingreq, Pingresp, Disconnect}
   alias GravitonMQ.MQTT.Packet.{Pubrec, Pubrel, Pubcomp}
-  alias GravitonMQ.MQTT.{SendQuota, Topic, TopicAlias}
+  alias GravitonMQ.MQTT.{Legacy, SendQuota, Topic, TopicAlias}
 
   @defaults %{
     max_connections: 128,
@@ -59,6 +59,7 @@ defmodule GravitonMQ.MQTT.Broker do
     :codec,
     # Runtime-only. The default preserves application callback deadlines.
     auth_mode: :callback,
+    versions: [:v5],
     connections: %{},
     sessions: %{},
     retained: %{},
@@ -149,6 +150,8 @@ defmodule GravitonMQ.MQTT.Broker do
     end
   end
 
+  # Validate the original wire form. Normalizing a level 4 packet before the
+  # size check can add properties and even grow the Remaining Length prefix.
   def transition(state, {:packet, id, generation, packet, bytes, now}) do
     case Map.get(state.connections, id) do
       %{generation: ^generation} = conn ->
@@ -307,7 +310,9 @@ defmodule GravitonMQ.MQTT.Broker do
   defp held_bytes(state),
     do: Enum.sum(Enum.map(state.connections, fn {_id, conn} -> Map.get(conn, :held_bytes, 0) end))
 
-  defp receive_packet(state, id, %Connect{} = packet, bytes, now) do
+  defp receive_packet(state, id, %Connect{} = wire, bytes, now) do
+    packet = Legacy.incoming(wire)
+
     conn = %{
       state.connections[id]
       | peer_maximum: Keyword.get(packet.properties, :maximum_packet_size, 268_435_460)
@@ -319,7 +324,7 @@ defmodule GravitonMQ.MQTT.Broker do
       conn.phase != :connect ->
         disconnect(state, id, :unexpected_connect, 0x82, now)
 
-      packet.version != :v5 ->
+      wire.version not in state.versions ->
         reject_connect(state, id, 0x84, :unsupported_version, now)
 
       Keyword.has_key?(packet.properties, :authentication_method) or
@@ -367,7 +372,8 @@ defmodule GravitonMQ.MQTT.Broker do
     end
   end
 
-  defp receive_packet(state, id, packet, bytes, now) do
+  defp receive_packet(state, id, wire, bytes, now) do
+    packet = Legacy.incoming(wire)
     conn = state.connections[id]
 
     if conn.phase != :connected do

@@ -13,6 +13,18 @@ defmodule GravitonMQ.Runtime.AMQP10.Terminus do
       :crypto.strong_rand_bytes(16)::binary>>
   end
 
+  def encode_target(spec) do
+    <<"gqt", body::binary>> = encode(spec)
+    <<"gqp", body::binary>>
+  end
+
+  def publisher?(<<"gqp", 1, _::512, seconds::16, _::128>>) when seconds in 1..300, do: true
+  def publisher?(_), do: false
+
+  def decode(<<"gqp", 1, id::binary-size(32), principal::binary-size(32), seconds::16, _::128>>)
+      when seconds in 1..300,
+      do: %{id: id, principal: principal, seconds: seconds, publisher: true}
+
   def decode(<<"gqt", 1, id::binary-size(32), principal::binary-size(32), seconds::16, _::128>>)
       when seconds in 1..300,
       do: %{id: id, principal: principal, seconds: seconds}

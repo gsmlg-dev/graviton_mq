@@ -57,6 +57,7 @@ defmodule GravitonMQ.Client.MQTT.Config do
       tick_interval: Keyword.get(options, :tick_interval, 100),
       limits: %Limits{max_packet_size: maximum},
       machine_options: [
+        wire_version: version,
         limits: %Limits{max_packet_size: maximum},
         max_inflight: Keyword.get(options, :max_inflight, 16),
         max_operations: Keyword.get(options, :max_operations, 32),

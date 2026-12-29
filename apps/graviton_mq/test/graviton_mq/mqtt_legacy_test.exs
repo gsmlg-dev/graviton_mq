@@ -37,6 +37,22 @@ defmodule GravitonMQ.MQTTBroker.LegacyTest do
     assert {:error, :closed} = :gen_tcp.recv(s, 0, 1000)
   end
 
+  test "level 4 CONNECT fits its exact wire limit without synthetic session properties" do
+    s = connect(broker(versions: [:v3_1_1], max_packet_size: 16), "id", 4, 2)
+    assert <<32, 2, 0, 0>> == packet(s)
+    :gen_tcp.close(s)
+  end
+
+  test "level 4 PUBLISH uses its wire size across the Remaining Length boundary" do
+    s = connect(broker(versions: [:v3_1_1], max_packet_size: 129), "id", 4, 2)
+    assert <<32, 2, 0, 0>> == packet(s)
+    payload = :binary.copy("p", 122)
+    :ok = :gen_tcp.send(s, <<0x32, 127, 1::16, "a", 7::16, payload::binary>>)
+    assert <<0x40, 2, 7::16>> == packet(s)
+    :ok = :gen_tcp.send(s, <<0x32, 128, 1, 1::16, "a", 8::16, payload::binary, "x">>)
+    assert {:error, :closed} = :gen_tcp.recv(s, 0, 2000)
+  end
+
   test "persistent 3.1.1 subscription receives a v5 publication at QoS 2 without properties" do
     b = broker(versions: [:v5, :v3_1_1])
     s = connect(b, "receiver", 4, 0)

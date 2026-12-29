@@ -32,7 +32,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
 
   alias GravitonMQ.Core.{Message, MessageId}
   alias GravitonMQ.Queue.{Event, Machine}
-  alias GravitonMQ.Runtime.AMQP10.{Persistence, QueueRequests, Terminus}
+  alias GravitonMQ.Runtime.AMQP10.{Persistence, Publication, QueueRequests, Terminus}
   alias GravitonMQ.Core.Outcome
 
   @max_generation 18_446_744_073_709_551_615
@@ -93,6 +93,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
           storage_failure: nil,
           max_watchers: maximum,
           consumers: %{},
+          publishers: 0,
           owners: %{},
           owner_refs: %{},
           watchers: %{},
@@ -150,6 +151,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   # Stage adjacent one-event commands in mailbox order, including a claim of
   # a just-staged enqueue. Each intermediate state is replayable on its own.
   # Reads, other commands, timers and monitors still cross the barrier first.
+  defp group_kind({:publish, _, _, _, {:enqueue, bytes, _, _, _}}) when is_binary(bytes),
+    do: :enqueue
+
   defp group_kind({:enqueue, _, _, _, _}), do: :enqueue
   defp group_kind({:claim, _, _, 1, _}), do: :claim
   defp group_kind({:settle, _, _, _, %Outcome.Retire{}}), do: :retire
@@ -238,6 +242,14 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     end
   end
 
+  defp prepare({:publish, id, generation, tag, request}, caller, data, pending, op) do
+    with :ok <- publisher(data, id, generation, caller),
+         {next, [{:event, event}, {:available, _}, {:operation, ^op, {:ok, :enqueued}}]} <-
+           Machine.apply(pending, publish_command(op, id, generation, tag, request)) do
+      {:ok, next, event, :receipt, 0}
+    end
+  end
+
   defp prepare({:claim, id, generation, 1, bytes}, caller, data, pending, op) do
     with :ok <- lease_controller(data, id, generation, caller),
          :ok <- claim_limit(pending, id, 1),
@@ -309,6 +321,17 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     }
   end
 
+  defp publisher(state, id, generation, caller) do
+    if state.persistence != nil and Terminus.publisher?(id),
+      do: lease_controller(state, id, generation, caller),
+      else: {:error, :invalid_publisher}
+  end
+
+  defp publish_command(op, id, generation, tag, request) do
+    msg = message(request)
+    {:publish, op, id, generation, tag, Publication.digest(msg.encoded_content), msg}
+  end
+
   defp call(:address, _from, state), do: {:reply, state.address, state}
 
   defp call(:status, _from, state) do
@@ -321,7 +344,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
       messages: machine.message_count,
       ready: machine.ready_count,
       inflight: map_size(machine.claims),
-      consumers: map_size(state.consumers),
+      consumers: map_size(state.consumers) - state.publishers,
+      publishers: state.publishers,
+      pending_publications: map_size(machine.publications),
       bytes: machine.bytes,
       free_messages:
         if(state.storage_failure,
@@ -350,6 +375,29 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
         else: :accepted_in_memory
 
     {:reply, success(result, accepted), state}
+  end
+
+  defp call(
+         {:publish, id, generation, tag, {:enqueue, bytes, _, _, _} = request},
+         {caller, _},
+         state
+       )
+       when is_binary(bytes) do
+    with :ok <- publisher(state, id, generation, caller) do
+      {state, result, []} = transition(state, &publish_command(&1, id, generation, tag, request))
+      {:reply, success(result, {:accepted_durable, state.persistence.durable}), state}
+    else
+      error -> {:reply, error, state}
+    end
+  end
+
+  defp call({:publication, id, generation, checkpoint}, {caller, _}, state) do
+    with :ok <- publisher(state, id, generation, caller) do
+      {state, result, []} = publication(state, id, generation, checkpoint)
+      {:reply, success(result), state}
+    else
+      error -> {:reply, error, state}
+    end
   end
 
   # A crash between these two commits leaves an ordinary registration,
@@ -463,12 +511,35 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     end
   end
 
+  defp call({:resume, _, _, _, _}, _, %{storage_failure: reason} = state) when not is_nil(reason),
+    do: {:reply, {:error, :persistence_failed}, state}
+
   defp call({:resume, id, generation, tags, expires}, {caller, _}, state) do
     with :ok <- lease_controller(state, id, generation, caller),
          true <- expires > System.system_time(:millisecond) do
-      reconcile(state, id, generation, fn ref -> Terminus.tag(id, ref) in tags end, nil)
+      if Terminus.publisher?(id),
+        do: resume_target(state, id, tags, expires),
+        else: reconcile(state, id, generation, fn ref -> Terminus.tag(id, ref) in tags end, nil)
     else
       false -> {:reply, {:error, :expired}, state}
+      error -> {:reply, error, state}
+    end
+  end
+
+  defp call({:activate_target, id, generation, expires, keep}, {caller, _}, state)
+       when is_boolean(keep) do
+    with :ok <- publisher(state, id, generation, caller),
+         true <- is_integer(expires) and state.machine.lease_deadlines[id] == expires,
+         {active, {:ok, _}, []} <- deadline(state, id, generation, nil) do
+      if keep or not Map.has_key?(active.machine.publications, id) do
+        {:reply, :ok, active}
+      else
+        {active, result, []} = publication(active, id, generation, nil)
+        {:reply, success(result), active}
+      end
+    else
+      false -> {:reply, {:error, :expired}, state}
+      {next, error, []} -> {:reply, error, next}
       error -> {:reply, error, state}
     end
   end
@@ -614,7 +685,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
 
   defp claim_limit(machine, id, count) do
     if Map.has_key?(machine.lease_deadlines, id) and
-         (machine.lease_deadlines[id] != nil or not is_integer(count) or
+         (Terminus.publisher?(id) or machine.lease_deadlines[id] != nil or not is_integer(count) or
             Enum.count(machine.claims, fn {_, claim} -> claim.consumer_id == id end) + count >
               GravitonMQ.AMQP10.SessionEngine.max_resume_tags()),
        do: {:error, :recovery_limit},
@@ -628,6 +699,42 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
       {ref, Map.fetch!(machine.messages, mid).message.index.expires_at}
     end
     |> Enum.sort_by(fn {ref, _} -> ref.value end)
+  end
+
+  defp publication(state, id, generation, nil),
+    do: transition(state, &{:forget_publication, &1, id, generation})
+
+  defp publication(state, id, generation, {tag, prefix})
+       when is_binary(tag) and (is_nil(prefix) or is_binary(prefix)) do
+    # Leave room for the event envelope under a small WAL record limit.
+    # A tag alone still permits recovery from byte zero.
+    reserve = 1024 + 2 * byte_size(state.machine.node_id.value)
+
+    prefix =
+      if is_binary(prefix) and byte_size(prefix) + reserve <= state.persistence.max_record_bytes,
+        do: :binary.copy(prefix)
+
+    hash = Publication.digest(prefix)
+
+    if Publication.valid_prefix?(prefix, hash, state.machine.limits.max_message_bytes) do
+      transition(state, &{:checkpoint_publication, &1, id, generation, tag, prefix, hash})
+    else
+      {state, {:error, :invalid_checkpoint}, []}
+    end
+  end
+
+  defp publication(state, _, _, _), do: {state, {:error, :invalid_checkpoint}, []}
+
+  # Read from the serialized machine after earlier enqueues, even if their
+  # owner lost the response. A missing peer tag gives up the receipt only.
+  defp resume_target(state, id, tags, expires) do
+    if state.machine.lease_deadlines[id] == expires do
+      record = state.machine.publications[id]
+      shared = if record && record["tag"] in tags, do: record
+      {:reply, {:ok, {:publisher, shared}}, state}
+    else
+      {:reply, {:error, :expired}, state}
+    end
   end
 
   defp deadline(state, id, generation, expires) do
@@ -821,7 +928,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
 
     %{
       state
-      | consumers:
+      | publishers: state.publishers + publisher_count(id),
+        consumers:
           Map.put(state.consumers, id, %{
             generation: generation,
             owner: owner,
@@ -832,12 +940,15 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     }
   end
 
+  defp publisher_count(id), do: if(Terminus.publisher?(id), do: 1, else: 0)
+
   defp detach_consumer(state, id) do
     case Map.pop(state.consumers, id) do
       {nil, _} ->
         state
 
       {lease, consumers} ->
+        state = %{state | publishers: state.publishers - publisher_count(id)}
         owner = Map.fetch!(state.owners, lease.owner)
         remaining = MapSet.delete(owner.consumers, id)
 

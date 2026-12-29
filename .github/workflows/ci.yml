@@ -72,6 +72,8 @@ jobs:
     strategy:
       matrix:
         include:
+          - version: 0.7.0
+            sha: 99e0a052e1cfbb73b293c3350fb976c97f0239fa
           - version: 0.4.0
             sha: 78eb808fd4b4b7d8daf828a1ab1a5ac10d8c3306
           - version: 0.6.0

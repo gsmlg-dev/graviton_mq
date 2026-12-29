@@ -1,5 +1,20 @@
 # Capability and qualification matrix
 
+## [0.8.0 GitHub source release](releases/0.8.0.md)
+
+These entries supersede the corresponding limits below.
+
+| Area | Available | Boundary |
+| --- | --- | --- |
+| [AMQP durable Target](AMQP10_BROKER.md#recovering-a-publication) | Persist tag and bounded prefix, commit Accepted with enqueue, explicitly resume after either peer restarts | Opt-in local durable queue, receiver second, one delivery per Target, complete maps only. Absent tags remain unknown |
+| [AMQP client](AMQP10_CLIENT.md#sender-link-recovery) | Verify original bytes and send an empty resumed Transfer for shared Accepted. Wait for final settlement write | Application retains original bytes and allocates fresh tags. No automatic retry |
+| [AMQP WSS](../scripts/qualification/amqp_wss.md) | TLS 1.3 with external Gaoxy, HTTP.WebSocket and independent Proton codec | Isolated memory sampler in the local test host. No mTLS or proxy coverage |
+| [MQTT 3.1.1](MQTT_CLIENT.md) | Broker and client measure level 4 packets in their own wire format, including restored sends | Exact 16-byte CONNECT and 129-byte PUBLISH tested. MQTT 5 remains default |
+| [WAL compaction](../scripts/qualification/wal_compaction.exs) | Batch up to 64 frames and 256 KiB per generation write | Larger records written individually. No change to durability barriers |
+| [Drain measurement](../scripts/bench/README.md) | Separate publisher tail, later arrivals and final settlement plus polling | Controlled workload. Physical power-loss testing and a day on target storage are outstanding |
+
+See [qualification and upgrade notes](qualification/2026-12-29-phase8.md).
+
 ## [0.7.0 GitHub source release](releases/0.7.0.md)
 
 These entries supersede the corresponding limits in earlier versions.

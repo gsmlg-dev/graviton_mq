@@ -13,7 +13,7 @@ defmodule GravitonMQ.MQTT.Client do
   alias GravitonMQ.MQTT.Codec.{Limits, Packet}
   alias GravitonMQ.MQTT.Packet.{Connect, Connack, Disconnect, Pingreq, Pingresp, Puback, Publish}
   alias GravitonMQ.MQTT.Packet.{Pubrec, Pubrel, Pubcomp, Suback, Subscribe, Unsuback, Unsubscribe}
-  alias GravitonMQ.MQTT.{SendQuota, TopicAlias}
+  alias GravitonMQ.MQTT.{Legacy, SendQuota, TopicAlias}
 
   defstruct [
     :connect,
@@ -22,6 +22,7 @@ defmodule GravitonMQ.MQTT.Client do
     :disconnected_at,
     :handshake_connect,
     phase: :idle,
+    wire_version: :v5,
     generation: 0,
     peer: %{},
     outbound: %{},
@@ -72,7 +73,13 @@ defmodule GravitonMQ.MQTT.Client do
     with true <- Keyword.keyword?(options),
          {:ok, limits} <-
            Limits.validate(Keyword.get(options, :limits, Limits.default()), :packet_encode),
-         {:ok, _bytes} <- Packet.encode(connect, limits),
+         wire_version = Keyword.get(options, :wire_version, :v5),
+         true <- wire_version in [:v5, :v3_1_1],
+         # Validate local CONNECT properties even when only the level 4
+         # projection is sent. Its wire size is checked after defaults below.
+         profile_limits =
+           if(wire_version == :v3_1_1, do: %{limits | max_packet_size: 268_435_460}, else: limits),
+         {:ok, _bytes} <- Packet.encode(connect, profile_limits),
          :ok <- connect_profile(connect),
          :ok <- options_valid(options) do
       max_deliveries = Keyword.get(options, :max_deliveries, 32)
@@ -94,11 +101,12 @@ defmodule GravitonMQ.MQTT.Client do
         properties = Keyword.put(properties, :topic_alias_maximum, topic_alias_maximum)
         connect = %{connect | properties: properties}
 
-        case Packet.encode(connect, limits) do
+        case Legacy.encode_client(connect, wire_version, limits) do
           {:ok, _bytes} ->
             {:ok,
              %__MODULE__{
                connect: connect,
+               wire_version: wire_version,
                limits: limits,
                max_inflight: Keyword.get(options, :max_inflight, 16),
                max_operations: Keyword.get(options, :max_operations, 32),
@@ -373,7 +381,10 @@ defmodule GravitonMQ.MQTT.Client do
           cond do
             not match?(
               {:ok, _},
-              Packet.encode(resolved, %{state.limits | max_packet_size: 268_435_460})
+              Legacy.encode_client(resolved, state.wire_version, %{
+                state.limits
+                | max_packet_size: 268_435_460
+              })
             ) ->
               terminal(state, :resolved_packet_too_large, 0x95)
 
@@ -865,7 +876,7 @@ defmodule GravitonMQ.MQTT.Client do
     id = if needs_id?, do: next_id(state, state.next_packet_id, 0), else: nil
     packet = %{packet | packet_id: id}
 
-    case Packet.encode(packet, state.limits) do
+    case Legacy.encode_client(packet, state.wire_version, state.limits) do
       {:ok, bytes} when byte_size(bytes) > state.peer.maximum_packet_size ->
         reject(state, ref, :peer_packet_size)
 
@@ -1379,14 +1390,14 @@ defmodule GravitonMQ.MQTT.Client do
       |> Enum.map(fn {ref, _entry} -> {:notify, {:operation, ref, {:error, reason}}} end)
 
   defp peer_fits?(state, packet) do
-    case Packet.encode(packet, state.limits) do
+    case Legacy.encode_client(packet, state.wire_version, state.limits) do
       {:ok, bytes} -> byte_size(bytes) <= state.peer.maximum_packet_size
       {:error, _error} -> false
     end
   end
 
   defp valid_packet?(packet, state),
-    do: match?({:ok, _bytes}, Packet.encode(packet, state.limits))
+    do: match?({:ok, _bytes}, Legacy.encode_client(packet, state.wire_version, state.limits))
 
   defp current?(state, generation), do: state.generation == generation
 end

@@ -310,7 +310,7 @@ defmodule GravitonMQ.MQTTClient.PersistenceFaultTest do
     Store.close(recovered)
   end
 
-  test "a level 4 client checkpoint cannot resume under a different protocol", context do
+  test "an exact-size level 4 PUBLISH resumes only under the same protocol", context do
     Process.flag(:trap_exit, true)
     directory = Path.join(context.tmp_dir, "store")
     {:ok, listener} = :gen_tcp.listen(0, [:binary, ip: {127, 0, 0, 1}, active: false])
@@ -319,6 +319,7 @@ defmodule GravitonMQ.MQTTClient.PersistenceFaultTest do
     opts = [
       client_id: "level4",
       clean_start: false,
+      max_packet_size: 129,
       host: "127.0.0.1",
       port: port,
       observer: self(),
@@ -330,8 +331,20 @@ defmodule GravitonMQ.MQTTClient.PersistenceFaultTest do
     {:ok, <<16, _, 0, 4, "MQTT", 4, 0, _::binary>>} = :gen_tcp.recv(peer, 0, 2000)
     :ok = :gen_tcp.send(peer, <<32, 2, 0, 0>>)
     assert_receive {:graviton_mq, ^client, {:connected, _}}, 2000
+    # A level 5 Property Length byte would also grow Remaining Length from 127 to 128.
+    payload = :binary.copy("p", 122)
+
+    assert {:error, {:invalid_packet, :packet_too_large}} =
+             Client.publish(client, "a", payload <> "x", qos: 1)
+
+    assert {:ok, ref} = Client.publish(client, "a", payload, qos: 1)
+    assert_receive {:graviton_mq, ^client, {:operation_identity, ^ref, stable_id}}, 2_000
+
+    assert {:ok, <<0x32, 127, 1::16, "a", id::16, ^payload::binary>>} =
+             :gen_tcp.recv(peer, 129, 2_000)
+
     Process.unlink(client)
-    GenServer.stop(client)
+    kill!(client)
     :gen_tcp.close(peer)
     assert {:error, {:persistence, :protocol_version_mismatch}} = Client.start_link(opts)
     {:ok, restored} = Client.start_link([version: :v3_1_1] ++ opts)
@@ -339,6 +352,17 @@ defmodule GravitonMQ.MQTTClient.PersistenceFaultTest do
     {:ok, <<16, _, 0, 4, "MQTT", 4, 0, _::binary>>} = :gen_tcp.recv(peer, 0, 2000)
     :ok = :gen_tcp.send(peer, <<32, 2, 1, 0>>)
     assert_receive {:graviton_mq, ^restored, {:connected, _}}, 2000
+    assert_receive {:graviton_mq, ^restored, {:recovered_operation, ^stable_id, :publish}}, 2_000
+
+    assert {:ok, <<0x3A, 127, 1::16, "a", ^id::16, ^payload::binary>>} =
+             :gen_tcp.recv(peer, 129, 2_000)
+
+    :ok = :gen_tcp.send(peer, <<0x40, 2, id::16>>)
+
+    assert_receive {:graviton_mq, ^restored,
+                    {:recovered_operation_result, ^stable_id, {:ok, :puback}}},
+                   2_000
+
     GenServer.stop(restored)
     :gen_tcp.close(peer)
     :gen_tcp.close(listener)

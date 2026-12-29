@@ -621,6 +621,20 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     key = {connection, sid, identity}
 
     case Map.get(state.routes, key) do
+      %{phase: :accepting, previous_expiry: expires, role: :receiver, recovery: %{durable: true}} =
+          route
+      when is_integer(expires) ->
+        # Keep the parked deadline intact through reauthorization and
+        # construction of the Attach. Activate before granting new credit.
+        keep = route.partial_publication != nil
+        message = {:activate_target, route.consumer, route.generation, expires, keep}
+        state = put_route(state, key, %{route | phase: :active, previous_expiry: nil})
+
+        case queue_request(state, route.queue, :activate_target, message, key, %{}) do
+          {:ok, state} -> state
+          {:error, :full, state} -> fence(state, route.queue)
+        end
+
       %{phase: :accepting} = route ->
         put_route(state, key, %{route | phase: :active, previous_expiry: nil})
 
@@ -640,9 +654,23 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
          |> remove_route({connection, sid, identity})
          |> release_names(fn key -> key == {connection, sid, identity} end)
 
-  # A publishing Link has one granted delivery at a time. Its prefix is
-  # volatile, bounded independently of the message limit, and never appears
-  # in status, the queue or the WAL. Forget it before enqueue admission.
+  # Only the first fragment is checkpointed. The final enqueue and park
+  # requests use the same queue mailbox, so they cannot overtake it.
+  defp event(
+         connection,
+         {:event, {:session, sid, {:partial_checkpoint, identity, tag, bytes}}},
+         state
+       ) do
+    case state.routes[{connection, sid, identity}] do
+      %{phase: :active, role: :receiver, recovery: %{durable: true}} = route ->
+        checkpoint(state, route, {tag.value, bytes})
+
+      _ ->
+        state
+    end
+  end
+
+  # Volatile links keep their prefix only in this coordinator.
   defp event(connection, {:event, {:session, sid, {:partial_started, identity, tag}}}, state),
     do: remember_partial(state, {connection, sid, identity}, tag)
 
@@ -661,9 +689,15 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
         state
 
       route ->
-        put_route(state, key, %{route | credit: false, receiving: false, partial_publication: nil})
+        state
+        |> put_route(key, %{route | credit: false, receiving: false, partial_publication: nil})
+        |> checkpoint(route, nil)
     end
   end
+
+  # A failed socket write produces a Session error before the transport
+  # disconnect. Let disconnect park recoverable Links and their receipts.
+  defp event(_connection, {:event, {:session_error, _, {:write_failed, _}}}, state), do: state
 
   defp event(connection, {:event, {:session_error, sid, _}}, state),
     do: remove_routes(state, fn {conn, session, _} -> conn == connection and session == sid end)
@@ -691,6 +725,13 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
 
         case prepare_message(route, raw, metadata, state.config) do
           {:enqueue, message} ->
+            message =
+              if match?(%{durable: true}, route.recovery),
+                do:
+                  {:publish, route.consumer, route.generation, metadata.delivery_tag.value,
+                   message},
+                else: message
+
             case queue_request(state, route.queue, :enqueue, message, key, %{delivery: token}) do
               {:ok, state} -> state
               # Not executed: the sender may resend (owner Q5).
@@ -730,6 +771,21 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   end
 
   defp event(_, _, state), do: state
+
+  # A fragment can be followed immediately by the final Transfer. It does
+  # not hold the route request slot. Clearing after second settlement does,
+  # so new credit is issued only after the previous receipt is retired.
+  defp checkpoint(state, %{role: :receiver, recovery: %{durable: true}} = route, record) do
+    message = {:publication, route.consumer, route.generation, record}
+    key = if is_nil(record), do: route.key
+
+    case queue_request(state, route.queue, :publication, message, key, %{}) do
+      {:ok, state} -> state
+      {:error, :full, state} -> fence(state, route.queue)
+    end
+  end
+
+  defp checkpoint(state, _, _), do: state
 
   defp remember_partial(state, key, entry) do
     case state.routes[key] do
@@ -848,8 +904,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     issue(state, key, :accept, command)
   end
 
-  # Sources retain queue claims. A Target retains only the unfinished
-  # publication. An absent tag cannot prove an earlier publish succeeded.
+  # Sources retain claims. Durable Targets retain the pending publication
+  # or its outcome. An absent tag is never proof of successful admission.
   defp recovery(state, {connection, _, {_, role} = identity}, pdu) do
     terminus = if role == :sender, do: pdu.source, else: pdu.target
 
@@ -879,14 +935,11 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
       state.config.max_recoverable_links == 0 ->
         reject(state, key, error("amqp:not-implemented", "link recovery is disabled"))
 
-      request.durable and route.role == :receiver ->
-        reject(state, key, error("amqp:not-implemented", "durable publishing target unavailable"))
-
       request.durable and state.config.profile != :local_durable ->
         reject(
           state,
           key,
-          error("amqp:not-implemented", "durable source requires persistent storage")
+          error("amqp:not-implemented", "durable terminus requires persistent storage")
         )
 
       is_nil(request.tags) and saved != nil ->
@@ -903,7 +956,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
           occupied >= state.config.max_recoverable_links ->
             reject(state, key, error("amqp:resource-limit-exceeded", "recovery limit reached"))
 
-          route.role == :receiver ->
+          route.role == :receiver and not request.durable ->
             accept(state, key, route)
 
           true ->
@@ -914,7 +967,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
         saved.seconds != request.seconds or saved.durable != request.durable ->
         reject(state, key, error("amqp:not-found", "matching terminus unavailable"))
 
-      route.role == :receiver ->
+      route.role == :receiver and not request.durable ->
         # The old transfer may no longer be unsettled at its sender.
         entry = saved.partial_publication
         tag = if is_tuple(entry), do: elem(entry, 0), else: entry
@@ -1075,8 +1128,14 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   defp register(state, key, route) do
     {kind, consumer} =
       case route.recovery do
-        %{durable: true} = request -> {:register_terminus, Terminus.encode(request)}
-        _ -> {:register, :crypto.strong_rand_bytes(24)}
+        %{durable: true} = request when route.role == :receiver ->
+          {:register_terminus, Terminus.encode_target(request)}
+
+        %{durable: true} = request ->
+          {:register_terminus, Terminus.encode(request)}
+
+        _ ->
+          {:register, :crypto.strong_rand_bytes(24)}
       end
 
     message = {kind, consumer, Map.fetch!(state.anchors, route.queue)}
@@ -1103,6 +1162,18 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     end
   end
 
+  # Only an empty resumed Transfer for the shared terminal tag can
+  # recover the outcome. This path never calls enqueue, even after consume.
+  defp prepare_message(
+         %{partial_publication: {tag, :accepted}},
+         <<>>,
+         %{resumed: true, delivery_tag: tag, message_format: 0},
+         _
+       ),
+       do: %Outcome.Accepted{}
+
+  defp prepare_message(%{partial_publication: {_, :accepted}}, _, _, _), do: :unknown
+
   defp prepare_message(route, raw, %{message_format: 0} = metadata, config) do
     maximum = Keyword.get(config.queue_options, :max_message_bytes, 1_048_576)
 
@@ -1124,8 +1195,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   defp prepare_message(_, _, _, _),
     do: %Outcome.Rejected{error: error("amqp:not-implemented", "unsupported message format")}
 
-  # No disposition is invented for an unknown publication outcome. Enqueue
-  # holds no lease, so only the publishing Connection is closed.
+  # No disposition is invented for an unknown publication outcome.
   defp settle_publication(state, key, _token, :unknown),
     do: close_connection(state, elem(key, 0), :queue_outcome_unknown)
 
@@ -1201,7 +1271,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
         _ -> %{route | busy: nil}
       end
 
-    put_route(state, operation.key, route)
+    state = put_route(state, operation.key, route)
+    if operation.kind == :settle, do: checkpoint(state, route, nil), else: state
   end
 
   defp complete(
@@ -1210,6 +1281,22 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
          _result
        ),
        do: detach(state, operation.key, error)
+
+  # A transport loss can complete a pending command before the lifecycle
+  # event, even if its first write never reached the socket.
+  defp complete(state, %{kind: kind, key: key}, result) when kind in [:settle, :demand] do
+    case state.routes[key] do
+      %{role: :receiver, recovery: %{durable: true}} = route ->
+        if result in [{:error, :settlement_not_admitted}, {:error, :demand_not_admitted}] do
+          close_connection(state, elem(key, 0), :command_not_admitted)
+        else
+          put_route(state, key, %{route | busy: :interrupted})
+        end
+
+      _ ->
+        detach(state, key, "link operation failed")
+    end
+  end
 
   defp complete(state, %{kind: :accept, key: key}, _result) do
     case state.routes[key] do
@@ -1264,6 +1351,17 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     end
   end
 
+  defp answered(state, %{kind: :publication, key: nil}, {:known, :ok}), do: state
+
+  defp answered(state, %{kind: kind} = entry, {:known, :ok})
+       when kind in [:publication, :activate_target] do
+    {_, state} = take_route(state, entry)
+    schedule(state)
+  end
+
+  defp answered(state, %{kind: kind} = entry, _) when kind in [:publication, :activate_target],
+    do: fence(state, entry.queue)
+
   defp answered(state, %{kind: :park}, {:known, :ok}), do: state
   defp answered(state, %{kind: :park} = entry, _), do: fence(state, entry.queue)
 
@@ -1274,15 +1372,28 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
       {{:known, _}, nil} ->
         state
 
+      {{:known, {:ok, {:publisher, record}}}, %{role: :receiver} = route} ->
+        local =
+          case record do
+            nil -> nil
+            %{"tag" => tag, "status" => "accepted"} -> {Value.binary(tag), :accepted}
+            %{"tag" => tag, "prefix" => nil} -> Value.binary(tag)
+            %{"tag" => tag, "prefix" => bytes} -> {Value.binary(tag), bytes}
+          end
+
+        if route.previous_expiry > wall_now(),
+          do: accept(state, entry.key, %{route | partial_publication: local}),
+          else: reject(state, entry.key, error("amqp:not-found", "target expired"))
+
       {{:known, {:ok, retained}}, route} ->
         route = %{route | transfers: Map.new(retained), replay: Enum.map(retained, &elem(&1, 0))}
 
         if route.previous_expiry > wall_now(),
           do: accept(state, entry.key, route),
-          else: reject(state, entry.key, error("amqp:not-found", "source expired"))
+          else: reject(state, entry.key, error("amqp:not-found", "terminus expired"))
 
       {{:known, {:error, :expired}}, _} ->
-        reject(state, entry.key, error("amqp:not-found", "source expired"))
+        reject(state, entry.key, error("amqp:not-found", "terminus expired"))
 
       _ ->
         fence(state, entry.queue)
@@ -1594,6 +1705,12 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
         maximum = session_maximum(state.config)
 
         case status do
+          _
+          when is_tuple(route.partial_publication) and
+                 elem(route.partial_publication, 1) == :accepted ->
+            # Recovering an outcome requires no queue capacity.
+            grant(state, key, route, maximum, :publisher_wait)
+
           nil ->
             need_status(state, key, route.queue)
 

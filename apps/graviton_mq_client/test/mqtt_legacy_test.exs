@@ -5,6 +5,33 @@ defmodule GravitonMQ.Client.LegacyTest do
   def observe(_name, measurements, metadata, observer),
     do: send(observer, {:client_event, self(), measurements, metadata})
 
+  test "level 4 CONNECT fits exactly without counting local session properties" do
+    {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
+    {:ok, port} = :inet.port(listener)
+
+    client =
+      start_supervised!(
+        {Client,
+         version: :v3_1_1,
+         client_id: "id",
+         host: "127.0.0.1",
+         port: port,
+         observer: self(),
+         max_packet_size: 16}
+      )
+
+    {:ok, socket} = :gen_tcp.accept(listener, 2_000)
+    :gen_tcp.close(listener)
+
+    assert {:ok, <<16, 14, 0, 4, "MQTT", 4, 2, 0, 30, 0, 2, "id">>} =
+             :gen_tcp.recv(socket, 16, 2_000)
+
+    :ok = :gen_tcp.send(socket, <<32, 2, 0, 0>>)
+    assert_receive {:graviton_mq, ^client, {:connected, _}}, 2_000
+    :ok = Client.disconnect(client)
+    :gen_tcp.close(socket)
+  end
+
   test "level 4 resumes inbound QoS2 with identifier-only PUBCOMP and a single delivery slot" do
     {:ok, listener} = :gen_tcp.listen(0, [:binary, active: false, ip: {127, 0, 0, 1}])
     {:ok, port} = :inet.port(listener)

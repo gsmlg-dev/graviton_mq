@@ -18,6 +18,11 @@ an indefinite Session. Outbound packets omit properties. CONNACK and SUBACK
 use level 4 return codes. Errors that have no equivalent response may close
 the connection.
 
+The broker checks `:max_packet_size` against the entire incoming packet,
+including the fixed header, before mapping it to the shared session model.
+A level 4 CONNECT or PUBLISH that fits exactly is accepted without charging
+for MQTT 5 properties used internally.
+
 To serve WebSockets, mount the `GravitonMQ.MQTTWebSocket` Plug in a Gaoxy
 HTTP host (tested with `gaoxy_http` 0.16.10). Set `:instance` to the running
 broker supervisor. The host chooses the route (the client defaults to

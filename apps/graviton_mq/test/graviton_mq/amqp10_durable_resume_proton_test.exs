@@ -56,6 +56,46 @@ defmodule GravitonMQ.AMQP10.DurableResumeProtonTest do
              GravitonMQ.amqp10_status(recovered)
   end
 
+  test "a live Target receipt survives SIGKILL before sender settlement", %{tmp_dir: directory} do
+    options = [
+      name: nil,
+      runtime_supervisor_name: nil,
+      amqp10: [
+        container_id: "target-crash",
+        auth: :anonymous,
+        max_recoverable_links: 1,
+        queues: ["orders"],
+        queue_options: [max_messages: 1],
+        persistence: [directory: directory, stream_id: "target-crash"],
+        listeners: [[transport: :tcp, ip: {127, 0, 0, 1}, port: 0]]
+      ]
+    ]
+
+    beam = broker_vm!(options)
+    sender = Path.expand("../support/amqp10_durable_target_peer.py", __DIR__)
+    python = System.fetch_env!("GRAVITON_PROTON_PYTHON")
+    peer = child!(python, ["-B", sender, port!(beam), "hold"])
+    observed = await!(peer, &(&1.output =~ "ACCEPTED="))
+
+    expected =
+      Base.encode16(:crypto.hash(:sha256, <<0, 83, 117, 160, 8, "abcdefgh">>), case: :lower)
+
+    assert observed.output =~ "ACCEPTED=pending #{expected}"
+    crash!(beam)
+    await!(peer, &(&1.exit_status == 0))
+
+    assert :ok = PeerProcess.restart(beam)
+    resumed = child!(python, ["-B", sender, port!(beam), "confirm"])
+    await!(resumed, &(&1.exit_status == 0))
+    assert PeerProcess.command(beam, "target\n")
+    await!(beam, &(&1.output =~ "RETIRED"))
+    crash!(beam)
+    recovered = start_supervised!({GravitonMQ, options})
+
+    assert {:ok, %{queues: %{"orders" => %{ready: 1, messages: 1, pending_publications: 0}}}} =
+             GravitonMQ.amqp10_status(recovered)
+  end
+
   defp broker_vm!(options) do
     script = """
     {:ok, _} = Application.ensure_all_started(:graviton_mq)
@@ -66,6 +106,17 @@ defmodule GravitonMQ.AMQP10.DurableResumeProtonTest do
     for command <- IO.stream(:stdio, :line) do
       case String.trim(command) do
         "crash" -> System.cmd("kill", ["-KILL", System.pid()])
+        "target" ->
+          :ok = Enum.reduce_while(1..500, :timeout, fn _, _ ->
+            case GravitonMQ.amqp10_status(broker) do
+              {:ok, %{queues: %{"orders" => %{ready: 1, messages: 1, pending_publications: 0}}}} ->
+                {:halt, :ok}
+              _ ->
+                Process.sleep(10)
+                {:cont, :timeout}
+            end
+          end)
+          IO.puts("RETIRED")
         "queue " <> expected ->
           [count, consumers] = Enum.map(String.split(expected), &String.to_integer/1)
           target = %{messages: count, inflight: count, ready: 0, consumers: consumers}

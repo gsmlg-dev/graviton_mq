@@ -52,6 +52,13 @@ writes `results.json` under `--out` after shutdown.
   through 127 units, then 64 per doubling, with less than 1.563% rounding
   overhead. Counts, rates, longest gaps and total drain time are direct.
   The original full, smoke and fanin profiles retain exact samples.
+- Fairness reports `drain_us` from window close to the first observed
+  empty queue after publishers finish. The `drain` fields `last_accept_us`
+  and `last_arrival_us` measure overlapping tails from the same cutoff,
+  clamped at zero. Add only `last_accept_us`, `arrival_after_accept_us`
+  and `settle_and_poll_us` to get the total. The last component includes
+  polling (50 ms retry interval), scheduling and settlement. It cannot
+  isolate storage latency.
 - The `broker` section aggregates [Telemetry](../../docs/TELEMETRY.md)
   through final drain, including startup and warmup. Durations are in
   microseconds. WAL file, checkpoint and directory sync each contribute

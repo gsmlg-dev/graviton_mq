@@ -1154,11 +1154,28 @@ defmodule GravitonMQ.Client.AMQP10 do
   # credit was granted must keep the original attempt too.
   defp declare(state, {:sender, sid, identity, tag, mode}, result) do
     case result do
-      {:unknown, :receiver_settled_without_outcome} -> retire_sender(state, sid, identity, tag)
-      {:unknown, _} -> state
-      {:error, {:outcome_known, _, _}} -> retire_sender(state, sid, identity, tag)
-      {:error, _} when mode == :resume -> state
-      _ -> retire_sender(state, sid, identity, tag)
+      {:unknown, :receiver_settled_without_outcome} ->
+        retire_sender(state, sid, identity, tag)
+
+      {:unknown, _} ->
+        state
+
+      {:error, {:outcome_known, _, _}} ->
+        # A durable Target can still be awaiting the sender's final
+        # Disposition. Retain its tag and digest for explicit settlement.
+        with %{links: links} <- state.intent.sessions[sid],
+             {^identity, options, _} <- List.keyfind(links, identity, 0),
+             true <- Keyword.get(options, :durable_terminus, false) do
+          state
+        else
+          _ -> retire_sender(state, sid, identity, tag)
+        end
+
+      {:error, _} when mode == :resume ->
+        state
+
+      _ ->
+        retire_sender(state, sid, identity, tag)
     end
   end
 

@@ -24,6 +24,7 @@ defmodule GravitonMQ.AMQP10.Link do
     :partial,
     :local_unsettled,
     :remote_unsettled,
+    :last_settlement_tag,
     resume_tags: [],
     resume_limit: 16,
     resume_positions: %{},
@@ -64,11 +65,13 @@ defmodule GravitonMQ.AMQP10.Link do
             | nil,
           local_unsettled: GravitonMQ.AMQP10.Value.map_value() | nil,
           remote_unsettled: GravitonMQ.AMQP10.Value.map_value() | nil,
+          last_settlement_tag: GravitonMQ.AMQP10.Value.binary_value() | nil,
           resume_tags: [GravitonMQ.AMQP10.Value.binary_value()],
           resume_limit: pos_integer(),
           resume_positions: %{
             optional(GravitonMQ.AMQP10.Value.binary_value()) =>
               GravitonMQ.AMQP10.DeliveryState.Received.t()
+              | GravitonMQ.AMQP10.Outcome.Accepted.t()
           },
           resume_prefix: {GravitonMQ.AMQP10.Value.binary_value(), binary()} | nil,
           sender_settle_mode: GravitonMQ.AMQP10.Settlement.sender_mode() | nil,

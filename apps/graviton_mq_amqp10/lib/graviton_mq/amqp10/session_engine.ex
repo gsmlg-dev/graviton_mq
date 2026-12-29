@@ -4,11 +4,13 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
 
   Events contain decoded protocol data, opaque format-zero payloads, write
   results and explicit time facts. Effects reserve finite resources before
-  emission. Socket acceptance never completes a publication: a terminal peer
-  outcome and peer settlement are required. A quiescent Link can detach and
-  reattach within this Session. Recovery uses a finite link-detach expiry,
-  complete maps of up to 64 tags and an optional Received position on the
-  receiver. The owner authenticates the termini and owns recovery state.
+  emission. Publication needs a terminal peer outcome and settlement.
+  Durable Targets use receiver-settle-mode second, so the sender waits
+  for the final Disposition write. Other Links use receiver-first.
+  A quiescent Link can detach and reattach within this Session. Recovery
+  uses a finite link-detach expiry and complete maps of up to 64 tags.
+  A durable publisher may recover one partial delivery or one Accepted
+  outcome at this receiver. The owner authenticates and stores the termini.
   """
 
   alias GravitonMQ.AMQP10.{
@@ -473,7 +475,7 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
            source: local_source(role, address, timeout, durable),
            target: local_target(role, address, timeout, durable),
            sender_settle_mode: :unsettled,
-           receiver_settle_mode: :first,
+           receiver_settle_mode: if(role == :sender and durable, do: :second, else: :first),
            max_message_bytes: maximum,
            attach_operation: op
          },
@@ -597,6 +599,11 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
       nil ->
         {:ok, 0, nil}
 
+      %Outcome.Accepted{} = accepted ->
+        # The host verified the complete body against the original digest.
+        # A shared terminal outcome resumes settlement with no message bytes.
+        {:ok, byte_size(raw), accepted}
+
       pos ->
         if link.peer_initiated? and ttl_header?(raw) do
           {:ok, 0, nil}
@@ -629,6 +636,7 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
          tag =
            Keyword.get(opts, :delivery_tag, Value.binary(<<Serial.add(state.next_token, 0)::32>>)),
          true <- valid_tag?(tag),
+         true <- tag != link.last_settlement_tag,
          true <- tag in link.resume_tags or (kind == :send and link.resume_tags == []),
          true <- delivery_slot?(link),
          false <- Map.has_key?(link.tag_to_delivery, tag),
@@ -673,7 +681,7 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
     pdu = %Disposition{
       role: Value.boolean(true),
       first: Value.uint(id),
-      settled: Value.boolean(true),
+      settled: Value.boolean(state.links_by_identity[entry.link].receiver_settle_mode == :first),
       state: outcome
     }
 
@@ -942,6 +950,8 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
               end
             end
 
+          mode = receiver_mode(recovery, pdu.target)
+
           supported? =
             supported_attach?(pdu, role, recovery) and
               (is_nil(previous) or matching_termini?(previous, pdu))
@@ -954,11 +964,11 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
             phase: :attach_pending,
             peer_initiated?: true,
             remote_unsettled: if(supported?, do: pdu.unsettled),
-            resume_limit: resume_limit(ctx),
+            resume_limit: if(mode == :second, do: 1, else: resume_limit(ctx)),
             source: if(supported?, do: negotiated_source(pdu.source, role), else: pdu.source),
             target: pdu.target,
             sender_settle_mode: :unsettled,
-            receiver_settle_mode: :first,
+            receiver_settle_mode: mode,
             max_message_bytes: state.options.max_message_bytes,
             peer_max_message_bytes: number(pdu.max_message_size, 0),
             peer_delivery_count: if(previous, do: previous.delivery_count),
@@ -1066,13 +1076,33 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
       handle: Value.uint(link.local_handle),
       role: Value.boolean(link.role == :receiver),
       snd_settle_mode: Value.ubyte(0),
-      rcv_settle_mode: Value.ubyte(0),
+      rcv_settle_mode: receiver_mode_value(link.receiver_settle_mode),
       source: negotiated_source(link.source, link.role),
       unsettled: if(link.source, do: link.local_unsettled),
       target: negotiated_target(link.target),
       initial_delivery_count: if(link.role == :sender, do: Value.uint(link.delivery_count)),
       max_message_size: Value.ulong(link.max_message_bytes)
     }
+
+  # A terminal outcome cannot fall back to replay if the map is too large.
+  defp recovery_map(
+         %Link{role: :receiver, receiver_settle_mode: :second} = link,
+         [{tag, :accepted}],
+         _ctx
+       ) do
+    accepted = %Outcome.Accepted{}
+
+    with true <- valid_tag?(tag),
+         {:ok, value} <- StateCodec.encode_value(accepted, :performative_encode, :invalid_value) do
+      {:ok,
+       %{link | local_unsettled: Value.map([{tag, value}]), resume_positions: %{tag => accepted}}}
+    else
+      _ -> :error
+    end
+  end
+
+  defp recovery_map(%Link{role: :receiver, receiver_settle_mode: :second}, [_, _ | _], _ctx),
+    do: :error
 
   # Only one delivery can be fragmented on a Link at a time. If the
   # optional position would overflow Attach, retain every tag and ask for
@@ -1124,9 +1154,9 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
 
   defp unsettled_map(_), do: :error
 
-  defp supported_map?(nil, _), do: true
+  defp supported_map?(nil, _, _), do: true
 
-  defp supported_map?(%Value{type: :map, value: entries}, local_role)
+  defp supported_map?(%Value{type: :map, value: entries}, local_role, mode)
        when is_list(entries) and length(entries) <= @max_resume_tags do
     Enum.all?(entries, fn
       {tag, %Value{type: :null, value: nil}} ->
@@ -1134,17 +1164,18 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
 
       {tag, value} when local_role == :sender ->
         valid_tag?(tag) and
-          match?(
-            {:ok, %Received{}},
-            StateCodec.decode_value(value, :performative_decode, :malformed)
-          )
+          case StateCodec.decode_value(value, :performative_decode, :malformed) do
+            {:ok, %Received{}} -> true
+            {:ok, %Outcome.Accepted{}} -> mode == :second
+            _ -> false
+          end
 
       _ ->
         false
     end) and Enum.uniq_by(entries, &elem(&1, 0)) == entries
   end
 
-  defp supported_map?(_, _), do: false
+  defp supported_map?(_, _, _), do: false
 
   # A missing map means initial Attach, including for a new resumable Source.
   # Require two explicit maps to recover. The owner resolves a sender-only
@@ -1168,15 +1199,34 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
            Reconciliation.plan(link.role, local, remote, 2 * @max_resume_tags),
          true <-
            Enum.all?(actions, fn
-             {_, {^shared, nil}} -> true
-             {_, {:resume, %Received{}}} -> link.role == :sender
-             {_, :unknown_outcome} -> link.role == :sender and not link.peer_initiated?
-             {_, :ignore} -> true
-             {_, :settle} -> link.role == :receiver
-             _ -> false
+             {_, {^shared, nil}} ->
+               true
+
+             {_, {:resume, %Received{}}} ->
+               link.role == :sender
+
+             {_, {:resume, %Outcome.Accepted{}}} ->
+               link.role == :sender and link.receiver_settle_mode == :second
+
+             {_, :unknown_outcome} ->
+               link.role == :sender and not link.peer_initiated?
+
+             {_, :ignore} ->
+               true
+
+             {_, :settle} ->
+               link.role == :receiver
+
+             _ ->
+               false
            end) do
       tags = for {tag, {^shared, _}} <- actions, do: tag
-      positions = for {tag, {:resume, %Received{} = pos}} <- actions, into: %{}, do: {tag, pos}
+
+      positions =
+        for {tag, {:resume, pos}} <- actions,
+            not is_nil(pos),
+            into: Map.take(link.resume_positions, tags),
+            do: {tag, pos}
 
       prefix =
         case link.resume_prefix do
@@ -1244,13 +1294,20 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
   defp delivery_slot?(link),
     do: not resumable?(link) or map_size(link.tag_to_delivery) < link.resume_limit
 
+  defp receiver_mode(:target, %Target{durable: %Value{type: :uint, value: 2}}), do: :second
+  defp receiver_mode(_, _), do: :first
+
+  defp receiver_mode_value(:second), do: Value.ubyte(1)
+  defp receiver_mode_value(_), do: Value.ubyte(0)
+
   defp supported_attach?(
          %Attach{source: %Source{} = source, target: %Target{} = target} = pdu,
          local_role,
          recovery
        ) do
     snd = number(pdu.snd_settle_mode, 2)
-    rcv = number(pdu.rcv_settle_mode, 0)
+    mode = receiver_mode(recovery, target)
+    rcv = pdu.rcv_settle_mode || Value.ubyte(0)
     # The receiver's sender-mode field is a preference. Our sender always chooses unsettled.
     snd_ok = if local_role == :sender, do: snd in [0, 2], else: snd == 0
 
@@ -1260,19 +1317,19 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
           resume_source?(source) and valid_name?(source.address) and
             source.durable in [nil, Value.uint(0), Value.uint(2)] and
             supported_source?(%{source | durable: nil, timeout: nil, expiry_policy: nil}) and
-            supported_target?(target) and supported_map?(pdu.unsettled, local_role)
+            supported_target?(target) and supported_map?(pdu.unsettled, local_role, mode)
 
         :target ->
           resume_target?(target) and valid_name?(target.address) and
             target.durable in [nil, Value.uint(0), Value.uint(2)] and
             supported_target?(%{target | durable: nil, timeout: nil, expiry_policy: nil}) and
-            supported_source?(source) and supported_map?(pdu.unsettled, local_role)
+            supported_source?(source) and supported_map?(pdu.unsettled, local_role, mode)
 
         nil ->
           is_nil(pdu.unsettled) and supported_source?(source) and supported_target?(target)
       end
 
-    snd_ok and rcv == 0 and not truth?(pdu.incomplete_unsettled) and
+    snd_ok and rcv == receiver_mode_value(mode) and not truth?(pdu.incomplete_unsettled) and
       termini_ok and no_symbols?(pdu.desired_capabilities)
   end
 
@@ -1506,9 +1563,13 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
       if consumed < @half do
         token = if truth?(pdu.drain), do: {state.incarnation, state.next_token}
 
+        credit = max(0, number(pdu.link_credit) - consumed)
+        fresh = consumed == 0 and credit > link.credit
+
         link = %{
           link
-          | credit: max(0, number(pdu.link_credit) - consumed),
+          | credit: credit,
+            last_settlement_tag: if(fresh, do: nil, else: link.last_settlement_tag),
             peer_delivery_count: count,
             drain: truth?(pdu.drain),
             drain_token: token
@@ -1609,13 +1670,22 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
                                                                          {state, effects} ->
       if uint?(id) and Serial.member?(id, first, last) do
         entry = Map.fetch!(state.outgoing_by_id, id)
+        link = Map.fetch!(state.links_by_identity, entry.link)
+        second = link.receiver_settle_mode == :second
+        awaiting_write = terminal?(entry.outcome)
 
         cond do
           not entry.emitted ->
             {:halt, append_result(close(state, :invalid_disposition, true), effects)}
 
-          terminal?(pdu.state) and
-              not outcome_allowed?(Map.fetch!(state.links_by_identity, entry.link), pdu.state) ->
+          second and (truth?(pdu.settled) or (not entry.complete and terminal?(pdu.state))) ->
+            {:halt, append_result(close(state, :invalid_disposition, true), effects)}
+
+          is_struct(entry.resume_position, Outcome.Accepted) and
+              pdu.state not in [nil, entry.resume_position] ->
+            {:halt, append_result(close(state, :invalid_disposition, true), effects)}
+
+          terminal?(pdu.state) and not outcome_allowed?(link, pdu.state) ->
             {:halt, append_result(close(state, :invalid_disposition, true), effects)}
 
           terminal?(entry.outcome) and not is_nil(pdu.state) and pdu.state != entry.outcome ->
@@ -1627,6 +1697,24 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
             state = %{state | outgoing_by_id: Map.put(state.outgoing_by_id, id, entry)}
 
             cond do
+              second and awaiting_write ->
+                {:cont, {state, effects}}
+
+              second and terminal?(outcome) ->
+                # The sender's final Disposition is part of this send. Keep
+                # the delivery and operation live through its write receipt.
+                settlement = %Disposition{
+                  role: Value.boolean(false),
+                  first: Value.uint(id),
+                  settled: Value.boolean(true),
+                  state: outcome
+                }
+
+                case control(state, settlement, {:sender_settle, id, entry.op}) do
+                  {:ok, state} -> {:cont, {state, effects}}
+                  {:error, reason} -> {:halt, append_result(close(state, reason, true), effects)}
+                end
+
               entry.settled and entry.complete ->
                 {state, more} = complete_outgoing(state, id, entry)
                 {:cont, {state, effects ++ more}}
@@ -1647,8 +1735,7 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
     Enum.reduce_while(Map.to_list(state.incoming_by_id), {state, []}, fn {id, entry},
                                                                          {state, effects} ->
       if Serial.member?(id, first, last) do
-        if terminal?(entry.peer_state) and not is_nil(pdu.state) and
-             pdu.state != entry.peer_state do
+        if not valid_sender_disposition?(state, entry, pdu) do
           {:halt, append_result(close(state, :invalid_disposition, true), effects)}
         else
           # Peer settlement only ends the peer's tracking. The host still owns
@@ -1675,6 +1762,21 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
         {:cont, {state, effects}}
       end
     end)
+  end
+
+  defp valid_sender_disposition?(state, entry, pdu) do
+    if state.links_by_identity[entry.link].receiver_settle_mode == :second do
+      # A sender cannot acknowledge a queued or not-yet-decided outcome.
+      # A peer reply may race our local write receipt after emission.
+      with {op, outcome} <- entry.settlement,
+           %{emitted: true} <- Map.get(state.operations, op) do
+        truth?(pdu.settled) and pdu.state in [nil, outcome]
+      else
+        _ -> false
+      end
+    else
+      not terminal?(entry.peer_state) or pdu.state in [nil, entry.peer_state]
+    end
   end
 
   defp cancel_settlement(state, id, op) do
@@ -1768,11 +1870,11 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
       not delivery_slot?(link) or not expected_resume?(link, pdu) ->
         refuse_link(state, link, :unsupported_transfer)
 
-      unsupported_transfer?(%{pdu | state: nil}) and not truth?(pdu.aborted) ->
+      unsupported_transfer?(link, %{pdu | state: nil}) ->
         refuse_link(state, link, :unsupported_transfer)
 
       true ->
-        case incoming_prefix(link, pdu) do
+        case incoming_prefix(link, pdu, payload) do
           {:ok, prefix} ->
             start_fragment(state, link, %{pdu | state: nil}, payload, ctx, id, prefix)
 
@@ -1788,6 +1890,9 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
     cond do
       not compatible_continuation?(pdu, partial) ->
         close(state, :invalid_transfer, true)
+
+      unsupported_transfer?(link, pdu) ->
+        refuse_link(state, link, :unsupported_transfer)
 
       truth?(pdu.aborted) ->
         identity = Link.identity(link)
@@ -1807,7 +1912,7 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
 
         {remove_incoming(state, partial.id), events}
 
-      unsupported_transfer?(pdu) or (truth?(pdu.resume) and not partial.resumed) ->
+      truth?(pdu.resume) and not partial.resumed ->
         refuse_link(state, link, :unsupported_transfer)
 
       partial.fragments >= state.options.max_fragments ->
@@ -1837,7 +1942,7 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
         if truth?(pdu.more) do
           events =
             if partial.fragments == 1 and resumable?(link),
-              do: partial_events(Link.identity(link), partial),
+              do: partial_events(link, partial),
               else: []
 
           {put_link!(state, %{link | partial: partial}), events}
@@ -1867,6 +1972,21 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
               {state, [{:delivery, Link.identity(link), entry.token, raw, metadata}]}
           end
         end
+    end
+  end
+
+  defp incoming_prefix(link, pdu, payload) do
+    case link.resume_positions[pdu.delivery_tag] do
+      %Outcome.Accepted{} = accepted ->
+        # Terminal recovery can only re-establish the delivery-id for
+        # settlement. Never let a body or a continuation reach routing.
+        if truth?(pdu.resume) and pdu.state in [nil, accepted] and
+             payload == <<>> and not truth?(pdu.more),
+           do: {:ok, <<>>},
+           else: :error
+
+      _ ->
+        incoming_prefix(link, pdu)
     end
   end
 
@@ -1926,6 +2046,7 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
         tag_to_delivery: Map.put(link.tag_to_delivery, pdu.delivery_tag, id),
         partial: partial,
         resume_tags: List.delete(link.resume_tags, pdu.delivery_tag),
+        resume_positions: Map.delete(link.resume_positions, pdu.delivery_tag),
         resume_prefix:
           case link.resume_prefix do
             {tag, _} when tag == pdu.delivery_tag -> nil
@@ -1947,20 +2068,25 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
     receive_fragment(arm_timer(state, {:partial, id}), link, pdu, payload, ctx)
   end
 
-  # Snapshot at most one 64 KiB prefix, once per delivery. The durable
-  # checkpoint records just the tag. Process loss reverts to byte zero.
-  defp partial_events(identity, partial) do
-    started = [{:link_event, {:partial_started, identity, partial.tag}}]
+  # Snapshot at most one 64 KiB prefix, once per delivery. Durable
+  # publishers must checkpoint the tag and optional prefix together.
+  defp partial_events(link, partial) do
+    identity = Link.identity(link)
 
-    if partial.bytes in 1..65_536 do
-      prefix = partial.parts |> Enum.reverse() |> IO.iodata_to_binary()
-
-      case MessageCodec.received_position(prefix) do
-        {:ok, _} -> started ++ [{:link_event, {:partial_prefix, identity, partial.tag, prefix}}]
-        :error -> started
+    prefix =
+      if partial.bytes in 1..65_536 do
+        bytes = partial.parts |> Enum.reverse() |> IO.iodata_to_binary()
+        if match?({:ok, _}, MessageCodec.received_position(bytes)), do: bytes
       end
+
+    if link.receiver_settle_mode == :second do
+      [{:link_event, {:partial_checkpoint, identity, partial.tag, prefix}}]
     else
-      started
+      started = {:link_event, {:partial_started, identity, partial.tag}}
+
+      if prefix,
+        do: [started, {:link_event, {:partial_prefix, identity, partial.tag, prefix}}],
+        else: [started]
     end
   end
 
@@ -1975,12 +2101,18 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
   defp expected_resume?(link, pdu),
     do: truth?(pdu.resume) and pdu.delivery_tag in link.resume_tags
 
-  defp unsupported_transfer?(pdu),
-    do:
-      truth?(pdu.settled) or
+  defp unsupported_transfer?(link, pdu) do
+    invalid_mode =
+      pdu.rcv_settle_mode not in [nil, receiver_mode_value(link.receiver_settle_mode)]
+
+    if truth?(pdu.aborted) do
+      link.receiver_settle_mode == :second and invalid_mode
+    else
+      invalid_mode or truth?(pdu.settled) or
         (not is_nil(pdu.message_format) and number(pdu.message_format) != 0) or
-        (not is_nil(pdu.rcv_settle_mode) and number(pdu.rcv_settle_mode) != 0) or
         not is_nil(pdu.state)
+    end
+  end
 
   # Error markers remain Session-owned Link data until peer Detach (or the
   # bounded Link timeout/Session/Connection teardown). They retain only uint
@@ -2256,7 +2388,18 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
             {queue_flow(state, :session), []}
 
           {:settle, id, op, outcome} ->
-            complete(remove_incoming(state, id), op, {:ok, outcome})
+            with %{settlement: {^op, ^outcome}, link: identity} <- state.incoming_by_id[id],
+                 %Link{receiver_settle_mode: :first} <- state.links_by_identity[identity] do
+              complete(remove_incoming(state, id), op, {:ok, outcome})
+            else
+              _ -> {state, []}
+            end
+
+          {:sender_settle, id, op} ->
+            case state.outgoing_by_id[id] do
+              %{op: ^op} = entry -> complete_outgoing(state, id, entry)
+              _ -> {state, []}
+            end
 
           _ ->
             {state, []}
@@ -2477,6 +2620,15 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
     do: update_link(state, identity, &%{&1 | phase: :refused})
 
   defp emitted_control(state, {:settle, _id, op, _outcome}), do: mark_emitted(state, op)
+
+  # The local write can succeed while the broker still holds the previous
+  # receipt. Block reuse before the host checkpoints a new digest. A fresh
+  # grant from a one-slot Target may arrive before our local write receipt.
+  defp emitted_control(state, {:sender_settle, id, _op}) do
+    entry = Map.fetch!(state.outgoing_by_id, id)
+    tag = Value.binary(:binary.copy(entry.tag.value))
+    update_link(state, entry.link, &%{&1 | last_settlement_tag: tag})
+  end
 
   defp emitted_control(state, {:flow, _}),
     do: %{state | incoming_window: state.options.incoming_window}
@@ -2851,6 +3003,7 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
   defp action_op({:attach, _, op}), do: op
   defp action_op({:detach, _, op}), do: op
   defp action_op({:settle, _, op, _}), do: op
+  defp action_op({:sender_settle, _, op}), do: op
   defp action_op(_), do: nil
 
   defp filter_queue(queue, fun),

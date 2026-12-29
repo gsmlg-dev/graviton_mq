@@ -74,6 +74,8 @@ defmodule GravitonMQ.Storage.WAL do
   @max_counter 18_446_744_073_709_551_615
   @max_requests 64
   @max_records 1024
+  @compact_write_records 64
+  @compact_write_bytes 256 * 1024
   @options [
     :path,
     :stream_id,
@@ -272,7 +274,7 @@ defmodule GravitonMQ.Storage.WAL do
   end
 
   defp append_batch(items, size, count, state) do
-    observe(state, :append, size, count, 1, fn -> write_batch(items, state, :append_write) end)
+    observe(state, :append, size, count, 1, fn -> write_batch(items, state) end)
   end
 
   defp enqueue(state, from, size, count, wait) do
@@ -711,19 +713,19 @@ defmodule GravitonMQ.Storage.WAL do
     end
   end
 
-  defp write_batch([], state, _stage), do: {:ok, state}
+  defp write_batch([], state), do: {:ok, state}
 
-  defp write_batch([item | rest], state, stage) do
+  defp write_batch([item | rest], state) do
     frame = Codec.frame(item, state.mode, state.position + 1)
 
-    with :ok <- write(state, stage, state.offset, frame) do
+    with :ok <- write(state, :append_write, state.offset, frame) do
       state = %{
         state
         | position: state.position + 1,
           offset: state.offset + IO.iodata_length(frame)
       }
 
-      write_batch(rest, state, stage)
+      write_batch(rest, state)
     end
   end
 
@@ -757,6 +759,37 @@ defmodule GravitonMQ.Storage.WAL do
 
   defp measure_base(_, _, _, _), do: {:error, :batch_limit}
 
+  # A base can be much larger than an append batch. Gather small frames as
+  # iodata and write a large frame alone before encoding the next record.
+  # Positions advance only after a successful write to the new generation.
+  defp write_base([], state, [], 0, 0), do: {:ok, state}
+
+  defp write_base(items, state, frames, count, bytes)
+       when items == [] or count == @compact_write_records or bytes >= @compact_write_bytes do
+    with {:ok, state} <- flush_base(state, frames, count, bytes) do
+      write_base(items, state, [], 0, 0)
+    end
+  end
+
+  defp write_base([item | rest], state, frames, count, bytes) do
+    frame = Codec.frame(item, state.mode, state.position + count + 1)
+    size = IO.iodata_length(frame)
+
+    if count > 0 and bytes + size > @compact_write_bytes do
+      with {:ok, state} <- flush_base(state, frames, count, bytes) do
+        write_base(rest, state, [frame], 1, size)
+      end
+    else
+      write_base(rest, state, [frame | frames], count + 1, bytes + size)
+    end
+  end
+
+  defp flush_base(state, frames, count, bytes) do
+    with :ok <- write(state, :compact_write, state.offset, Enum.reverse(frames)) do
+      {:ok, %{state | position: state.position + count, offset: state.offset + bytes}}
+    end
+  end
+
   # Single commit point: the checkpoint rename inside synchronize/1. Before it,
   # the old checkpoint names the intact old generation; after it, the new
   # checkpoint names a generation file that was already flushed with its
@@ -779,7 +812,7 @@ defmodule GravitonMQ.Storage.WAL do
 
       result =
         with :ok <- write(next, :compact_write, 0, header),
-             {:ok, next} <- write_batch(items, next, :compact_write),
+             {:ok, next} <- write_base(items, next, [], 0, 0),
              true <- next.offset == base_end || {:error, {:io, :compact_write, :size_mismatch}},
              :ok <- operation(next, :compact_sync, generation, fn -> :file.sync(fd) end),
              :ok <-

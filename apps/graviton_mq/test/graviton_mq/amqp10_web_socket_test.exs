@@ -95,32 +95,112 @@ defmodule GravitonMQ.AMQP10WebSocketTest do
     alias GravitonMQ.AMQP10.Outcome.Accepted
     alias GravitonMQ.AMQP10.Codec.Message
 
+    Code.require_file("../../../graviton_mq_runtime/test/support/tls.exs", __DIR__)
+    alias GravitonMQ.Runtime.Test.TLS
+
+    defmodule Anonymous do
+      @behaviour GravitonMQ.Runtime.AMQP10.Auth
+      @impl true
+      def authenticate(%{mechanism: :anonymous, peer: peer}, test: test) do
+        send(test, {:anonymous_peer, peer})
+        {:ok, :anonymous}
+      end
+    end
+
     test "HTTP upgrade, SASL and a multi-frame AMQP delivery over Gaoxy and HTTP.WebSocket" do
+      {instance, port} = listener([])
+      client = client(port, :ws, [])
+      exchange(client, :ws)
+      assert_ready(instance, 0)
+    end
+
+    @tag :capture_log
+    test "WSS rejects a wrong CA before SASL and settles a multi-frame delivery with the trusted CA" do
+      certs = TLS.certificates!()
+      {instance, port} = listener(transport: :tls, tls: Map.new(TLS.listener_options(certs)))
+      untrusted = client(port, :wss, cacertfile: certs.untrusted)
+
+      assert_receive {:graviton_mq, ^untrusted,
+                      {:disconnected, {:connect, :websocket_open_failed}}},
+                     5_000
+
+      refute_receive {:graviton_mq, ^untrusted, {:connected, _}}, 0
+      refute_receive {:anonymous_peer, _}, 0
+
+      client = client(port, :wss, cacertfile: certs.ca)
+      exchange(client, :wss)
+      assert_ready(instance, 0)
+    end
+
+    @tag :proton_interop
+    test "an independent TLS 1.3 peer negotiates only amqp and resumes a publication over WSS" do
+      certs = TLS.certificates!()
+      {instance, port} = listener(transport: :tls, tls: Map.new(TLS.listener_options(certs)))
+      script = Path.expand("../support/amqp10_wss_peer.py", __DIR__)
+
+      {output, status} =
+        System.cmd(
+          System.fetch_env!("GRAVITON_PROTON_PYTHON"),
+          [script, Integer.to_string(port), certs.ca],
+          stderr_to_stdout: true
+        )
+
+      assert status == 0, output
+      assert String.trim(output) == "PASS target offset=7 accepted=1"
+      assert_receive {:anonymous_peer, %{transport: :wss}}
+      refute_receive {:anonymous_peer, _}, 0
+      assert_ready(instance, 1)
+    end
+
+    defp listener(transport) do
       {:ok, _} = Application.ensure_all_started(:gaoxy_http)
       {:ok, _} = Application.ensure_all_started(:http_web_socket)
-      instance = broker()
 
-      gaoxy =
-        start_supervised!(
-          {Gaoxy.HTTP, id: :amqp_ws, plug: {WS, [instance: instance]}, ip: @loopback, port: 0}
+      instance =
+        broker(
+          auth: {Anonymous, [test: self()]},
+          sasl_mechanisms: ["ANONYMOUS"],
+          max_recoverable_links: 1
         )
 
+      options = [id: :amqp_ws, plug: {WS, [instance: instance]}, ip: @loopback, port: 0]
+      gaoxy = start_supervised!({Gaoxy.HTTP, options ++ transport})
       %{local: {:ok, {_, port}}} = apply(Gaoxy, :info, [gaoxy, :amqp_ws])
+      {instance, port}
+    end
 
-      client =
-        start_supervised!(
-          {Client,
-           host: @loopback,
-           port: port,
-           transport: :ws,
-           connect_timeout: 3_000,
-           send_timeout: 3_000,
-           container_id: "ws-client",
-           sasl: :anonymous,
-           max_frame_size: 512}
-        )
+    defp assert_ready(instance, count) do
+      assert {:ok, %{queues: %{"orders" => %{messages: ^count, ready: ^count, inflight: 0}}}} =
+               GravitonMQ.amqp10_status(instance)
+    end
 
+    defp client(port, transport, tls_options) do
+      start_supervised!(
+        {Client,
+         host: "localhost",
+         port: port,
+         transport: transport,
+         tls_options: tls_options,
+         connect_timeout: 3_000,
+         send_timeout: 3_000,
+         container_id: "ws-client",
+         sasl: :anonymous,
+         max_frame_size: 512},
+        id: make_ref()
+      )
+    end
+
+    defp exchange(client, transport) do
       assert_receive {:graviton_mq, ^client, {:connected, _}}, 5_000
+
+      assert_receive {:anonymous_peer,
+                      %{
+                        ip: @loopback,
+                        transport: ^transport,
+                        certificate: nil,
+                        certificate_verified: false
+                      }}
+
       assert {:ok, 0} = await_result(Client.open_session(client, 0))
       opts = [address: Value.string("orders")]
       assert {:ok, sender} = await_result(Client.attach(client, 0, "publish", :sender, opts))
@@ -130,6 +210,7 @@ defmodule GravitonMQ.AMQP10WebSocketTest do
       assert {:ok, %Accepted{}} = await_result(Client.send_message(client, 0, sender, raw))
       assert_receive {:graviton_mq, ^client, {:delivery, ref, 0, ^reader, ^raw, _}}, 3_000
       assert {:ok, _} = await_result(Client.settle(client, ref, %Accepted{}))
+      assert {:ok, :closed} = await_result(Client.close(client))
     end
 
     defp await_result({:ok, ref}) do

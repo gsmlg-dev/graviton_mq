@@ -18,6 +18,12 @@ successful identifier-only UNSUBACK to one success for its single filter.
 Level 4 checkpoints include a `:wire_version` marker. Existing unmarked
 checkpoints remain level 5. Restoring with a different version fails.
 
+The client checks `:max_packet_size` against the configured wire format on
+send, receive and replay. A level 4 QoS 1 PUBLISH with a one-byte topic and
+122 payload bytes has Remaining Length 127 and occupies 129 bytes in total.
+It fits a 129-byte limit. One more payload byte expands the Remaining Length
+field to two bytes and makes the packet 131 bytes long.
+
 ## Installation and host supervision
 
 The client package uses the pure AMQP/MQTT libraries, core, network

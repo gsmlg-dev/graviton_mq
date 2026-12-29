@@ -310,6 +310,19 @@ defmodule GravitonMQBench.Run do
             do: Stats.rate(consumed.unique_in_window, window.measure_ms),
             else: Stats.rate(measured, window.measure_ms)
 
+        drain_us = max(0, Map.get(consumed, :drained_at, now_us()) - window_end)
+
+        details =
+          if collector do
+            Map.put(
+              details,
+              :drain,
+              Fairness.drain(consumed.drain_rows, Map.values(published), drain_us)
+            )
+          else
+            details
+          end
+
         {:ok,
          Map.merge(details, %{
            throughput: throughput,
@@ -318,7 +331,7 @@ defmodule GravitonMQBench.Run do
            delivered_rate: Stats.rate(consumed.unique_in_window, window.measure_ms),
            subscriber_completion_rate: Stats.rate(consumed.completed, window.measure_ms),
            outstanding_at_window_end: expected - consumed.unique_before_end,
-           drain_us: max(0, Map.get(consumed, :drained_at, now_us()) - window_end),
+           drain_us: drain_us,
            consume_rate: Stats.rate(consumed.in_window, window.measure_ms),
            published: expected
          })}
@@ -361,7 +374,8 @@ defmodule GravitonMQBench.Run do
         unique_in_window: arrivals,
         completed: Enum.sum_by(rows, & &1.completed),
         unique_before_end: Enum.sum_by(rows, & &1.unique_before_end),
-        drained_at: drained_at
+        drained_at: drained_at,
+        drain_rows: rows
       }
 
       details = Fairness.summary(rows, published, opts.measure_ms)
@@ -602,6 +616,7 @@ defmodule GravitonMQBench.Run do
           count: 0,
           measured: 0,
           offered: 0,
+          accept_tail_us: 0,
           samples: if(histogram?, do: %{}, else: [])
         }
 
@@ -609,7 +624,8 @@ defmodule GravitonMQBench.Run do
 
         send(
           parent,
-          {:published, self(), Map.take(result, [:index, :count, :offered, :measured, :samples])}
+          {:published, self(),
+           Map.take(result, [:index, :count, :offered, :measured, :samples, :accept_tail_us])}
         )
     after
       @connect_all_ms + @ready_ms -> raise("publisher start gate timeout")
@@ -632,6 +648,7 @@ defmodule GravitonMQBench.Run do
       publish_loop(%{
         state
         | count: sequence,
+          accept_tail_us: max(0, finished - state.window_end),
           offered: state.offered + if(offered?, do: 1, else: 0),
           measured: state.measured + if(measured?, do: 1, else: 0),
           samples:
@@ -766,6 +783,7 @@ defmodule GravitonMQBench.Run do
           index: index,
           slow_ms: delay,
           total: 0,
+          arrival_tail_us: 0,
           max_gap: 0,
           last: window_start,
           in_window: 0,

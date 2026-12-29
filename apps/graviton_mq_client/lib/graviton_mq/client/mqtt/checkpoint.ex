@@ -1,9 +1,8 @@
 defmodule GravitonMQ.Client.MQTT.Checkpoint do
   @moduledoc false
   alias GravitonMQ.MQTT.Client, as: Machine
-  alias GravitonMQ.MQTT.Codec.Packet
   alias GravitonMQ.MQTT.Packet.{Publish, Subscribe, Unsubscribe}
-  alias GravitonMQ.MQTT.Topic
+  alias GravitonMQ.MQTT.{Legacy, Topic}
 
   @fields [
     :outbound,
@@ -239,7 +238,7 @@ defmodule GravitonMQ.Client.MQTT.Checkpoint do
 
   defp valid_packet?(packet, fresh) do
     exact?(packet, Map.keys(packet.__struct__.__struct__())) and
-      match?({:ok, _}, Packet.encode(packet, fresh.limits))
+      match?({:ok, _}, Legacy.encode_client(packet, fresh.wire_version, fresh.limits))
   end
 
   defp unique_packet_ids?(outbound) do

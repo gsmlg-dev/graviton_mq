@@ -582,9 +582,107 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
       assert [] == drain_frames(socket)
     end
 
+    test "a durable Accepted tag requires explicit digest-verified settlement without a payload" do
+      {listener, client, socket, link} = resumable_sender!(true)
+      tag = Value.binary("accepted")
+      :ok = :gen_tcp.send(socket, grant(1))
+      assert {:ok, old} = Client.send_message(client, 1, link, "original", delivery_tag: tag)
+      assert {%Transfer{}, "original"} = recv_transfer!(socket)
+
+      socket = restore_session!(listener, client, socket, "peer")
+      assert_receive {:graviton_mq, ^client, {:operation, ^old, {:unknown, _}}}, 1_000
+      assert %Attach{} = request = recv_pdu!(socket)
+      assert request.unsettled == unsettled([tag])
+
+      {:ok, accepted} =
+        GravitonMQ.AMQP10.Codec.DeliveryState.encode_value(
+          %Accepted{},
+          :performative_encode,
+          :invalid_value
+        )
+
+      reply = sender_reply(%{request | unsettled: Value.map([{tag, accepted}])})
+      :ok = :gen_tcp.send(socket, [reply, grant(1)])
+
+      assert_receive {:graviton_mq, ^client,
+                      {:sender_recovery, 1, ^link, %{resumable: [^tag], unknown: []}}},
+                     1_000
+
+      assert {:error, :resume_not_admitted} =
+               Client.resume_message(client, 1, link, tag, "changed")
+
+      assert [] == drain_frames(socket)
+      assert {:ok, op} = Client.resume_message(client, 1, link, tag, "original")
+
+      assert {%Transfer{
+                delivery_tag: ^tag,
+                delivery_id: id,
+                state: %Accepted{},
+                resume: %Value{value: true}
+              }, <<>>} = recv_transfer!(socket)
+
+      refute_received {:graviton_mq, ^client, {:operation, ^op, _}}
+      confirm_sender!(socket, id)
+      assert_receive {:graviton_mq, ^client, {:operation, ^op, {:ok, %Accepted{}}}}, 1_000
+      refute_received {:graviton_mq, ^client, {:operation, ^old, _}}
+      restore_sender!(listener, client, socket, [], [])
+    end
+
+    @tag :tmp_dir
+    test "a reused tag cannot persist a different digest before the next grant", %{tmp_dir: dir} do
+      {listener, client, socket, link} = resumable_sender!(true, persistence: [directory: dir])
+      tag = Value.binary("recent")
+      :ok = :gen_tcp.send(socket, grant(1))
+      assert {:ok, op} = Client.send_message(client, 1, link, "original", delivery_tag: tag)
+      assert {%Transfer{delivery_id: id}, "original"} = recv_transfer!(socket)
+      confirm_sender!(socket, id)
+      assert_receive {:graviton_mq, ^client, {:operation, ^op, {:ok, %Accepted{}}}}, 5_000
+      path = Path.join(dir, "checkpoint")
+      checkpoint = File.read!(path)
+
+      assert {:error, :send_not_admitted} =
+               Client.send_message(client, 1, link, "other",
+                 delivery_tag: tag,
+                 recovery_id: "other-id"
+               )
+
+      assert File.read!(path) == checkpoint
+      kill!(client)
+      second = restart_client!(listener, dir)
+      restore_sender!(listener, second, socket, [], [])
+      refute_received {:graviton_mq, ^second, {:recovered_publication, "other-id", _}}
+    end
+
+    test "a failed final write retains the durable tag and reports the known outcome" do
+      {listener, client, socket, link} = resumable_sender!(true)
+      tag = Value.binary("lost-confirmation")
+      :ok = :gen_tcp.send(socket, grant(1))
+      assert {:ok, op} = Client.send_message(client, 1, link, "body", delivery_tag: tag)
+      assert {%Transfer{delivery_id: id}, "body"} = recv_transfer!(socket)
+      assert %Flow{handle: nil} = recv_pdu!(socket)
+
+      # Half-close only the sender's outbound side. The outcome can still
+      # arrive over TCP but the final Disposition cannot be written.
+      :ok = :gen_tcp.shutdown(:sys.get_state(client).socket, :write)
+      :ok = :gen_tcp.send(socket, accept(id, false))
+
+      assert_receive {:graviton_mq, ^client,
+                      {:operation, ^op,
+                       {:error, {:outcome_known, %Accepted{}, {:write_failed, _}}}}},
+                     1_000
+
+      restore_sender!(listener, client, socket, [tag], [])
+
+      assert_receive {:graviton_mq, ^client,
+                      {:sender_recovery, 1, ^link, %{resumable: [], unknown: [^tag]}}},
+                     1_000
+    end
+
     test "the sender refuses a downgraded, moved, expired or incomplete Target" do
       for change <- [
             &put_in(&1.target.durable, Value.uint(0)),
+            &%{&1 | rcv_settle_mode: Value.ubyte(0)},
+            &%{&1 | rcv_settle_mode: nil},
             &put_in(&1.target.address, Value.string("other")),
             &put_in(&1.target.timeout, Value.uint(42)),
             &%{&1 | incomplete_unsettled: Value.boolean(true)},
@@ -640,7 +738,7 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
       assert {%Transfer{delivery_id: id, resume: %Value{value: true}}, ^raw} =
                recv_transfer!(socket)
 
-      :ok = :gen_tcp.send(socket, accept(id))
+      confirm_sender!(socket, id)
       assert_receive {:graviton_mq, ^second, {:operation, ^op, {:ok, %Accepted{}}}}, 5_000
       kill!(second)
       third = restart_client!(listener, dir)
@@ -714,6 +812,7 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
              local = recv_pdu!(socket)
 
     assert local.target.durable == Value.uint(if(durable, do: 2, else: 0))
+    assert local.rcv_settle_mode == Value.ubyte(if(durable, do: 1, else: 0))
     assert local.target.expiry_policy == Value.symbol("link-detach")
     :ok = :gen_tcp.send(socket, sender_reply(local))
     assert_receive {:graviton_mq, ^client, {:operation, ^op, {:ok, ^link}}}, 1_000
@@ -750,12 +849,29 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
         link_credit: Value.uint(credit)
       })
 
-  defp accept(id),
+  defp confirm_sender!(socket, id) do
+    :ok = :gen_tcp.send(socket, accept(id, false))
+
+    pdu =
+      case recv_pdu!(socket) do
+        %Flow{handle: nil} -> recv_pdu!(socket)
+        pdu -> pdu
+      end
+
+    assert %Disposition{
+             first: ^id,
+             role: %Value{value: false},
+             settled: %Value{value: true},
+             state: %Accepted{}
+           } = pdu
+  end
+
+  defp accept(id, settled \\ true),
     do:
       frame(%Disposition{
         role: Value.boolean(true),
         first: id,
-        settled: Value.boolean(true),
+        settled: Value.boolean(settled),
         state: %Accepted{}
       })
 

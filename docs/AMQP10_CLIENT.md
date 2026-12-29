@@ -55,10 +55,12 @@ to the calling process:
 
 `open_session`, `attach`, `detach`, `end_session`, and `close` wait for the
 corresponding peer handshake. `send_message/5` accepts authoritative encoded
-format-zero message bytes and completes with a terminal, peer-settled
-`Outcome.Accepted`, `Rejected`, `Released`, or `Modified`. `Received` progress
-and successful socket writes do not complete publication. No outcome proves
-consumer business processing or disk durability.
+format-zero message bytes and completes with a terminal `Outcome.Accepted`,
+`Rejected`, `Released`, or `Modified` after settlement. For a durable Target,
+the sender must also write its final Disposition successfully. `Received`
+progress and a successful Transfer write alone do not complete publication.
+No outcome proves consumer business processing. Disk durability depends
+on the broker storage profile and message durability.
 
 A never-emitted operation fails with `{:error, reason}`. A possibly emitted
 operation interrupted by timeout, transport loss, or endpoint closure returns
@@ -121,8 +123,10 @@ after Open. The credential, or its provider, stays in redacted owner state for
 the connection lifetime; an evaluated provider result does not outlive
 sasl-init. EXTERNAL, SCRAM and the TLS-upgrade header are not implemented.
 
-The current profile also uses format-zero messages, nontransactional unsettled sender/receiver-first settlement,
-static termini and no filters. Either role can request a recoverable peer terminus.
+The current profile uses format-zero messages, nontransactional unsettled
+senders, static termini and no filters. Either role can request a recoverable
+peer terminus. Durable Targets use receiver-settle-mode second. Other Links
+use receiver-first settlement.
 Unsupported negotiation is rejected explicitly. Reconnect is opt-in (below).
 On the original Session, only quiescent Links support suspend and reattach.
 [Receiver Link recovery](#receiver-link-recovery) and
@@ -267,7 +271,7 @@ references are invalid. No implicit retry occurs for interrupted publications.
 Inspect each `{:restored, ...}` result. An expired or unavailable Source,
 revoked permission or changed principal can require a new declaration.
 The broker's durable lease alone cannot restore a dead client process.
-Incomplete unsettled maps and terminal delivery states in maps are unsupported.
+Receiver Links reject incomplete maps and terminal delivery states in maps.
 
 For a partially received Transfer the live client can retain one first
 fragment per receiver, up to 64 KiB. The next Attach can request a suffix
@@ -282,15 +286,32 @@ from zero. Only complete messages reach the observer.
 
 Use a stable container identity and set `resume_timeout: 30` on a sender
 to request a recoverable Target with `link-detach` expiry. The timeout range
-is 1–300 seconds. The GravitonMQ broker supports volatile Target recovery
-for interrupted transfers. A persistent local checkpoint does not make the
-peer's Target durable. Request `durable_terminus: true` only from a peer
-that supports `durable=2`. A mismatched address, timeout, expiry or durability
-fails the Link. Ordinary senders retain their previous behavior.
+is 1–300 seconds. Volatile Targets recover interrupted transfers. Add
+`durable_terminus: true` to negotiate `durable=2` and receiver-settle-mode
+`second` together. A changed address, timeout, expiry, durability or
+settlement mode fails the Link. A persistent client checkpoint is independent
+of broker storage.
+
+A GravitonMQ durable Target requires the broker's `:local_durable` profile
+and grants credit for **one outstanding publication per Link**. This can
+be a partial transfer or an accepted delivery awaiting sender settlement.
+The broker sends an unsettled outcome. The client replies with a settled
+sender Disposition and waits for its write receipt before reporting success.
+On write failure, the operation reports
+`{:error, {:outcome_known, outcome, reason}}`. The client retains the tag
+and digest for reconciliation.
+A successful write does not prove that the peer received the frame.
+An old receipt can still exist on the broker if the connection fails here.
+Before saving a new digest the client blocks immediate reuse of the last
+settled tag on a durable sender until fresh Link credit arrives or another
+delivery settles. This guard covers the broker's one-slot Link. The
+application owns tag uniqueness across processes and peers.
 
 1. On each `send_message/5` supply `delivery_tag: Value.binary(bytes)` with
-   at most 32 bytes. Choose a distinct tag per unsettled publication. Retain
-   the original complete encoded message in your application. The client
+   at most 32 bytes. Choose a **fresh tag for every logical publication**
+   and keep it unique across reconnects and process restarts for as long
+   as recovery is possible, even after local success. Retain the original
+   complete encoded message in your application. The client
    records the tag and a SHA-256 digest before transmission. It never saves
    the publication body to disk. A publication interrupted after emission
    can still finish with an unknown result.
@@ -303,11 +324,15 @@ fails the Link. Ordinary senders retain their previous behavior.
 3. For each shared tag call
    `resume_message(client, sid, link, tag, original_encoded_message, options)`.
    The options default to `[]`. The client verifies the full digest, then
-   honors the receiver's position, fresh credit, session window and new
-   delivery ID. Supplying only a suffix, a different message or a tag outside
-   the agreed set fails admission. Use fresh delivery tags for new traffic
-   after all required resumes have started. If the original bytes are
-   unavailable, detach and reconcile the outcome at the application level.
+   waits for fresh credit and session window. It uses a new delivery ID.
+   A null state restarts at byte zero. A `Received` position sends the suffix.
+   For a shared `Accepted` state on a durable Target the resumed Transfer
+   carries **no message bytes**. The broker repeats its unsettled `Accepted`
+   without enqueuing the message again. Supplying only a suffix, a different
+   message or a tag outside the agreed set fails admission. Use fresh
+   delivery tags for new traffic after all required resumes have started.
+   If the original bytes are unavailable, detach and reconcile the outcome
+   at the application level.
 4. Wait for the new operation's own result. There is no automatic resend or
    second completion of the old operation. For persistent publication
    reports, choose a separate `recovery_id` for each attempt. Only send an

@@ -86,6 +86,7 @@ defmodule GravitonMQBench.Fairness do
     %{
       state
       | total: state.total + 1,
+        arrival_tail_us: max(0, at - state.window_end),
         in_window: state.in_window + if(sampled, do: 1, else: 0),
         unique_before_end: state.unique_before_end + if(at < state.window_end, do: 1, else: 0),
         e2e: if(timed, do: Histogram.add(state.e2e, at - sent), else: state.e2e),
@@ -99,11 +100,26 @@ defmodule GravitonMQBench.Fairness do
       index: state.index,
       slow_ms: state.slow_ms,
       total: state.total,
+      arrival_tail_us: state.arrival_tail_us,
       in_window: state.in_window,
       unique_before_end: state.unique_before_end,
       completed: state.completed,
       e2e: state.e2e,
       max_gap_us: max(state.max_gap, state.window_end - state.last)
+    }
+  end
+
+  # Publisher outcomes and receiver arrivals overlap. Only the time after
+  # both observations can be attributed to the final settle and status wait.
+  def drain(rows, publishers, elapsed) do
+    accept = Enum.max(Enum.map(publishers, & &1.accept_tail_us))
+    arrival = Enum.max(Enum.map(rows, & &1.arrival_tail_us))
+
+    %{
+      last_accept_us: accept,
+      last_arrival_us: arrival,
+      arrival_after_accept_us: max(0, arrival - accept),
+      settle_and_poll_us: max(0, elapsed - max(accept, arrival))
     }
   end
 

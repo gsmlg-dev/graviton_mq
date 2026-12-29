@@ -5,6 +5,7 @@ defmodule GravitonMQ.Storage.WALCompactionTest do
   alias GravitonMQ.Core.{CommitRef, NodeId}
   alias GravitonMQ.Queue.{Event, EventId}
   alias GravitonMQ.Storage.WAL
+  alias GravitonMQ.Storage.WAL.Codec
 
   @stream "opaque/compact"
 
@@ -71,6 +72,72 @@ defmodule GravitonMQ.Storage.WALCompactionTest do
     assert {:ok, wal} = open(path)
     assert {:ok, %CommitRef{position: 9}} = WAL.durable_through(wal)
     assert {:ok, [{9, "base-3"}]} = positioned(wal)
+    assert :ok = WAL.close(wal)
+  end
+
+  test "a compacted generation groups up to 64 frames per write with identical bytes", %{
+    path: path
+  } do
+    assert {:ok, wal} = trace_writes(path)
+    items = for n <- 1..130, do: {"snap", <<n::32>>}
+    frames = for n <- 1..130, into: "", do: legacy_frame(n, "snap", <<n::32>>)
+    size = byte_size(frames) |> div(130)
+    header_size = Codec.compacted_header_size(@stream)
+    base_end = header_size + byte_size(frames)
+    header = Codec.header(@stream, :opaque, 1, 0, base_end)
+
+    assert {:ok, %CommitRef{position: 130} = ref} = WAL.compact_records(wal, items)
+    assert_writes([header_size, size * 64, size * 64, size * 2])
+    assert :ok = WAL.close(wal)
+    assert File.read!(Path.join(path, "events.1.wal")) == header <> frames
+
+    assert {:ok, wal} = open(path)
+    assert {:ok, ^ref} = WAL.durable_through(wal)
+    assert {:ok, records} = positioned(wal)
+    assert records == for(n <- 1..130, do: {n, <<n::32>>})
+    assert :ok = WAL.close(wal)
+  end
+
+  test "a compact write stops at 256 KiB and a larger frame is written alone", %{path: path} do
+    assert {:ok, wal} = trace_writes(path)
+    limit = 256 * 1024
+    half = div(limit, 2)
+    overhead = byte_size(legacy_frame(1, "snap", ""))
+    sizes = [half, half, half, half + 1, limit + 1, 100]
+    items = for size <- sizes, do: {"snap", :binary.copy("x", size - overhead)}
+
+    assert {:ok, %CommitRef{position: 6}} = WAL.compact_records(wal, items)
+    assert_writes([Codec.compacted_header_size(@stream), limit, half, half + 1, limit + 1, 100])
+    assert :ok = WAL.close(wal)
+    assert {:ok, wal} = open(path)
+    assert {:ok, records} = positioned(wal)
+    assert Enum.map(records, &elem(&1, 1)) == Enum.map(items, &elem(&1, 1))
+    assert :ok = WAL.close(wal)
+  end
+
+  test "a partial second compact batch poisons the writer and leaves the old log intact", %{
+    path: path
+  } do
+    second = Codec.compacted_header_size(@stream) + 64 * byte_size(legacy_frame(2, "snap", "new"))
+
+    fault = fn
+      :compact_write, %{offset: ^second} -> {:partial, 1}
+      _, _ -> :ok
+    end
+
+    assert {:ok, wal} = open(path, fault_injector: fault)
+    assert {:ok, ref} = WAL.commit_records(wal, [{"snap", "old"}])
+    items = List.duplicate({"snap", "new"}, 130)
+
+    assert {:error, {:io, :compact_write, :partial_write} = failure} =
+             WAL.compact_records(wal, items)
+
+    assert {:error, {:poisoned, ^failure}} = WAL.durable_through(wal)
+    assert :ok = WAL.close(wal)
+    assert {:ok, wal} = open(path)
+    assert {:ok, ^ref} = WAL.durable_through(wal)
+    assert {:ok, [{1, "old"}]} = positioned(wal)
+    assert log_files(path) == ["events.wal"]
     assert :ok = WAL.close(wal)
   end
 
@@ -279,6 +346,30 @@ defmodule GravitonMQ.Storage.WALCompactionTest do
     end
 
     result
+  end
+
+  defp trace_writes(path) do
+    test = self()
+
+    fault = fn
+      :compact_write, detail ->
+        send(test, {:compact_write, detail})
+        :ok
+
+      _, _ ->
+        :ok
+    end
+
+    open(path, fault_injector: fault)
+  end
+
+  defp assert_writes(sizes) do
+    Enum.reduce(sizes, 0, fn size, offset ->
+      assert_receive {:compact_write, %{offset: ^offset, bytes: ^size}}, 0
+      offset + size
+    end)
+
+    refute_receive {:compact_write, _}, 0
   end
 
   defp positioned(wal),

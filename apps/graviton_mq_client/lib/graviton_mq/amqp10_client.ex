@@ -16,7 +16,8 @@ defmodule GravitonMQ.AMQP10Client do
   | {:unknown, code}}`, `:sasl_not_offered`, `:sasl_mechanism_not_offered`,
   `:sasl_protocol_error`, `:sasl_timeout` or `:invalid_sasl_credentials`.
   The profile uses non-dynamic termini (volatile by default), format-zero
-  messages, unsettled senders and receiver-first settlement.
+  messages and unsettled senders. Durable Targets require receiver-settle-mode
+  second. All other Links use receiver-first settlement.
   TCP and verified TLS are available. With a host-provided HTTP.WebSocket
   driver, use `:ws` or `:wss` and `websocket_path` (default `"/amqp"`).
 
@@ -57,8 +58,8 @@ defmodule GravitonMQ.AMQP10Client do
   Commands return local admission `{:ok, reference}`. The caller then receives
   `{:graviton_mq, client, {:operation, reference, result}}`. Publication completes
   with a peer outcome, never merely a successful socket write. An interrupted
-  possible send reports `{:unknown, reason}`;
-  a known outcome followed by interrupted settlement retains that outcome.
+  possible send reports `{:unknown, reason}`. A known outcome followed by
+  interrupted settlement retains that outcome.
   No memory outcome promises disk durability or consumer business processing.
 
   The observer receives connection/session/link events and
@@ -105,7 +106,9 @@ defmodule GravitonMQ.AMQP10Client do
   `durable_terminus: true` to request `unsettled-state` durability from a
   supporting peer. A resumable Link allows up to 64 concurrent deliveries
   when both endpoints allow frames of at least 4 KiB, and 16 otherwise.
-  Session credit and byte limits also apply. It does not support `suspend/3`.
+  A GravitonMQ durable Target grants credit for one outstanding publication
+  per Link. Session credit and byte limits also apply. Resumable Links do
+  not support `suspend/3`.
   The complete recovery Attach must fit the peer frame limit.
 
   On reconnect the client sends a complete unsettled map to the original
@@ -139,8 +142,10 @@ defmodule GravitonMQ.AMQP10Client do
   @doc """
   Send authoritative, already encoded format-zero message bytes.
 
-  On a resumable sender supply a distinct `:delivery_tag` as an AMQP binary
-  up to 32 bytes. Use `resume_message/6` for a recovered publication.
+  On a resumable sender supply a fresh `:delivery_tag` for each logical
+  publication as an AMQP binary up to 32 bytes. Keep tags unique across
+  reconnects and restarts while recovery is possible, even after local
+  success. Use `resume_message/6` for a recovered publication.
   A persistent client accepts an optional `:recovery_id` of 1–64 bytes.
   It records the ID before transmission and the outcome class before reporting
   completion. After process restart the observer receives
@@ -157,8 +162,10 @@ defmodule GravitonMQ.AMQP10Client do
   `{:sender_recovery, session, link, %{resumable: tags, unknown: missing}}`.
   Supply one of the agreed AMQP binary tags and the original complete
   encoded bytes. The client checks the saved SHA-256 digest and honors the
-  peer's requested position, fresh credit and negotiated limits. A new
-  operation reports the peer outcome. The interrupted operation is final.
+  peer's requested position, fresh credit and negotiated limits. For a
+  shared `Accepted` state on a durable Target, the resumed Transfer carries
+  no message bytes. The new operation completes after the peer outcome
+  and the final sender Disposition write. The interrupted operation is final.
   Missing tags have an unknown outcome. A new send may duplicate them.
   """
   def resume_message(client, session, link, tag, encoded_message, options \\ []),

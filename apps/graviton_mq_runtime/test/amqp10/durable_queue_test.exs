@@ -1100,6 +1100,79 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     assert %{ready: 2, inflight: 0, consumers: 0} = Queue.status(queue)
   end
 
+  test "publisher ownership, tag omission and expiry cannot duplicate an accepted enqueue",
+       context do
+    alias GravitonMQ.Runtime.AMQP10.Terminus
+    config = config(context)
+    queue = open!(config)
+    id = Terminus.encode_target(%{id: <<1::256>>, principal: <<2::256>>, seconds: 60})
+    assert {:ok, g} = Queue.request(queue, {:register_terminus, id, self()})
+    assert {:error, :recovery_limit} = Queue.claim(queue, id, g, 1, 4096)
+
+    assert {:error, :stale_consumer} =
+             Queue.request(queue, {:publication, id, g + 1, {"tag", nil}})
+
+    assert :ok = Queue.request(queue, {:publication, id, g, {"tag", nil}})
+
+    assert {:error, :unresolved_publication} =
+             Queue.request(queue, {:publish, id, g, "other", command("wrong")})
+
+    table = :ets.new(:exchange, [:public, :set])
+
+    [pub, normal] =
+      burst(queue, table, [{:publish, id, g, "tag", command("payload")}, command("ordinary")])
+
+    assert {:known, {:ok, {:accepted_durable, ref}}} = response(table, pub)
+    assert {:known, {:ok, {:accepted_durable, ^ref}}} = response(table, normal)
+
+    assert {:error, :unresolved_publication} =
+             Queue.request(queue, {:publish, id, g, "tag", command("again")})
+
+    expiry = System.system_time(:millisecond) + 60_000
+    assert :ok = Queue.request(queue, {:park, id, g, expiry, []})
+    assert {:error, :inactive_publisher} = Queue.request(queue, {:publication, id, g, nil})
+    assert {:error, :expired} = Queue.request(queue, {:resume, id, g, ["tag"], 0})
+    assert {:ok, {:publisher, nil}} = Queue.request(queue, {:resume, id, g, ["other"], expiry})
+    assert :ok = Queue.request(queue, {:activate_target, id, g, expiry, false})
+    assert %{ready: 2, pending_publications: 0, consumers: 0, publishers: 1} = Queue.status(queue)
+    assert :ok = Queue.request(queue, {:publication, id, g, {"expired", nil}})
+    assert :ok = Queue.request(queue, {:park, id, g, 0, []})
+    :ok = GenServer.stop(queue)
+    assert %{ready: 2, pending_publications: 0, publishers: 0} = Queue.status(open!(config))
+  end
+
+  test "a prefix too large for the WAL falls back to tag-only recovery", context do
+    config = put_in(config(context).persistence.max_record_bytes, 2048)
+    queue = open!(config)
+
+    id =
+      GravitonMQ.Runtime.AMQP10.Terminus.encode_target(%{
+        id: <<3::256>>,
+        principal: <<2::256>>,
+        seconds: 60
+      })
+
+    assert {:ok, g} = Queue.request(queue, {:register_terminus, id, self()})
+    prefix = <<0, 83, 117, 176, 3000::32, 0::size(1500)-unit(8)>>
+    assert :ok = Queue.request(queue, {:publication, id, g, {"tag", prefix}})
+    expiry = System.system_time(:millisecond) + 60_000
+    assert :ok = Queue.request(queue, {:park, id, g, expiry, []})
+
+    assert {:ok, {:publisher, %{"tag" => "tag", "prefix" => nil, "digest" => nil}}} =
+             Queue.request(queue, {:resume, id, g, ["tag"], expiry})
+
+    # A crash between reading the unsettled map and sending Attach does
+    # not renew the parked deadline or admit work.
+    assert {:error, :inactive_publisher} = Queue.request(queue, {:publication, id, g, nil})
+    :ok = GenServer.stop(queue)
+    queue = open!(config)
+    assert :ok = Queue.watch(queue, self())
+    assert {:ok, [%{expires: ^expiry}]} = Queue.request(queue, {:recover_termini, self()})
+    assert :ok = Queue.request(queue, {:activate_target, id, g, expiry, true})
+    assert :ok = Queue.disconnect(queue, id, g)
+    assert %{pending_publications: 0, publishers: 0, storage: :ready} = Queue.status(queue)
+  end
+
   defp queue_directory(config),
     do:
       Path.join(

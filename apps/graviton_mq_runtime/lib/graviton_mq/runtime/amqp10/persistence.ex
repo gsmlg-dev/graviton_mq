@@ -12,7 +12,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
 
   alias GravitonMQ.Core.{CommitRef, DeliveryRef, Message, MessageId, NodeId, Outcome}
   alias GravitonMQ.Queue.{Event, EventId, Machine, State}
-  alias GravitonMQ.Runtime.AMQP10.Terminus
+  alias GravitonMQ.Runtime.AMQP10.{Publication, Terminus}
   alias GravitonMQ.Storage.WAL
 
   # A release names at most five 1,024-byte identities (node, event,
@@ -411,6 +411,34 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
   defp command(%Event{type: "message_enqueued", data: data}, _machine),
     do: {:ok, {:enqueue, :recovery, message(data)}}
 
+  defp command(%Event{type: "publication_accepted/v1", data: data}, _) do
+    id = data["consumer_id"]
+    msg = message(data["message"])
+    true = Terminus.publisher?(id) and Publication.digest(msg.encoded_content) == data["digest"]
+    {:ok, {:publish, :recovery, id, data["generation"], data["tag"], data["digest"], msg}}
+  end
+
+  defp command(%Event{type: "publication_checkpoint/v1", data: data}, machine) do
+    id = data["consumer_id"]
+
+    true =
+      Terminus.publisher?(id) and
+        Publication.valid_prefix?(
+          data["prefix"],
+          data["digest"],
+          machine.limits.max_message_bytes
+        )
+
+    {:ok,
+     {:checkpoint_publication, :recovery, id, data["generation"], data["tag"], data["prefix"],
+      data["digest"]}}
+  end
+
+  defp command(%Event{type: "publication_forgotten/v1", data: data}, _) do
+    true = Terminus.publisher?(data["consumer_id"])
+    {:ok, {:forget_publication, :recovery, data["consumer_id"], data["generation"]}}
+  end
+
   defp command(%Event{type: "messages_expired/v1", data: data}, _machine),
     do: {:ok, {:expire, :recovery, data["through"]}}
 
@@ -429,6 +457,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
     do: {:ok, {:disconnect, :recovery, data["consumer_id"], data["generation"]}}
 
   defp command(%Event{type: "delivery_claimed", data: data}, machine) do
+    false = Terminus.publisher?(data["consumer_id"])
     entry = Map.fetch!(machine.messages, MessageId.new(data["message_id"]))
     {:ok, {:claim, :recovery, data["consumer_id"], data["generation"], 1, entry.cost}}
   end
@@ -531,7 +560,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
       for {consumer, _} <- machine.lease_deadlines,
           %{id: id} <- [Terminus.decode(consumer)],
           Map.has_key?(machine.consumers, consumer),
-          Map.get(counts, consumer, 0) <= @max_retained_claims,
+          Map.get(counts, consumer, 0) <=
+            if(Terminus.publisher?(consumer), do: 0, else: @max_retained_claims),
           into: MapSet.new(),
           do: id
 
@@ -676,6 +706,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
         end)
     }
     |> snapshot_leases(machine.lease_deadlines)
+    |> snapshot_publications(machine.publications)
   end
 
   # Preserve the exact v1 base when no leases are retained. Older readers
@@ -685,6 +716,13 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
   defp snapshot_leases(data, deadlines) do
     leases = for {consumer, deadline} <- Enum.sort(deadlines), do: [consumer, deadline]
     Map.merge(data, %{"version" => 2, "lease_deadlines" => leases})
+  end
+
+  defp snapshot_publications(data, records) when map_size(records) == 0, do: data
+
+  defp snapshot_publications(data, records) do
+    publications = for {id, record} <- Enum.sort(records), do: [id, record]
+    Map.merge(data, %{"version" => 3, "publications" => publications})
   end
 
   defp entry_data(entry) do
@@ -747,6 +785,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
       end)
 
     lease_deadlines = restore_leases(version, term, consumers)
+    publications = restore_publications(version, term, lease_deadlines, template.limits)
     entries = Enum.map(entry_data, &entry(&1, consumers))
     messages = Map.new(entries, &{&1.message.id, &1})
     ready = for %{status: :ready} = entry <- entries, do: entry.message.id
@@ -780,6 +819,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
          claims: claims,
          consumers: consumers,
          lease_deadlines: lease_deadlines,
+         publications: publications,
          message_count: map_size(messages),
          bytes: bytes,
          event_sequence: events,
@@ -793,10 +833,28 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
 
   defp restore(_template, _bytes), do: {:error, :invalid_queue_history}
 
+  defp restore_publications(v, term, _, _)
+       when v in [1, 2] and not is_map_key(term, "publications"),
+       do: %{}
+
+  defp restore_publications(3, %{"publications" => [_ | _] = entries}, leases, limits)
+       when length(entries) <= map_size(leases) do
+    records =
+      Map.new(entries, fn [id, record] ->
+        true =
+          Map.has_key?(leases, id) and Publication.valid?(id, record, limits.max_message_bytes)
+
+        {id, record}
+      end)
+
+    true = map_size(records) == length(entries)
+    records
+  end
+
   defp restore_leases(1, term, _) when not is_map_key(term, "lease_deadlines"), do: %{}
 
-  defp restore_leases(2, %{"lease_deadlines" => [_ | _] = entries}, consumers)
-       when length(entries) <= map_size(consumers) do
+  defp restore_leases(version, %{"lease_deadlines" => [_ | _] = entries}, consumers)
+       when version in [2, 3] and length(entries) <= map_size(consumers) do
     deadlines =
       Map.new(entries, fn [consumer, deadline] ->
         true = Map.has_key?(consumers, consumer) and not is_nil(Terminus.decode(consumer))

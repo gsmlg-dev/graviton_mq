@@ -4,6 +4,8 @@ defmodule GravitonMQ.MQTT.Legacy do
   No v5 properties or error acknowledgements leak onto a 3.1.1 connection.
   """
 
+  alias GravitonMQ.MQTT.Codec.Packet
+
   alias GravitonMQ.MQTT.Packet.{
     Connect,
     Connack,
@@ -32,6 +34,23 @@ defmodule GravitonMQ.MQTT.Legacy do
   # contains only the identifier and acknowledges the whole request.
   def incoming(%Unsuback{} = packet), do: %{packet | version: :v5, reason_codes: [0]}
   def incoming(packet), do: %{packet | version: :v5}
+
+  # Bounds for the client machine and its checkpoint apply to the wire
+  # representation. Undo only synthetic fields, so unsupported properties or
+  # subscription flags still fail codec validation.
+  def encode_client(%Connect{} = packet, :v3_1_1, limits),
+    do: Packet.encode(outgoing(packet, :client), limits)
+
+  def encode_client(%Pubcomp{reason_code: 0x92} = packet, :v3_1_1, limits),
+    do: Packet.encode(outgoing(packet, :client), limits)
+
+  def encode_client(%Unsuback{reason_codes: [0]} = packet, :v3_1_1, limits),
+    do: Packet.encode(%{packet | version: :v3_1_1, reason_codes: []}, limits)
+
+  def encode_client(%{version: :v5} = packet, :v3_1_1, limits),
+    do: Packet.encode(%{packet | version: :v3_1_1}, limits)
+
+  def encode_client(packet, _version, limits), do: Packet.encode(packet, limits)
 
   def outgoing(%Connect{} = packet, :client), do: %{packet | version: :v3_1_1, properties: []}
 

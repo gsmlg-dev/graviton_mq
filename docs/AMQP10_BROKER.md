@@ -44,7 +44,9 @@ or receive. The independent Elixir client is described in
 
 Only named, preconfigured move queues are supported. The default memory profile
 uses protocol ID 0 with optional SASL (below), non-dynamic termini, format-zero
-messages, unsettled senders and receiver-first settlement. Unsupported termini, copy
+messages, unsettled senders and receiver-first settlement. A persistent
+broker also supports receiver-second for durable publishing Targets.
+Unsupported termini, copy
 distribution, required capabilities and settlement modes are rejected. Unknown
 addresses receive an error Detach after a null Attach. There are no implicit
 queues or successful placeholder operations.
@@ -211,27 +213,58 @@ claim. Other tags on the Link remain eligible.
 ### Recovering a publication
 
 A [resumable sender](AMQP10_CLIENT.md#sender-link-recovery) requests a
-volatile Target with link-detach expiry and a 1–300 second timeout. End or
-connection loss may park a single interrupted publication on that Link.
-The broker retains the tag and at most 64 KiB of first-fragment bytes in
-memory. After reauthorization it returns only an overlapping tag. Resume
-from the agreed position with fresh credit, or replay that tag from zero.
-The broker counts the reconstructed message against its byte limits.
-An abort or complete Transfer clears this partial state. The ordinary
-queue acceptance and durability rules apply after reassembly.
+static Target with link-detach expiry and a 1–300 second timeout. End or
+connection loss can park one interrupted publication per Link. Use a fresh
+binary delivery tag of at most 32 bytes for every logical publication
+throughout the recovery interval. The sender owns the original encoding.
 
-A missing tag leaves the publication outcome unknown. Reconcile it by
-business ID before retrying. Target state does not survive a broker restart.
-Configuration-only durability, durable Targets, incomplete maps and
-transactions remain unsupported.
+| Target | Broker | Settlement | Recovery |
+| --- | --- | --- | --- |
+| Volatile (default) | Memory or local durable | Receiver first | One partial delivery in memory while the Manager survives |
+| Unsettled state (`durable=2`) | Local durable | Receiver second | One partial delivery or one Accepted receipt in the queue WAL |
 
-The queue WAL is the only persistence boundary. The opaque consumer ID
-contains a versioned identity digest, principal digest, timeout and nonce.
-A synchronized lease event makes this registration durable before successful
-Attach. The 16-byte tag derives from that ID and a stable queue claim
-reference. A settled claim disappears from the next inventory. Original
-bytes stay in the queue. A full replay keeps the original attempt count.
-Only a new claim gets a new tag.
+For a durable Target, configure persistence and a nonzero
+`max_recoverable_links`. The broker refuses incompatible settlement modes.
+Each Target occupies one of the queue's `max_consumers` lease slots but
+cannot claim messages. Queue status counts these leases in `publishers`,
+separately from `consumers`. The `pending_publications` count includes
+parked partials and outstanding receipts. It exposes no tag or message data.
+
+1. The queue synchronizes the lease before Attach. The lease identity binds
+   the local and remote containers, role, Link name, authenticated principal,
+   timeout and a fresh nonce. Only the original queue and principal can
+   resume it, subject to a new authorization decision.
+2. The first incomplete Transfer checkpoints its tag and at most 64 KiB
+   of prefix plus its SHA-256 digest. This extra storage is bounded by
+   the lease count and is separate from the queue's message byte budget.
+   An unusable or oversized prefix falls back to a tag alone. The broker
+   reconstructs the Received section and offset from verified bytes.
+3. A complete valid message creates one `publication_accepted/v1` event.
+   It includes the message, tag, digest and receipt. The queue can group
+   it with other admissions. The broker sends an unsettled Accepted only
+   after sync. The receipt survives consumption, expiry and compaction.
+4. Reattachment reads the queue's committed state in mailbox order. A
+   shared partial tag can resume from the advertised position or byte zero.
+   A shared Accepted tag uses an empty resumed Transfer and a fresh
+   delivery ID, even on a full queue. It never re-enters admission.
+   The sender must settle the Disposition. The queue retires the receipt
+   before granting another credit.
+5. A complete sender map omitting the tag gives up recovery for that
+   delivery. Abort, closing Detach and lease expiry also remove recovery
+   state. None removes a successfully enqueued message. An absent tag
+   leaves the result unknown. Reconcile by business ID before retrying.
+
+Only Accepted is stored as a terminal outcome. A lost rejection or release
+can require application reconciliation. The selected profile excludes
+configuration-only durability, incomplete unsettled maps and transactions.
+
+### Persistent lease identity and expiry
+
+The queue WAL is the only persistence boundary. For a Source the 16-byte
+tag derives from the opaque lease ID and a stable queue claim reference.
+A settled claim disappears from the next inventory. Original bytes stay
+in the queue. A full replay keeps the original attempt count. Only a new
+claim gets a new tag.
 
 Recorded park deadlines are absolute Unix milliseconds. If the VM dies
 before recording a disconnect, the first successful recovery starts the
@@ -242,8 +275,12 @@ existing leases still occupy slots until expiry or closure. Setting the cap
 to zero refuses reattachments and leaves expired leases to cleanup.
 
 Keep the same store, queues, stream ID, container ID and stable principal
-representation across restarts. A version 1 snapshot still loads. Retained
-leases require the new `lease_deadline/v1` event and snapshot format 2.
+representation across restarts. Versions 1 and 2 still load. Snapshot
+format 3 carries pending publications. Target recovery needs a reader
+that understands publisher lease IDs and publication events. The original
+Target deadline remains in force while building a replacement Attach.
+Once the local endpoint emits Attach, the broker activates the lease
+before granting credit. Emission does not guarantee remote receipt.
 Do not roll old binaries back onto upgraded histories. Keep a pre-upgrade
 backup. See [qualification and migration](qualification/2026-12-26-durable.md).
 
@@ -413,7 +450,7 @@ credit and hard queue capacity checks still apply. See the
 
 Startup streams and validates history, reconstructs bounded queue state and
 releases volatile and expired leases through synchronized events before serving
-traffic. Live durable Sources follow the recovery rules above. A broker owner
+traffic. Live durable Sources and Targets follow the recovery rules above. A broker owner
 or whole BEAM failure can redeliver an unsettled claim without losing
 authoritative bytes or Modified failure counts
 and annotation deltas. Unknown writes/synchronization poison the queue and
@@ -450,6 +487,9 @@ G6 integrated gates and installed consumers are recorded separately from
 focused Proton/process/VM recovery evidence.
 
 ## Optional WebSocket endpoint
+
+[Reproduce the separate WS and WSS checks](../scripts/qualification/amqp_wss.md)
+with an external Gaoxy host, the Elixir client and Qpid Proton.
 
 Mount `GravitonMQ.AMQP10WebSocket` as a Plug on Gaoxy HTTP with
 `instance: broker` and the desired path (clients default to `/amqp`).

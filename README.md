@@ -413,6 +413,11 @@ CI runs the same substantive checks with Elixir 1.18.4 and OTP 28.5.0.1.
 
 ## Releases and Hex packages
 
+[0.8.0](docs/releases/0.8.0.md) adds [durable AMQP publishing Targets](docs/AMQP10_BROKER.md#recovering-a-publication),
+bounded WAL compaction writes, separate drain timings and exact MQTT 3.1.1
+packet limits. See [qualification](docs/qualification/2026-12-29-phase8.md)
+for lost settlement and optional WSS tests.
+
 [0.7.0](docs/releases/0.7.0.md) adds AMQP sender and partial Transfer
 recovery, mixed durable queue commits, slow consumer pacing and optional
 AMQP WebSocket transport. See the [qualification report](docs/qualification/2026-12-27-phase7.md).

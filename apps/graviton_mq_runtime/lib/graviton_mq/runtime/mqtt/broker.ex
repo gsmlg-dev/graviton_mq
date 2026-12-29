@@ -23,7 +23,7 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
     Process.flag(:sensitive, true)
 
     with {:ok, machine} <- Machine.new(config.machine_options),
-         machine = %{machine | auth_mode: config.auth_mode},
+         machine = %{machine | auth_mode: config.auth_mode, versions: config.versions},
          {:ok, persistence, machine} <-
            Persistence.open(config.persistence, machine, now(), wall()) do
       state = %{
@@ -243,14 +243,6 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
         state =
           if connection.version, do: state, else: put_in(state.connections[id].version, version)
 
-        packet =
-          if version in state.config.versions do
-            GravitonMQ.MQTT.Legacy.incoming(packet)
-          else
-            # Let the regular unsupported-version path reject CONNECT.
-            %{packet | version: :v3_1_1}
-          end
-
         {:reply, :ok, step(state, {:packet, id, generation, packet, encoded, now()})}
 
       _ ->
@@ -278,7 +270,6 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
            %{generation: ^generation, closing: nil, version: version} <- state.connections[id],
            true <- version in state.config.versions,
            %{generation: ^generation, phase: :connected} <- state.machine.connections[id] do
-        packet = GravitonMQ.MQTT.Legacy.incoming(packet)
         enqueue(state, {:packet, id, generation, packet, encoded, now()})
       else
         _ ->

@@ -8,6 +8,24 @@ defmodule GravitonMQBench.FairnessTest do
   use ExUnit.Case
   alias GravitonMQBench.{Fairness, Histogram, Observation}
 
+  test "drain accounts for overlapping sender and receiver tails only once" do
+    for {accepted, arrived} <- [{100, 300}, {300, 100}, {0, 0}, {300, 300}] do
+      stages =
+        Fairness.drain(
+          [%{arrival_tail_us: arrived}, %{arrival_tail_us: 0}],
+          [%{accept_tail_us: 0}, %{accept_tail_us: accepted}],
+          500
+        )
+
+      assert stages.last_arrival_us == arrived
+      assert stages.last_accept_us == accepted
+      assert stages.arrival_after_accept_us == max(0, arrived - accepted)
+
+      assert stages.last_accept_us + stages.arrival_after_accept_us + stages.settle_and_poll_us ==
+               500
+    end
+  end
+
   test "ordered prefixes collapse after interleaved receivers fill a gap" do
     ledger = Enum.reduce([{1, 3}, {0, 1}, {1, 2}, {1, 1}], %{}, &Fairness.track(&2, &1, 2))
     assert :ok = Fairness.verify(%{0 => 1, 1 => 3}, ledger)
@@ -48,6 +66,7 @@ defmodule GravitonMQBench.FairnessTest do
       window_start: 10,
       window_end: 20,
       total: 0,
+      arrival_tail_us: 0,
       completed: 0,
       in_window: 0,
       unique_before_end: 0,

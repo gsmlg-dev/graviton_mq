@@ -161,6 +161,129 @@ defmodule GravitonMQ.Runtime.AMQP10.LeasePersistenceTest do
     Persistence.close(p)
   end
 
+  @tag_bytes "publishing"
+  @prefix <<0, 83, 117, 160, 8, 97, 98>>
+  defp target(n),
+    do: Terminus.encode_target(%{id: <<n::256>>, principal: <<2::256>>, seconds: 30})
+
+  defp pending(id) do
+    [
+      {:register_consumer, :op, id, 1},
+      {:lease_deadline, :op, id, 1, nil},
+      {:checkpoint_publication, :op, id, 1, @tag_bytes, @prefix, :crypto.hash(:sha256, @prefix)}
+    ]
+  end
+
+  defp publish(id) do
+    {:enqueue, :op, msg} = enqueue(9)
+    msg = %{msg | encoded_content: @prefix <> "cdefgh"}
+    {:publish, :op, id, 1, @tag_bytes, :crypto.hash(:sha256, msg.encoded_content), msg}
+  end
+
+  test "a receipt survives consume and compaction, with no second enqueue", %{config: config} do
+    id = target(42)
+    {p, initial} = open(config)
+    {partial, _} = apply_all(initial, pending(id))
+    {accepted, [event]} = apply_all(partial, [publish(id)])
+    assert event.type == "publication_accepted/v1"
+    assert {:ok, ^accepted} = Persistence.replay(event, partial)
+
+    assert {:error, :invalid_queue_history} =
+             Persistence.replay(put_in(event.data["digest"], <<0::256>>), partial)
+
+    assert {^accepted, [{:operation, :op, {:error, :unresolved_publication}}]} =
+             Machine.apply(accepted, publish(id))
+
+    {claimed, _} =
+      apply_all(accepted, [
+        {:register_consumer, :op, "reader", 2},
+        {:claim, :op, "reader", 2, 1, 4096}
+      ])
+
+    [ref] = Map.keys(claimed.claims)
+
+    {consumed, _} =
+      apply_all(claimed, [{:settle, :op, "reader", 2, ref, %GravitonMQ.Core.Outcome.Retire{}}])
+
+    assert consumed.message_count == 0
+    assert {:ok, base} = Persistence.compaction_events(consumed, @address, 8192)
+    assert {:ok, _} = WAL.compact(p.owner, base)
+    Persistence.close(p)
+    {p, restored} = open(config)
+    assert restored.publications == accepted.publications
+    assert restored.message_count == 0
+
+    assert {^restored, [{:operation, :op, {:error, :inactive_publisher}}]} =
+             Machine.apply(restored, publish(id))
+
+    {expired, _} = apply_all(restored, [{:disconnect, :op, id, 1}])
+    assert expired.publications == %{}
+    Persistence.close(p)
+  end
+
+  test "partial snapshot enforces tag, digest, prefix, version and owner", %{config: config} do
+    id = target(43)
+    {p, initial} = open(config)
+    {partial, _} = apply_all(initial, pending(id))
+    assert {:ok, [_, snapshot]} = Persistence.compaction_events(partial, @address, 8192)
+    assert {:ok, ^partial} = Persistence.replay(snapshot, initial)
+    term = :erlang.binary_to_term(snapshot.data["bytes"], [:safe])
+    [[^id, record]] = term["publications"]
+
+    for bad <- [
+          Map.put(term, "version", 2),
+          Map.put(term, "publications", [[id, record], [id, record]]),
+          Map.put(term, "publications", [[target(4), record]]),
+          Map.put(term, "publications", [[id, %{record | "digest" => <<0::256>>}]]),
+          Map.put(term, "publications", [[id, %{record | "tag" => :binary.copy("a", 33)}]])
+        ] do
+      changed = put_in(snapshot.data["bytes"], :erlang.term_to_binary(bad))
+      assert {:error, :invalid_queue_history} = Persistence.replay(changed, initial)
+    end
+
+    Persistence.close(p)
+  end
+
+  test "torn publication and failed barriers never separate message and receipt", %{
+    config: config
+  } do
+    for stage <- [:append_write, :wal_sync, :checkpoint_sync] do
+      config = %{config | directory: Path.join(config.directory, Atom.to_string(stage))}
+      File.mkdir_p!(config.directory)
+      armed = :atomics.new(1, [])
+
+      fault = fn
+        ^stage, _ ->
+          case :atomics.get(armed, 1) do
+            0 -> :ok
+            _ when stage == :append_write -> {:partial, 13}
+            _ -> {:error, :eio}
+          end
+
+        _, _ ->
+          :ok
+      end
+
+      id = target(44)
+      {p, initial} = open(%{config | fault_injector: fault})
+      {partial, events} = apply_all(initial, pending(id))
+      assert {:ok, p} = Persistence.commit(p, events, initial, partial)
+      {accepted, [event]} = apply_all(partial, [publish(id)])
+      :atomics.put(armed, 1, 1)
+      assert {:error, :unknown_outcome} = Persistence.commit(p, [event], partial, accepted)
+      Persistence.close(p)
+      {p, restored} = open(config)
+      if stage == :append_write, do: assert(restored.message_count == 0)
+
+      assert {restored.messages, restored.publications} in [
+               {partial.messages, partial.publications},
+               {accepted.messages, accepted.publications}
+             ]
+
+      Persistence.close(p)
+    end
+  end
+
   defp open(config) do
     assert {:ok, persistence, machine} = Persistence.open(config, @address, @options)
     {persistence, machine}

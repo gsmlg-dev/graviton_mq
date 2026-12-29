@@ -98,6 +98,60 @@ defmodule GravitonMQ.Queue.Machine do
     end
   end
 
+  # One journal event covers both admission and its receipt. A crash cannot
+  # expose an enqueued message without the corresponding publication outcome.
+  def apply(%State{} = state, {:publish, op, id, generation, tag, digest, message}) do
+    with :ok <- publisher(state, id, generation),
+         :ok <- pending_publication(state, id, tag),
+         true <- is_binary(digest) and byte_size(digest) == 32,
+         {next, [{:event, enqueue} | effects]} <- __MODULE__.apply(state, {:enqueue, op, message}) do
+      receipt = %{"tag" => tag, "digest" => digest, "status" => "accepted"}
+      data = owner_data(id, generation) |> Map.merge(receipt) |> Map.put("message", enqueue.data)
+      event = %{enqueue | type: "publication_accepted/v1", data: data}
+      next = %{next | publications: Map.put(next.publications, id, receipt)}
+      {next, [{:event, event} | effects]}
+    else
+      false -> failure(state, op, :invalid_digest)
+      {:error, reason} -> failure(state, op, reason)
+      {^state, _} = failed -> failed
+    end
+  end
+
+  def apply(%State{} = state, {:checkpoint_publication, op, id, generation, tag, prefix, digest}) do
+    with :ok <- publisher(state, id, generation),
+         :ok <- pending_publication(state, id, tag),
+         true <-
+           (is_nil(prefix) and is_nil(digest)) or
+             (is_binary(prefix) and byte_size(prefix) in 1..65_536 and
+                byte_size(prefix) <= state.limits.max_message_bytes and
+                is_binary(digest) and byte_size(digest) == 32),
+         :ok <- counters(state, 1, 0) do
+      record = %{"tag" => tag, "prefix" => prefix, "digest" => digest, "status" => "partial"}
+      data = Map.merge(owner_data(id, generation), record)
+      {state, event} = event(state, "publication_checkpoint/v1", data)
+
+      {%{state | publications: Map.put(state.publications, id, record)},
+       [event, success(op, :updated)]}
+    else
+      false -> failure(state, op, :invalid_checkpoint)
+      {:error, reason} -> failure(state, op, reason)
+    end
+  end
+
+  def apply(%State{} = state, {:forget_publication, op, id, generation}) do
+    with :ok <- publisher(state, id, generation),
+         true <- Map.has_key?(state.publications, id),
+         :ok <- counters(state, 1, 0) do
+      {state, event} = event(state, "publication_forgotten/v1", owner_data(id, generation))
+
+      {%{state | publications: Map.delete(state.publications, id)},
+       [event, success(op, :updated)]}
+    else
+      false -> {state, [success(op, :updated)]}
+      {:error, reason} -> failure(state, op, reason)
+    end
+  end
+
   def apply(%State{} = state, {:expire, op, through})
       when is_integer(through) and
              through in -9_223_372_036_854_775_808..9_223_372_036_854_775_807 do
@@ -591,6 +645,24 @@ defmodule GravitonMQ.Queue.Machine do
     |> Enum.sort_by(fn {ref, _claim} -> ref.value end)
   end
 
+  defp publisher(state, id, generation) do
+    with :ok <- owner(state, id, generation) do
+      if state.profile == :local_durable and Map.fetch(state.lease_deadlines, id) == {:ok, nil},
+        do: :ok,
+        else: {:error, :inactive_publisher}
+    end
+  end
+
+  defp pending_publication(state, id, tag) when is_binary(tag) and byte_size(tag) <= 32 do
+    case Map.get(state.publications, id) do
+      nil -> :ok
+      %{"status" => "partial", "tag" => ^tag} -> :ok
+      _ -> {:error, :unresolved_publication}
+    end
+  end
+
+  defp pending_publication(_, _, _), do: {:error, :invalid_tag}
+
   defp end_lease(state, consumer_id, owned, cause) do
     old_generation = Map.get(state.consumers, consumer_id)
 
@@ -603,7 +675,8 @@ defmodule GravitonMQ.Queue.Machine do
     state = %{
       state
       | messages: messages,
-        lease_deadlines: Map.delete(state.lease_deadlines, consumer_id)
+        lease_deadlines: Map.delete(state.lease_deadlines, consumer_id),
+        publications: Map.delete(state.publications, consumer_id)
     }
 
     {state, effects} =

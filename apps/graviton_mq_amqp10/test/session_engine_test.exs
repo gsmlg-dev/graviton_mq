@@ -2627,6 +2627,267 @@ defmodule GravitonMQ.AMQP10.SessionEngineTest do
     assert raw == prefix <> "BC"
   end
 
+  describe "durable publishing with receiver-settle-mode second" do
+    test "Accepted is unsettled, both sides wait for the sender's final disposition" do
+      {client, sender, broker, receiver} = publisher_pair(nil, nil)
+      tag = Value.binary("publish")
+      send = {:send, sender, "body", [delivery_tag: tag]}
+      {client, events} = SessionEngine.step(client, {:command, :send, send}, ctx())
+      [{_, transfer, "body"}] = data_emits(events)
+      client = acknowledge_all(client, events)
+
+      transfer = %{transfer | rcv_settle_mode: Value.ubyte(1)}
+      {broker, events} = SessionEngine.step(broker, {:peer, wire_pdu(transfer), "body"}, ctx())
+      [{:delivery, ^receiver, token, "body", _}] = deliveries(events)
+      broker = acknowledge_all(broker, events)
+      accepted = %Outcome.Accepted{}
+      settle = {:command, :settle, {:settle, token, accepted}}
+      {broker, events} = SessionEngine.step(broker, settle, ctx())
+      [{receipt, outcome, <<>>}] = emits(events)
+      assert outcome == disposition(0, accepted, false)
+      {broker, result} = SessionEngine.step(broker, {:write_result, receipt, :ok}, ctx())
+      refute complete?(result, :settle)
+      assert broker.incoming_reserved_slots == 1
+
+      {_, result} =
+        SessionEngine.step(broker, {:command, :more, {:demand, receiver, 1, 1_048_576}}, ctx())
+
+      assert {:complete, :more, {:error, :demand_not_admitted}} in result
+
+      {client, events} = SessionEngine.step(client, {:peer, wire_pdu(outcome), <<>>}, ctx())
+      refute complete?(events, :send)
+      [{receipt, confirmation, <<>>}] = emits(events)
+      assert confirmation == %{disposition(0, accepted, true) | role: Value.boolean(false)}
+      {_, duplicate} = SessionEngine.step(client, {:peer, outcome, <<>>}, ctx())
+      assert emits(duplicate) == []
+      refute complete?(duplicate, :send)
+
+      {failed, result} =
+        SessionEngine.step(client, {:write_result, receipt, {:error, :closed}}, ctx())
+
+      assert failed.phase == :closed
+
+      assert {:complete, :send, {:error, {:outcome_known, accepted, {:write_failed, :closed}}}} in result
+
+      {client, result} = SessionEngine.step(client, {:write_result, receipt, :ok}, ctx())
+      assert {:complete, :send, {:ok, accepted}} in result
+      assert client.outgoing_by_id == %{}
+
+      for state <- [nil, accepted] do
+        confirm = wire_pdu(%{confirmation | state: state})
+        {settled, result} = SessionEngine.step(broker, {:peer, confirm, <<>>}, ctx())
+        assert {:complete, :settle, {:ok, accepted}} in result
+        assert settled.incoming_reserved_slots == 0
+        assert settled.incoming_by_id == %{}
+      end
+    end
+
+    test "only a fresh post-settlement Link grant clears the last tag fence" do
+      {client, sender, _, _} = publisher_pair(nil, nil)
+      tag = Value.binary("just-settled")
+      send = {:send, sender, "body", [delivery_tag: tag]}
+      {client, events} = SessionEngine.step(client, {:command, :send, send}, ctx())
+      client = acknowledge_all(client, events)
+      outcome = disposition(0, %Outcome.Accepted{}, false)
+      {client, events} = SessionEngine.step(client, {:peer, outcome, <<>>}, ctx())
+      [{receipt, _, _}] = emits(events)
+      fresh = %{peer_flow(0, 1, 100) | delivery_count: Value.uint(1)}
+      write = {:write_result, receipt, :ok}
+      again = {:command, :new, {:send, sender, "new", [delivery_tag: tag]}}
+      {settled, _} = SessionEngine.step(client, write, ctx())
+
+      for pdu <- [peer_flow(0, 1, 100), %{fresh | link_credit: Value.uint(0)}] do
+        {blocked, _} = SessionEngine.step(settled, {:peer, pdu, <<>>}, ctx())
+
+        assert {^blocked, [{:complete, :new, {:error, :send_not_admitted}}]} =
+                 SessionEngine.step(blocked, again, ctx())
+      end
+
+      for order <- [[write, {:peer, fresh, <<>>}], [{:peer, fresh, <<>>}, write]] do
+        ready =
+          Enum.reduce(order, client, fn event, state ->
+            elem(SessionEngine.step(state, event, ctx()), 0)
+          end)
+
+        {_, events} = SessionEngine.step(ready, again, ctx())
+        assert [{_, %Transfer{delivery_tag: ^tag, resume: nil}, "new"}] = data_emits(events)
+      end
+    end
+
+    test "early sender confirmation, conflicting outcomes and premature receiver settlement fail" do
+      {client, sender, broker, _} = publisher_pair(nil, nil)
+      send = {:send, sender, "body", [delivery_tag: Value.binary("tag")]}
+      {client, events} = SessionEngine.step(client, {:command, :send, send}, ctx())
+      [{_, transfer, body}] = data_emits(events)
+      {broker, events} = SessionEngine.step(broker, {:peer, transfer, body}, ctx())
+      [{:delivery, _, token, _, _}] = deliveries(events)
+      accepted = %Outcome.Accepted{}
+      early = disposition(0, accepted, true)
+      {closed, events} = SessionEngine.step(client, {:peer, early, <<>>}, ctx())
+      assert closed.phase == :closed
+      assert {:complete, :send, {:unknown, :invalid_disposition}} in events
+      confirm = %{early | role: Value.boolean(false)}
+      {closed, _} = SessionEngine.step(broker, {:peer, confirm, <<>>}, ctx())
+      assert closed.phase == :closed
+      settle = {:command, :settle, {:settle, token, accepted}}
+      {queued, _} = SessionEngine.step(broker, settle, ctx(control_frames: 0))
+      {closed, _} = SessionEngine.step(queued, {:peer, confirm, <<>>}, ctx())
+      assert closed.phase == :closed
+      {broker, _} = SessionEngine.step(broker, settle, ctx())
+
+      {closed, events} =
+        SessionEngine.step(broker, {:peer, %{confirm | state: %Outcome.Released{}}, <<>>}, ctx())
+
+      assert closed.phase == :closed
+      assert {:complete, :settle, {:unknown, :invalid_disposition}} in events
+    end
+
+    test "a shared terminal tag resumes by id alone with no replay or implicit send" do
+      [tag, missing] = Enum.map(~w(shared missing), &Value.binary/1)
+      {client, sender, broker, receiver} = publisher_pair([missing, tag], [{tag, :accepted}])
+      assert client.links_by_identity[sender].resume_tags == [tag]
+      assert broker.links_by_identity[receiver].resume_tags == [tag]
+
+      {_, events} =
+        SessionEngine.step(
+          client,
+          {:command, :fresh, {:send, sender, "new", [delivery_tag: missing]}},
+          ctx()
+        )
+
+      assert {:complete, :fresh, {:error, :send_not_admitted}} in events
+
+      {client, events} =
+        SessionEngine.step(
+          client,
+          {:command, :resume, {:send, sender, "original", [delivery_tag: tag]}},
+          ctx()
+        )
+
+      [{_, pdu, <<>>}] = data_emits(events)
+      pdu = wire_pdu(pdu)
+      assert pdu.resume == Value.boolean(true)
+      assert pdu.state == %Outcome.Accepted{}
+      assert pdu.more == Value.boolean(false)
+
+      for state <- [nil, %Outcome.Accepted{}] do
+        {_, events} = SessionEngine.step(broker, {:peer, %{pdu | state: state}, <<>>}, ctx())
+
+        assert [{:delivery, ^receiver, _, <<>>, %{resumed: true, delivery_tag: ^tag}}] =
+                 deliveries(events)
+      end
+
+      for {bad, bytes} <- [
+            {pdu, "original"},
+            {%{pdu | state: nil}, "original"},
+            {%{pdu | more: Value.boolean(true)}, <<>>},
+            {%{pdu | state: %Outcome.Released{}}, <<>>},
+            {%{pdu | rcv_settle_mode: Value.ubyte(0)}, <<>>},
+            {transfer(0, 0, "new", false), "new"}
+          ] do
+        {_, events} = SessionEngine.step(broker, {:peer, bad, bytes}, ctx())
+        assert deliveries(events) == []
+        assert {:link_event, {:refused, receiver, :unsupported_transfer}} in events
+      end
+
+      {closed, _} =
+        SessionEngine.step(
+          client,
+          {:peer, disposition(0, %Outcome.Released{}, false), <<>>},
+          ctx()
+        )
+
+      assert closed.phase == :closed
+    end
+
+    test "an interrupted tag blocks fresh publications until it resumes or aborts" do
+      tag = Value.binary("held")
+      prefix = <<0, 83, 117, 160, 3, 65>>
+      {_, _, broker, receiver} = publisher_pair([tag], [{tag, prefix}])
+      fresh = transfer(0, 0, "fresh", false)
+      {_, effects} = SessionEngine.step(broker, {:peer, fresh, "body"}, ctx())
+      assert {:link_event, {:refused, receiver, :unsupported_transfer}} in effects
+
+      resume = %{transfer(0, 0, "held", false) | resume: Value.boolean(true)}
+      {:ok, pos} = GravitonMQ.AMQP10.Codec.Message.received_position(prefix)
+      {_, events} = SessionEngine.step(broker, {:peer, %{resume | state: pos}, "BC"}, ctx())
+      assert [{:delivery, ^receiver, _, raw, %{resumed: true}}] = deliveries(events)
+      assert raw == prefix <> "BC"
+
+      abort = %{resume | aborted: Value.boolean(true)}
+      {broker, events} = SessionEngine.step(broker, {:peer, abort, <<>>}, ctx())
+      assert {:link_event, {:resume_aborted, receiver, tag}} in events
+
+      {broker, _} =
+        SessionEngine.step(broker, {:command, :again, {:demand, receiver, 1, 1_048_576}}, ctx())
+
+      {_, events} =
+        SessionEngine.step(broker, {:peer, %{fresh | delivery_id: Value.uint(1)}, "body"}, ctx())
+
+      assert [{:delivery, ^receiver, _, "body", _}] = deliveries(events)
+    end
+
+    test "one partial checkpoint replaces two events, including when no prefix fits" do
+      {_, _, broker, receiver} = publisher_pair(nil, nil)
+      first = transfer(0, 0, "tag", true)
+      prefix = <<0, 83, 117, 160, 3, 65>>
+
+      for {bytes, saved} <- [{prefix, prefix}, {<<>>, nil}] do
+        {partial, effects} = SessionEngine.step(broker, {:peer, first, bytes}, ctx())
+
+        assert [{:partial_checkpoint, receiver, first.delivery_tag, saved}] ==
+                 for({:link_event, event} <- effects, do: event)
+
+        override = %Transfer{handle: Value.uint(0), rcv_settle_mode: Value.ubyte(0)}
+        {_, effects} = SessionEngine.step(partial, {:peer, override, "B"}, ctx())
+        assert {:link_event, {:refused, receiver, :unsupported_transfer}} in effects
+      end
+    end
+  end
+
+  defp publisher_pair(ours, theirs) do
+    {client, _} = active()
+    {broker, _} = active(peer_attach_policy: :defer)
+    sender = identity("publisher", :sender)
+
+    opts = [
+      address: Value.string("q"),
+      resume_timeout: 30,
+      durable_terminus: true,
+      resume_tags: ours
+    ]
+
+    {client, events} =
+      SessionEngine.step(client, {:command, :attach, {:attach, sender, opts}}, ctx())
+
+    [{_, request, _}] = emits(events)
+    assert request.rcv_settle_mode == Value.ubyte(1)
+    client = acknowledge_all(client, events)
+
+    {broker, [{:link_event, {:attach_requested, receiver, token, _}} | _]} =
+      SessionEngine.step(broker, {:peer, wire_pdu(request), <<>>}, ctx())
+
+    accept =
+      if is_nil(theirs),
+        do: {:accept_link, receiver, token},
+        else: {:accept_link, receiver, token, theirs}
+
+    {broker, events} = SessionEngine.step(broker, {:command, :admit, accept}, ctx())
+    [{_, reply, _}] = emits(events)
+    assert reply.rcv_settle_mode == Value.ubyte(1)
+    {client, effects} = SessionEngine.step(client, {:peer, wire_pdu(reply), <<>>}, ctx())
+    assert {:complete, :attach, {:ok, sender}} in effects
+    broker = acknowledge_all(broker, events)
+
+    {broker, events} =
+      SessionEngine.step(broker, {:command, :demand, {:demand, receiver, 2, 2_097_152}}, ctx())
+
+    assert {:complete, :demand, {:ok, 1}} in events
+    {client, effects} = SessionEngine.step(client, {:peer, peer_flow(0, 1, 100), <<>>}, ctx())
+    assert data_emits(effects) == []
+    {client, sender, acknowledge_all(broker, events), receiver}
+  end
+
   defp wire_pdu(pdu) do
     {:ok, wire} = Performative.encode(pdu)
     {:ok, decoded, <<>>} = Performative.decode(wire)

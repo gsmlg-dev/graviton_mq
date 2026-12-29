@@ -25,6 +25,8 @@ defmodule GravitonMQ.Queue.State do
     claims: %{},
     consumers: %{},
     lease_deadlines: %{},
+    # At most one bounded partial publication or terminal receipt per lease.
+    publications: %{},
     message_count: 0,
     bytes: 0,
     event_sequence: 0,

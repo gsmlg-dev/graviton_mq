@@ -28,6 +28,37 @@ defmodule GravitonMQ.MQTTClient.TransportMosquittoTest do
     %{directory: directory}
   end
 
+  test "level 4 publishes and receives exactly 129 bytes through Mosquitto", ctx do
+    broker = Peer.broker!(ctx.executables, ctx.directory, max_qos: 2)
+
+    client =
+      start_supervised!(
+        {Client,
+         observer: self(),
+         version: :v3_1_1,
+         client_id: "level4-limit",
+         host: "localhost",
+         port: broker.port,
+         max_packet_size: 129}
+      )
+
+    assert_receive {:graviton_mq, ^client, {:connected, _}}, 5_000
+    assert {:ok, subscription} = Client.subscribe(client, "a", qos: 1)
+    assert_receive {:graviton_mq, ^client, {:operation, ^subscription, {:ok, [1]}}}, 5_000
+    :ok = Client.request(client, 1)
+    payload = :binary.copy("p", 122)
+    assert {:ok, publication} = Client.publish(client, "a", payload, qos: 1)
+    assert_receive {:graviton_mq, ^client, {:operation, ^publication, {:ok, :puback}}}, 5_000
+
+    assert_receive {:graviton_mq, ^client,
+                    {:delivery, delivery,
+                     %Publish{version: :v3_1_1, topic: "a", qos: 1, payload: ^payload}}},
+                   5_000
+
+    :ok = Client.ack(client, delivery)
+    :ok = Client.disconnect(client)
+  end
+
   @transports if @ws_available, do: [:tcp, :ws, :wss], else: [:tcp]
   for transport <- @transports, version <- [:v3_1_1, :v5], {transport, version} != {:tcp, :v5} do
     @transport transport

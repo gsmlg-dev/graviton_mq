@@ -10,10 +10,10 @@ defmodule GravitonMQ.AMQP10.Endpoint do
   The Endpoint itself never negotiates SASL and rejects a `sasl:` option.
   Running shells compose `GravitonMQ.AMQP10.SASL.Machine` before stepping
   `:start`, which then emits `AMQP 0 1 0 0` and Open exactly as without SASL.
-  The profile uses volatile nontransactional format-zero messages and
-  receiver-first settlement. There is no transport
-  reconnection or implicit replay. Frame bodies remain opaque until this layer
-  explicitly invokes the performative codec.
+  The profile uses nontransactional format-zero messages. Durable Targets
+  use receiver-settle-mode second. Other Links use receiver-first settlement.
+  The shell handles reconnection. Recovery requires explicit host action.
+  Frame bodies remain opaque until this layer invokes the performative codec.
   """
 
   alias GravitonMQ.AMQP10.{ConnectionState, Frame, SessionEngine, Value}
