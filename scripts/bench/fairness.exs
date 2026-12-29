@@ -1,14 +1,117 @@
 Code.require_file("stats.exs", __DIR__)
 Code.require_file("histogram.exs", __DIR__)
 
+defmodule GravitonMQBench.TransferTiming do
+  @moduledoc false
+  alias GravitonMQBench.Histogram
+
+  @event [:graviton_mq, :amqp10, :client_transfer]
+
+  def with_observer(version, run) do
+    if Version.match?(version, ">= 0.10.0") do
+      {:ok, _} = Application.ensure_all_started(:telemetry)
+      table = :ets.new(__MODULE__, [:public, read_concurrency: true])
+      :ok = :telemetry.attach(__MODULE__, @event, &__MODULE__.handle_transfer/4, table)
+
+      try do
+        run.(table)
+      after
+        :telemetry.detach(__MODULE__)
+        :ets.delete(table)
+      end
+    else
+      run.(nil)
+    end
+  end
+
+  # One synchronous handler for all clients. Notifications and outcomes
+  # from a given client arrive in send order at the same publisher worker.
+  def handle_transfer(@event, %{monotonic_time: time, count: 1}, _metadata, table) do
+    case :ets.lookup(table, self()) do
+      [{_, worker}] ->
+        send(
+          worker,
+          {:bench_transfer, self(), System.convert_time_unit(time, :native, :microsecond)}
+        )
+
+      [] ->
+        :ok
+    end
+  end
+
+  def register(nil, _client), do: nil
+
+  def register(table, client) do
+    true = :ets.insert_new(table, {client, self()})
+    %{waiting: :queue.new(), sent: %{}, pre: %{}, post: %{}}
+  end
+
+  # One FIFO sender Link per client, no retries. The worker reads its
+  # mailbox only after recording the ref, even for an immediate Transfer.
+  def enqueue(nil, _ref), do: nil
+  def enqueue(timing, ref), do: %{timing | waiting: :queue.in(ref, timing.waiting)}
+
+  def transfer(timing, at) do
+    case :queue.out(timing.waiting) do
+      {{:value, ref}, waiting} ->
+        %{timing | waiting: waiting, sent: Map.put(timing.sent, ref, at)}
+
+      {:empty, _} ->
+        raise "unexpected first Transfer"
+    end
+  end
+
+  def complete(nil, _ref, _started, _finished, _window_start), do: nil
+
+  def complete(timing, ref, started, finished, window_start) do
+    {at, sent} = Map.pop(timing.sent, ref)
+
+    unless at && started <= at && at <= finished,
+      do: raise("missing or invalid Transfer timestamp")
+
+    if started >= window_start do
+      %{
+        timing
+        | sent: sent,
+          pre: Histogram.add(timing.pre, at - started),
+          post: Histogram.add(timing.post, finished - at)
+      }
+    else
+      %{timing | sent: sent}
+    end
+  end
+
+  def summary(publishers) do
+    if Enum.any?(publishers, &Map.get(&1, :timing)) do
+      {pre, post} =
+        Enum.reduce(publishers, {%{}, %{}}, fn row, {pre, post} ->
+          timing = row.timing
+
+          unless :queue.is_empty(timing.waiting) and map_size(timing.sent) == 0 and
+                   Enum.sum(Map.values(timing.pre)) == row.offered and
+                   Enum.sum(Map.values(timing.post)) == row.offered do
+            raise "publisher #{row.index} Transfer samples do not match measured starts"
+          end
+
+          {Histogram.merge(pre, timing.pre), Histogram.merge(post, timing.post)}
+        end)
+
+      %{pre_transfer_us: Histogram.summary(pre), post_transfer_us: Histogram.summary(post)}
+    else
+      %{}
+    end
+  end
+end
+
 defmodule GravitonMQBench.Fairness do
   @moduledoc false
-  alias GravitonMQBench.{Histogram, Stats}
+  alias GravitonMQBench.{Histogram, Stats, TransferTiming}
 
   def options(options) do
     publishers = Keyword.get(options, :publishers, 64)
     durable = Keyword.get(options, :durable_target, false)
     window = Keyword.get(options, :publish_window, 1)
+    timeout = Keyword.get(options, :publish_timeout, 60)
     consumers = Keyword.get(options, :consumers, 4)
     delay = Keyword.get(options, :slow_ms, 0)
     duration = Keyword.get(options, :duration, 15)
@@ -17,6 +120,11 @@ defmodule GravitonMQBench.Fairness do
     unless publishers in 1..64, do: raise("--publishers must be in 1..64")
     unless window in 1..16, do: raise("--publish-window must be in 1..16")
     if window > 1 and not durable, do: raise("--publish-window > 1 requires --durable-target")
+    unless timeout in 1..3_600, do: raise("--publish-timeout must be in 1..3600 seconds")
+
+    if Keyword.has_key?(options, :publish_timeout) and not durable,
+      do: raise("--publish-timeout requires --durable-target")
+
     unless consumers in 1..16, do: raise("--consumers must be in 1..16")
     unless delay in 0..1000, do: raise("--slow-ms must be in 0..1000")
     unless duration in 1..86_400, do: raise("--duration must be in 1..86400 seconds")
@@ -28,6 +136,7 @@ defmodule GravitonMQBench.Fairness do
       ns: [publishers],
       durable_target: durable,
       publish_window: window,
+      publish_timeout_ms: timeout * 1000,
       consumers: consumers,
       slow_ms: delay,
       credit: credit,
@@ -114,16 +223,26 @@ defmodule GravitonMQBench.Fairness do
     end)
   end
 
-  def collect(parent, publishers, consumers, ledger \\ %{}, rows \\ []) do
+  def collect(parent, publishers, consumers),
+    do: collect(parent, publishers, consumers, %{}, %{}, [])
+
+  defp collect(parent, publishers, consumers, ledger, e2e, rows) do
     receive do
-      {:arrived, key} ->
-        collect(parent, publishers, consumers, track(ledger, key, publishers), rows)
+      {:arrived, {index, _} = key, elapsed} ->
+        ledger = track(ledger, key, publishers)
+
+        e2e =
+          if elapsed,
+            do: Map.put(e2e, index, Histogram.add(Map.get(e2e, index, %{}), elapsed)),
+            else: e2e
+
+        collect(parent, publishers, consumers, ledger, e2e, rows)
 
       {:report, row} when consumers == 1 ->
-        send(parent, {:consumed, self(), {ledger, [row | rows]}})
+        send(parent, {:consumed, self(), {ledger, e2e, [row | rows]}})
 
       {:report, row} ->
-        collect(parent, publishers, consumers - 1, ledger, [row | rows])
+        collect(parent, publishers, consumers - 1, ledger, e2e, [row | rows])
 
       :stop ->
         :ok
@@ -131,9 +250,9 @@ defmodule GravitonMQBench.Fairness do
   end
 
   def arrived(state, key, sent, at) do
-    send(state.parent, {:arrived, key})
     sampled = Stats.in_window?(at, state.window_start, state.window_end)
     timed = Stats.in_window?(sent, state.window_start, state.window_end)
+    send(state.parent, {:arrived, key, if(timed, do: at - sent)})
 
     %{
       state
@@ -146,6 +265,58 @@ defmodule GravitonMQBench.Fairness do
         last: if(sampled, do: at, else: state.last)
     }
   end
+
+  # A completion at cutoff belongs to drain. A request started in the
+  # measurement window still contributes to latency even if it drains late.
+  def accepted(state, started, finished) do
+    sampled = Stats.in_window?(finished, state.window_start, state.window_end)
+    timed = Stats.in_window?(started, state.window_start, state.window_end)
+    latency = finished - started
+    # Integrate occupancy over just the measured interval. Include pending
+    # warmup work and cap the contribution from requests still live at cutoff.
+    overlap = min(finished, state.window_end) - max(started, state.window_start)
+
+    %{
+      state
+      | accept_tail_us: max(0, finished - state.window_end),
+        occupancy_us: state.occupancy_us + max(0, overlap),
+        latency_us: state.latency_us + if(timed, do: latency, else: 0),
+        measured: state.measured + if(sampled, do: 1, else: 0),
+        completed_after_window:
+          state.completed_after_window + if(finished >= state.window_end, do: 1, else: 0),
+        samples: if(timed, do: Histogram.add(state.samples, latency), else: state.samples),
+        max_gap: if(sampled, do: max(state.max_gap, finished - state.last), else: state.max_gap),
+        last: if(sampled, do: finished, else: state.last)
+    }
+  end
+
+  defp publisher_report(row, e2e, ms) do
+    arrivals = Map.get(e2e, row.index, %{})
+
+    unless Enum.sum(Map.values(row.samples)) == row.offered and
+             Enum.sum(Map.values(arrivals)) == row.offered do
+      raise "publisher #{row.index} latency samples do not match measured starts"
+    end
+
+    %{
+      index: row.index,
+      total: row.count,
+      offered: row.offered,
+      in_window: row.measured,
+      rate: Stats.rate(row.measured, ms),
+      mean_inflight: Float.round(row.occupancy_us / (ms * 1000), 4),
+      mean_accept_us: mean_accept(row.latency_us, row.offered),
+      max_gap_us: max(row.max_gap, row.window_end - row.last),
+      completed_after_window: row.completed_after_window,
+      accept_tail_us: row.accept_tail_us,
+      accept_latency_us: Histogram.summary(row.samples),
+      e2e_latency_us: Histogram.summary(arrivals)
+    }
+    |> Map.merge(TransferTiming.summary([row]))
+  end
+
+  defp mean_accept(_elapsed, 0), do: nil
+  defp mean_accept(elapsed, n), do: Float.round(elapsed / n, 1)
 
   def report(state) do
     %{
@@ -180,7 +351,7 @@ defmodule GravitonMQBench.Fairness do
     if squares > 0, do: Float.round(Enum.sum(values) ** 2 / (length(values) * squares), 6)
   end
 
-  def summary(rows, publishers, ms) do
+  def summary(rows, publishers, publisher_e2e, ms) do
     all = Enum.sort_by(rows, & &1.index)
     fast = Enum.filter(all, &(&1.slow_ms == 0))
     n = Enum.sum_by(all, & &1.in_window)
@@ -194,7 +365,23 @@ defmodule GravitonMQBench.Fairness do
     if map_size(accepted) == 0, do: raise("no publications started in sample window")
     if Enum.any?(fast, &(&1.in_window == 0)), do: raise("fast receiver made no progress")
 
+    senders =
+      publishers
+      |> Enum.sort_by(& &1.index)
+      |> Enum.map(&publisher_report(&1, publisher_e2e, ms))
+
+    worst_p99 = for %{accept_latency_us: %{p99: p99}} <- senders, do: p99
+
     %{
+      publishers: senders,
+      publisher_max_gap_us: Enum.max(Enum.map(senders, & &1.max_gap_us)),
+      publisher_max_p99_us: Enum.max(worst_p99),
+      mean_inflight: Float.round(Enum.sum_by(publishers, & &1.occupancy_us) / (ms * 1000), 4),
+      mean_accept_us:
+        mean_accept(
+          Enum.sum_by(publishers, & &1.latency_us),
+          Enum.sum_by(publishers, & &1.offered)
+        ),
       publisher_jain: jain(rates),
       publisher_min_rate: Stats.rate(Enum.min(rates), ms),
       idle_publishers: Enum.count(rates, &(&1 == 0)),
@@ -212,5 +399,6 @@ defmodule GravitonMQBench.Fairness do
           |> Map.put(:e2e_latency_us, Histogram.summary(row.e2e))
         end)
     }
+    |> Map.merge(TransferTiming.summary(publishers))
   end
 end

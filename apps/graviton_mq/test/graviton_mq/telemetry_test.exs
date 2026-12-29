@@ -80,6 +80,8 @@ defmodule GravitonMQ.TelemetryTest do
              connections: 0,
              links: 0,
              suspended_links: 0,
+             waiting_publishers: 0,
+             publication_slots: 0,
              deferred_publishers: 0,
              operations: 0,
              queue_requests: 0,

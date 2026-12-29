@@ -1657,8 +1657,10 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
               credit: link.credit - skipped
           }
 
+          # The broker budgets every publishing Link, including ordinary
+          # receiver-first Targets. A drain returns only unused credit.
           events =
-            if link.receiver_settle_mode == :second,
+            if state.options.peer_attach_policy == :defer or link.receiver_settle_mode == :second,
               do: [{:link_event, {:publication_drained, Link.identity(link), skipped}}],
               else: []
 

@@ -243,16 +243,18 @@ end
 marker = Path.join(directory, "baseline")
 if stage == "write", do: File.write!(marker, version)
 
-if File.read!(marker) == "0.8.0" do
+baseline = File.read!(marker)
+
+if baseline in ["0.8.0", "0.9.0"] do
   defmodule PublisherUpgrade do
-    alias GravitonMQ.Core.Message
+    alias GravitonMQ.Core.{Message, Outcome}
     alias GravitonMQ.Runtime.AMQP10.{Persistence, Queue, Terminus}
     alias GravitonMQ.Storage.WAL
 
     @prefix <<0, 83, 117, 160, 8, 97, 98>>
     @raw @prefix <> "cdefgh"
 
-    def run(stage, directory) do
+    def run(baseline, stage, directory) do
       File.mkdir_p!(directory)
 
       config = %{
@@ -267,6 +269,13 @@ if File.read!(marker) == "0.8.0" do
         }
       }
 
+      case baseline do
+        "0.8.0" -> singleton(stage, config)
+        "0.9.0" -> window(stage, %{config | queue_options: [max_messages: 16]})
+      end
+    end
+
+    defp singleton(stage, config) do
       if stage == "write" do
         {:ok, queue} = Queue.start_link({config, "orders"})
         id = Terminus.encode_target(%{id: <<1::256>>, principal: <<2::256>>, seconds: 300})
@@ -318,16 +327,101 @@ if File.read!(marker) == "0.8.0" do
       end
     end
 
+    # The old VM writes a full 16-tag v4 snapshot, then a non-contiguous
+    # activation mask and a tagged withdrawal in its WAL tail. Neither
+    # operation may delete the corresponding enqueued message.
+    defp window("write", config) do
+      {:ok, queue} = Queue.start_link({config, "orders"})
+      id = Terminus.encode_target(%{id: <<1::256>>, principal: <<2::256>>, seconds: 300})
+      {:ok, g} = Queue.request(queue, {:register_terminus, id, self()})
+      for n <- 1..15, do: publish(queue, id, g, n)
+      :ok = Queue.request(queue, {:publication, id, g, {<<16>>, @prefix}})
+      :ok = GenServer.stop(queue)
+      compact(config, 4)
+
+      {queue, id, g} = resume_window(config, [], [7], 15)
+      :ok = Queue.request(queue, {:forget_publication, id, g, <<3>>})
+    end
+
+    defp window("recover", config) do
+      {queue, id, g} = resume_window(config, [7, 3], [], 15)
+      publish(queue, id, g, 16)
+
+      %{free_messages: 0, accepted_publications: 14, partial_publications: 0} =
+        Queue.status(queue)
+
+      :ok = Queue.request(queue, {:forget_publication, id, g, <<15>>})
+      :ok = GenServer.stop(queue)
+      compact(config, 4)
+    end
+
+    defp window("verify", config) do
+      {queue, id, g} = resume_window(config, [7, 3, 15], [], 16)
+      :ok = Queue.request(queue, {:forget_publication, id, g, <<16>>})
+      %{ready: 16, accepted_publications: 12, partial_publications: 0} = Queue.status(queue)
+
+      {:ok, reader} = Queue.register(queue, "reader", self())
+      {:ok, deliveries} = Queue.claim(queue, "reader", reader, 16, 65_536)
+      expected = Enum.map(1..16, &body/1)
+      ^expected = Enum.map(deliveries, fn {_, message, _} -> message.encoded_content end)
+
+      for {delivery, _, _} <- deliveries do
+        :ok = Queue.settle(queue, "reader", reader, delivery.id, %Outcome.Retire{})
+      end
+
+      %{messages: 0, inflight: 0, pending_publications: 12} = Queue.status(queue)
+    end
+
+    defp body(n), do: @prefix <> <<n::48>>
+
+    defp publish(queue, id, g, n) do
+      request =
+        {:enqueue, body(n), %Message.Format{family: "amqp-1.0", identifier: 0}, %Message.Index{},
+         true}
+
+      {:ok, {:accepted_durable, _}} = Queue.request(queue, {:publish, id, g, <<n>>, request})
+    end
+
+    defp resume_window(config, missing, drop, ready) do
+      {:ok, queue} = Queue.start_link({config, "orders"})
+      :ok = Queue.watch(queue, self())
+
+      {:ok, [%{consumer: id, generation: g, expires: expires}]} =
+        Queue.request(queue, {:recover_termini, self()})
+
+      offered = for n <- 16..1//-1, do: <<n>>
+      {:ok, {:publisher, records}} = Queue.request(queue, {:resume, id, g, offered, expires})
+      tags = for n <- 16..1//-1, n not in missing, do: <<n>>
+      ^tags = Enum.map(records, & &1["tag"])
+      count = length(tags)
+      %{ready: ^ready, pending_publications: ^count} = Queue.status(queue)
+
+      for %{"tag" => <<n>>} = record <- records do
+        if n == 16 and ready == 15 do
+          digest = :crypto.hash(:sha256, @prefix)
+          %{"status" => "partial", "prefix" => @prefix, "digest" => ^digest} = record
+        else
+          digest = :crypto.hash(:sha256, body(n))
+          %{"status" => "accepted", "digest" => ^digest} = record
+        end
+      end
+
+      keep = for <<n>> <- tags, n not in drop, do: <<n>>
+      :ok = Queue.request(queue, {:activate_target, id, g, expires, keep})
+      {queue, id, g}
+    end
+
     defp compact(config, version) do
       {:ok, p, machine} = Persistence.open(config.persistence, "orders", config.queue_options)
-      {:ok, [_, chunk] = base} = Persistence.compaction_events(machine, "orders", 8192)
-      %{"version" => ^version} = :erlang.binary_to_term(chunk.data["bytes"], [:safe])
+      {:ok, [_ | chunks] = base} = Persistence.compaction_events(machine, "orders", 8192)
+      bytes = Enum.map_join(chunks, & &1.data["bytes"])
+      %{"version" => ^version} = :erlang.binary_to_term(bytes, [:safe])
       {:ok, _} = WAL.compact(p.owner, base)
       Persistence.close(p)
     end
   end
 
-  PublisherUpgrade.run(stage, Path.join(directory, "publisher"))
+  PublisherUpgrade.run(baseline, stage, Path.join(directory, "publisher"))
 end
 
 Upgrade.run(System.argv())

@@ -72,6 +72,8 @@ jobs:
     strategy:
       matrix:
         include:
+          - version: 0.9.0
+            sha: c96a41d3a3de71c5f8962ac621285abd8512f14f
           - version: 0.8.0
             sha: 1ecef02d3d8fa5f84f00fbde30bbdf58e7c62873
           - version: 0.7.0
@@ -186,9 +188,52 @@ jobs:
             ${{ runner.temp }}/durable-soak/summary.json
             ${{ runner.temp }}/durable-soak/samples.jsonl
 
-  publish-source:
-    needs: [checks, upgrade, interoperability]
+  publisher-comparison:
     if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/main' &&
+      startsWith(github.event.head_commit.message, 'release(source): v0.10.0')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 80
+    env:
+      ERL_FLAGS: "+S 4:4"
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@v7
+        with:
+          ref: c96a41d3a3de71c5f8962ac621285abd8512f14f
+          path: .credit-baseline
+          persist-credentials: false
+      - uses: erlef/setup-beam@v1
+        with:
+          version-file: .tool-versions
+          version-type: strict
+      - name: Compile both publisher versions
+        run: |
+          (cd .credit-baseline && mix deps.get && mix compile --force --warnings-as-errors)
+          mix deps.get
+          mix compile --force --warnings-as-errors
+      - name: Compare durable publishers on one filesystem
+        run: bash scripts/qualification/publisher_windows.sh .credit-baseline "$RUNNER_TEMP/publisher-windows"
+        env:
+          TMPDIR: ${{ runner.temp }}
+      - name: Preserve per-publisher results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: publisher-windows
+          path: ${{ runner.temp }}/publisher-windows/*/results.json
+
+  publish-source:
+    needs: [checks, upgrade, interoperability, publisher-comparison]
+    if: >-
+      !cancelled() &&
+      needs.checks.result == 'success' && needs.upgrade.result == 'success' &&
+      needs.interoperability.result == 'success' &&
+      (needs.publisher-comparison.result == 'success' ||
+       (needs.publisher-comparison.result == 'skipped' &&
+        !startsWith(github.event.head_commit.message, 'release(source): v0.10.0'))) &&
       github.repository == 'gsmlg-dev/graviton_mq' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       startsWith(github.event.head_commit.message, 'release(source): v')

@@ -236,16 +236,26 @@ The default is **1**. It accepts integers **1–16** and applies only to
 durable Targets. A grant is a batch. The broker waits until the sender
 uses or returns all its credit and all the batch's receipts retire before
 issuing the next batch. One slow settlement can therefore delay new sends
-on its Link. Other Links and consumers continue independently.
+on its Link. Other publishers can use the remaining budget while the
+first Link waits for settlement. Consumers keep their own claim rotation.
 
 - Each slot reserves the negotiated maximum message size. With a 1 MiB
   maximum and the default 4 MiB incoming Session budget, at most four slots
   fit. For 16, set `endpoint_options: [session_options: [max_incoming_bytes:
   16_777_216]]` or reduce the maximum message size. Allow room for all
   active Links in the Session, pending operations and outgoing controls.
-  An idle sender can hold credit indefinitely. A blocked Link retries
-  demand at 50 ms intervals. Isolate independent publishers in separate
-  Sessions when their reservation budgets would conflict.
+  The Manager limits the sum of outstanding publisher reservations by
+  Session bytes, incoming deliveries, pending operations and control
+  capacity. The Connection also caps the sum across Sessions at
+  `max_pending_operations`. A grant can use at most an equal share of
+  each limit across that owner's active publishing Links, rounded down
+  with a minimum of one if space remains. The protocol engine can still
+  reduce a grant or reject demand. A refusal returns the reservation and
+  retries after 50 ms with the same place in line.
+- A sender can hold an issued credit indefinitely. Use separate Connections
+  or leave enough spare capacity to isolate idle publishers. Returning
+  unused credit via drain makes it available again. A partial delivery
+  keeps its own reservation through completion or abort.
 - The queue's free slots, free bytes and consumer progress can further
   reduce a grant. A recovered set can be larger than the current grant.
   The broker can settle it over multiple grants, including after a
@@ -455,6 +465,34 @@ Uncertain writes freeze that queue. A publishing Connection closes without
 an outcome. Recovery can replay a complete prefix of a partially written
 group. Applications must reconcile uncertain outcomes.
 
+### Publisher scheduling
+
+The Manager gives each publishing Link a ticket when it becomes eligible
+for its next grant. A ticket lasts until demand succeeds or the Link
+goes away. Each pump gathers waiters across all batches before asking
+for queue status. Consumers rotate first, then publishers in ticket order.
+A status reply belongs to one attachment and grant round. Replies from
+different queues can race. The Manager leaves a slot for each older
+eligible waiter up to its Session's free budget. A full or throttled queue
+temporarily yields its place. A later positive status restores the original
+ticket. An unresponsive queue is subject to the queue request deadline.
+
+For ordinary traffic and durable traffic alike, reservations start before
+the demand command. A clipped grant returns the difference. A transfer
+replaces its reservation with an admission or an outstanding receipt.
+Detach and connection loss release active slots. Parked records continue
+to occupy storage. An agreed recovery uses the shared Session and
+Connection budgets even when it bypasses the queue's free-space check.
+
+For a queue with C consumers and P active publishing Links, a single
+durable Link can use its configured window subject to available space.
+When P exceeds one, a grant is capped at `max(1, floor(2 * C / P))`
+while consumers are present. With no consumers the Manager divides the
+remaining per-grant ceiling by P, with a minimum of one if capacity allows.
+The Manager counts active Links even while they settle. This keeps a
+fast Link from consuming a slow Link's share every round. Ordinary Links
+still receive one slot at a time. There is no cross-queue delivery order.
+
 While consumers make progress, the Manager defers new publisher credit at
 two ready messages per registered consumer. A durable queue also defers at
 four combined ready messages and outstanding grants per consumer, or when
@@ -473,9 +511,9 @@ the durable queue has at least two ready messages per consumer and a
 retirement in the last 500 ms, probes wait for the backlog to drain.
 Claims alone cannot extend this guard. Otherwise, while the soft window
 is full a durable queue allows one probe per 100 ms across all publishers,
-considering older deadlines first. Status exposes `deferred_publishers`.
-See the [wait and commit measurements](TELEMETRY.md). A monotonic sequence
-at first deferral breaks ties within a millisecond. A one-second wait therefore
+considering older eligible tickets first. Status exposes `waiting_publishers`,
+`deferred_publishers` and `publication_slots`. See the
+[wait and commit measurements](TELEMETRY.md). A one-second wait
 does not guarantee a grant. This prevents a burst when many deadlines expire
 together. Memory queues keep the per-publisher fallback. Normal grants resume
 when pressure eases, progress expires or the last consumer leaves. Existing

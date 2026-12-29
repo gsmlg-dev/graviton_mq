@@ -185,13 +185,34 @@ defmodule GravitonMQ.Runtime.AMQP10.Config do
       with {:ok, persistence} <- persistence(persistence),
            {:ok, machine} <- Endpoint.new(endpoint),
            true <- machine.limits.max_frame_size <= config.max_input_bytes,
-           {:ok, _session} <- SessionEngine.new(0, 0, session),
+           {:ok, validated} <- SessionEngine.new(0, 0, session),
            {:ok, _queue} <-
              Machine.new(
                NodeId.new("configuration-validation"),
                Keyword.put(queue_options, :incarnation, "configuration-validation")
              ) do
-        {:ok, %{config | endpoint_options: endpoint, persistence: persistence}}
+        # Use the protocol engine's validated defaults. Every granted slot
+        # may require a pending second settlement before any other retires.
+        opts = validated.options
+
+        budgets = %{
+          connection: machine.options.max_pending_operations,
+          session:
+            Enum.min([
+              opts.max_pending,
+              opts.max_control_queue,
+              opts.max_incoming_deliveries,
+              div(opts.max_incoming_bytes, opts.max_message_bytes)
+            ]),
+          message_bytes: opts.max_message_bytes
+        }
+
+        {:ok,
+         Map.put(
+           %{config | endpoint_options: endpoint, persistence: persistence},
+           :publication_budgets,
+           budgets
+         )}
       else
         false -> {:error, :input_buffer_below_frame_limit}
         {:error, _} = error -> error

@@ -1,5 +1,14 @@
 # Capability and qualification matrix
 
+## [0.10.0 GitHub source release](releases/0.10.0.md)
+
+| Area | Available | Boundary |
+| --- | --- | --- |
+| [Publishing](AMQP10_BROKER.md#recovering-a-publication) | Smaller grants for competing Links, oldest eligible waiter first, shared Session and Connection reservations across queues | Existing grants are irrevocable. An idle sender can hold the last slot. No global FIFO guarantee |
+| [Recovery](qualification/2026-12-29-phase10.md) | Settle agreed outcomes on full queues, restore v4 tag tables from 0.9.0, recover across reduced grants | Same complete-map requirement, one partial per durable Link, window 1–16, default 1 |
+| [Telemetry](TELEMETRY.md) | Waiting publishers, charged slots, grant size and latency, demand retries and first Transfer timing | No identifying labels. An emitted frame can still fail |
+| [Comparisons](../scripts/bench/README.md#comparing-publisher-windows) | Sender gaps, measured starts, per-Link latency, drain and receipt checks | Compare on the same storage. Large client windows can increase time waiting to send |
+
 ## [0.9.0 GitHub source release](releases/0.9.0.md)
 
 These rows supersede the corresponding earlier limits.

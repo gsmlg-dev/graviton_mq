@@ -132,8 +132,14 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
          retire_progress: %{},
          next_grant: %{},
          publications: %{},
+         publishing_links: %{},
+         publisher_waiters: %{},
+         session_links: %{},
+         connection_links: %{},
+         session_slots: %{},
+         connection_slots: %{},
          last_consumer: %{},
-         consumer_waiters: %{},
+         wave_waiters: %{},
          retry_timer: nil,
          exchanges: %{},
          requests: QueueRequests.new(@max_queue_requests),
@@ -221,6 +227,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
           connections: map_size(state.connections),
           links: map_size(state.routes),
           suspended_links: map_size(state.parked),
+          waiting_publishers:
+            Enum.count(state.routes, fn {_, route} -> is_integer(route.credit_order) end),
+          publication_slots: Enum.sum(Map.values(state.publications)),
           deferred_publishers:
             Enum.count(state.routes, fn {_, route} -> is_integer(route.credit_started) end),
           auth_jobs: map_size(state.jobs),
@@ -401,8 +410,6 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     end
   end
 
-  # The queue cannot revoke a claim already made for a Link. Retire an
-  # unsent, expired claim here even if the connection never regains capacity.
   defp info({:timeout, timer, {:retry_credit, key}}, state) do
     case state.routes[key] do
       %{busy: {:retry_credit, ^timer}} = route ->
@@ -413,6 +420,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     end
   end
 
+  # Retire an expired claim even if the connection never regains capacity.
   defp info({:timeout, timer, {:pending_expiry, key}}, state) do
     case Map.get(state.routes, key) do
       %{pending_delivery: {delivery, bytes, deadline, ^timer}} = route ->
@@ -605,7 +613,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
               settling: 0,
               credit_due: nil,
               credit_order: nil,
+              credit_blocked: false,
               credit_started: nil,
+              waiting_since: nil,
               credit: false,
               receiving: false
             }
@@ -725,7 +735,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     key = {connection, sid, identity}
 
     case state.routes[key] do
-      %{phase: :active, role: :receiver, recovery: %{durable: true}} = route
+      %{phase: :active, role: :receiver} = route
       when skipped > 0 and skipped <= route.publication_credit ->
         left = route.publication_credit - skipped
         put_route(state, key, %{route | credit: left > 0, publication_credit: left})
@@ -758,7 +768,13 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
         state
 
       route ->
-        put_route(state, key, %{route | credit: false, receiving: false, partial_publication: nil})
+        put_route(state, key, %{
+          route
+          | credit: false,
+            receiving: false,
+            publication_credit: 0,
+            partial_publication: nil
+        })
     end
   end
 
@@ -789,6 +805,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
           put_route(state, key, %{
             route
             | credit: false,
+              publication_credit: 0,
               receiving: true,
               partial_publication: nil
           })
@@ -1432,9 +1449,26 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
 
     route =
       case operation.kind do
-        :demand -> %{route | busy: nil, credit: true, publication_credit: value}
-        :settle -> %{route | busy: nil, receiving: false}
-        _ -> %{route | busy: nil}
+        :demand ->
+          Telemetry.stage(:publisher_grant, route.waiting_since, value)
+
+          %{
+            route
+            | busy: nil,
+              credit: true,
+              publication_credit: value,
+              credit_order: nil,
+              credit_blocked: false,
+              waiting_since: nil,
+              credit_started: nil,
+              credit_due: nil
+          }
+
+        :settle ->
+          %{route | busy: nil, receiving: false}
+
+        _ ->
+          %{route | busy: nil}
       end
 
     put_route(state, operation.key, route)
@@ -1449,9 +1483,10 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
 
   # Another Link can have reserved the whole Session budget. Keep its
   # deliveries alive and throttle the blocked Link, even on a busy pump.
-  defp complete(state, %{kind: :demand, key: key}, {:error, reason})
+  defp complete(state, %{kind: :demand, key: key, started: started}, {:error, reason})
        when reason in [:demand_not_admitted, :operation_limit] do
     route = state.routes[key]
+    Telemetry.stage(:publisher_retry, started)
     timer = :erlang.start_timer(@capacity_retry, self(), {:retry_credit, key})
     put_route(state, key, %{route | busy: {:retry_credit, timer}, publication_credit: 0})
   end
@@ -1727,10 +1762,11 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     case outcome do
       {:known, status} when is_map(status) ->
         keys =
-          if status.consumers > 1 or
-               (status.consumers == 1 and state.config.profile == :local_durable),
-             do: consumer_order(state, waiters),
-             else: MapSet.to_list(waiters)
+          for {key, token, order} <- waiters,
+              match?(%{token: ^token, credit_order: ^order}, state.routes[key]),
+              do: key
+
+        keys = Enum.map(consumer_order(state, keys), &waiter(state, &1))
 
         pump_status(state, entry.queue, %{
           token: make_ref(),
@@ -1848,12 +1884,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
 
     # Oldest blocked publisher first. A newly attached or just replenished
     # Link cannot repeatedly take the next free slot from an older waiter.
-    publishers =
-      if state.config.profile == :local_durable do
-        Enum.sort_by(others, fn key -> PublicationCredit.priority(state.routes[key]) end)
-      else
-        others
-      end
+    publishers = Enum.sort_by(others, fn key -> PublicationCredit.priority(state.routes[key]) end)
 
     ordered ++ publishers
   end
@@ -1865,10 +1896,13 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     {keys, remaining} = Enum.split(batch.keys, state.config.max_pump_actions)
 
     state =
-      Enum.reduce(keys, state, fn key, state ->
+      Enum.reduce(keys, state, fn {key, token, order}, state ->
         case Map.get(state.routes, key) do
-          %{queue: ^queue} -> elem(continue_route(state, key, batch.status), 0)
-          _ -> state
+          %{queue: ^queue, token: ^token, credit_order: ^order} ->
+            elem(continue_route(state, key, batch.status), 0)
+
+          _ ->
+            state
         end
       end)
 
@@ -1894,7 +1928,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
       send(self(), :pump)
       state
     else
-      state = submit_consumer_waiters(state)
+      state = submit_wave_waiters(state)
 
       if state.pump_again do
         schedule(%{state | pump_scheduled: false, pump_again: false})
@@ -1921,67 +1955,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
       } =
           route
       when map_size(route.publishing) == 0 ->
-        maximum = session_maximum(state.config)
-
-        limit =
-          if match?(%{durable: true}, route.recovery),
-            do:
-              min(
-                state.config.max_pending_publications_per_link,
-                Keyword.get(state.config.endpoint_options, :max_pending_operations, 256)
-              ),
-            else: 1
-
-        case status do
-          _ when map_size(route.resume_publications) > 0 ->
-            # A full queue must not deadlock terminal outcomes. A resumed
-            # body still goes through normal (atomic) capacity checks.
-            slots = min(limit, map_size(route.resume_publications))
-            grant(state, key, route, maximum, :publisher_wait, slots)
-
-          nil ->
-            need_status(state, key, route.queue)
-
-          %{free_messages: messages, free_bytes: bytes} when messages > 0 and bytes >= maximum ->
-            # Under sustained consumer progress, let the queue drain before
-            # granting every publisher another credit against one status.
-            # A bounded retry reopens admission even if credit runs out,
-            # the peer disappears, or it stops settling entirely.
-            now = now()
-
-            case PublicationCredit.decide(state, route, status, now) do
-              :defer ->
-                route =
-                  if route.credit_due do
-                    route
-                  else
-                    order =
-                      if state.config.profile == :local_durable,
-                        do: System.unique_integer([:monotonic])
-
-                    %{
-                      route
-                      | credit_due: now + @publisher_grace,
-                        credit_order: order,
-                        credit_started: System.monotonic_time()
-                    }
-                  end
-
-                {state |> put_route(key, route) |> retry_pump(), false}
-
-              :grant ->
-                ceiling = min(limit, min(messages, div(bytes, maximum)))
-                slots = PublicationCredit.window(state, route, status, ceiling)
-                grant(state, key, route, maximum, :publisher_wait, slots)
-
-              {:probe, next} ->
-                next_grant = Map.put(state.next_grant, route.queue, next)
-                grant(%{state | next_grant: next_grant}, key, route, maximum, :publisher_probe, 1)
-            end
-
-          _ ->
-            {state, false}
-        end
+        pump_publisher(state, key, route, status)
 
       %{phase: :active, busy: nil, queue_ref: nil, role: :sender, settling: 0} = route ->
         case capacity(state, key) do
@@ -2015,15 +1989,92 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     end
   end
 
+  # Full queues can still accept agreed outcomes. Resumed bodies undergo
+  # normal admission. Both paths share Session and Connection reservations.
+  defp pump_publisher(state, key, route, status) do
+    cond do
+      not route.credit_blocked and PublicationCredit.capacity(state, key) == 0 ->
+        {state, false}
+
+      map_size(route.resume_publications) > 0 ->
+        offer(state, key, route, :resume, status)
+
+      is_nil(status) ->
+        collect_waiter(state, route.queue, key)
+
+      status.free_messages < 1 or
+          status.free_bytes < state.config.publication_budgets.message_bytes ->
+        {block_publisher(state, key, route), false}
+
+      true ->
+        now = now()
+
+        case PublicationCredit.decide(state, route, status, now) do
+          :defer ->
+            route =
+              if route.credit_due,
+                do: route,
+                else: %{
+                  route
+                  | credit_due: now + @publisher_grace,
+                    credit_started: System.monotonic_time()
+                }
+
+            {state |> block_publisher(key, route) |> retry_pump(), false}
+
+          decision ->
+            offer(state, key, route, decision, status)
+        end
+    end
+  end
+
+  defp block_publisher(state, key, %{credit_blocked: true} = route),
+    do: put_route(state, key, route)
+
+  defp block_publisher(state, key, route) do
+    # A later ticket on another queue may already have yielded to this one.
+    state = put_route(state, key, %{route | credit_blocked: true})
+    if Map.has_key?(state.publisher_waiters, elem(key, 0)), do: schedule(state), else: state
+  end
+
+  defp offer(state, key, route, decision, status) do
+    route = %{route | credit_blocked: false}
+    state = put_route(state, key, route)
+    capacity = PublicationCredit.allowance(state, key, route.credit_order)
+    maximum = state.config.publication_budgets.message_bytes
+
+    limit =
+      if match?(%{durable: true}, route.recovery),
+        do: min(capacity, state.config.max_pending_publications_per_link),
+        else: min(capacity, 1)
+
+    case decision do
+      _ when limit == 0 ->
+        {state, false}
+
+      :resume ->
+        slots = min(limit, map_size(route.resume_publications))
+        grant(state, key, route, maximum, :publisher_wait, slots)
+
+      :grant ->
+        ceiling = min(limit, min(status.free_messages, div(status.free_bytes, maximum)))
+        slots = PublicationCredit.window(state, route, status, ceiling)
+        grant(state, key, route, maximum, :publisher_wait, slots)
+
+      {:probe, next} ->
+        next_grant = Map.put(state.next_grant, route.queue, next)
+        grant(%{state | next_grant: next_grant}, key, route, maximum, :publisher_probe, 1)
+    end
+  end
+
   defp grant(state, key, route, maximum, stage, slots) do
     if route.credit_started, do: Telemetry.stage(stage, route.credit_started)
 
     state =
       put_route(state, key, %{
         route
-        | credit_due: nil,
-          credit_order: nil,
-          credit_started: nil,
+        | credit_started: nil,
+          credit_due: nil,
           publication_credit: slots
       })
 
@@ -2102,12 +2153,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
 
   # Collect competing consumers over the whole wave. A status request per
   # partial batch would let the same early batch win every sparse arrival.
-  defp pump_sender(state, key, route, _capacity, nil) do
-    waiters =
-      Map.update(state.consumer_waiters, route.queue, MapSet.new([key]), &MapSet.put(&1, key))
-
-    {%{state | consumer_waiters: waiters}, true}
-  end
+  defp pump_sender(state, key, route, _capacity, nil), do: collect_waiter(state, route.queue, key)
 
   # An empty claim racing a later enqueue could steal the next turn. Queue
   # notifications wake the pump when a message becomes available.
@@ -2134,15 +2180,26 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     end
   end
 
-  defp submit_consumer_waiters(state) do
-    Enum.reduce(state.consumer_waiters, %{state | consumer_waiters: %{}}, fn {queue, keys},
-                                                                             state ->
+  defp waiter(state, key) do
+    route = Map.fetch!(state.routes, key)
+    {key, route.token, route.credit_order}
+  end
+
+  defp collect_waiter(state, queue, key) do
+    key = waiter(state, key)
+    waiters = Map.update(state.wave_waiters, queue, MapSet.new([key]), &MapSet.put(&1, key))
+    {%{state | wave_waiters: waiters}, true}
+  end
+
+  defp submit_wave_waiters(state) do
+    Enum.reduce(state.wave_waiters, %{state | wave_waiters: %{}}, fn {queue, keys}, state ->
       if fenced?(state, queue), do: state, else: elem(add_waiters(state, queue, keys), 0)
     end)
   end
 
   # One status request per queue serves every route waiting on it.
-  defp need_status(state, key, queue), do: add_waiters(state, queue, MapSet.new([key]))
+  defp need_status(state, key, queue),
+    do: add_waiters(state, queue, MapSet.new([waiter(state, key)]))
 
   defp add_waiters(state, queue, _keys) when is_map_key(state.status_batches, queue),
     do: {put_in(state.status_batches[queue].again, true), false}
@@ -2180,12 +2237,6 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     do: {issue(state, key, :drain, {:drain_exhausted, elem(key, 2), token}), true}
 
   defp drain_exhausted(state, _key, _capacity), do: {state, false}
-
-  defp session_maximum(config),
-    do:
-      config.endpoint_options
-      |> Keyword.get(:session_options, [])
-      |> Keyword.get(:max_message_bytes, 1_048_576)
 
   defp issue(state, key, kind, command) do
     route = Map.fetch!(state.routes, key)
@@ -2358,7 +2409,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     case Map.get(state.routes, entry.key) do
       %{token: token, settling: count} = route when token == entry.route_token and count > 0 ->
         route = %{route | settling: count - 1}
-        {route, put_route(state, entry.key, route)}
+        state = put_route(state, entry.key, route)
+        {state.routes[entry.key], state}
 
       _ ->
         {nil, state}
@@ -2369,7 +2421,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     case Map.get(state.routes, entry.key) do
       %{token: token, queue_ref: id} = route when token == entry.route_token and id == entry.id ->
         route = %{route | queue_ref: nil}
-        {route, put_route(state, entry.key, route)}
+        state = put_route(state, entry.key, route)
+        {state.routes[entry.key], state}
 
       _ ->
         {nil, state}
@@ -2465,7 +2518,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
           end)
 
         operations = Map.reject(state.operations, fn {_, op} -> op.key == key end)
-        state = track_publications(state, route.queue, route, nil)
+        state = PublicationCredit.track(state, key, route.queue, route, nil)
         state = %{state | routes: routes, operations: operations, jobs: jobs}
 
         # A route still registering has no consumer yet; its late reply is
@@ -2495,7 +2548,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
           | anchors: anchors,
             parked: drop_parked(state.parked, queue),
             queue_fences: state.queue_fences + 1,
-            consumer_waiters: Map.delete(state.consumer_waiters, queue),
+            wave_waiters: Map.delete(state.wave_waiters, queue),
             last_consumer: Map.delete(state.last_consumer, queue),
             consumer_progress: Map.delete(state.consumer_progress, queue),
             retire_progress: Map.delete(state.retire_progress, queue),
@@ -2570,43 +2623,36 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   defp fenced?(state, queue), do: not Map.has_key?(state.anchors, queue)
   defp unavailable, do: error("amqp:internal-error", "queue is unavailable")
 
+  # Stamp eligibility at the lifecycle transition, before a partial pump
+  # can visit a freshly replenished Link ahead of a previous waiter.
+  defp ticket(
+         %{
+           phase: :active,
+           role: :receiver,
+           busy: nil,
+           queue_ref: nil,
+           previous_expiry: nil,
+           credit: false,
+           receiving: false,
+           credit_order: nil
+         } = route
+       )
+       when map_size(route.publishing) == 0 do
+    %{
+      route
+      | credit_order: System.unique_integer([:monotonic]),
+        waiting_since: System.monotonic_time()
+    }
+  end
+
+  defp ticket(route), do: route
+
   defp put_route(state, key, route) do
-    state = track_publications(state, route.queue, state.routes[key], route)
+    route = ticket(route)
+    state = PublicationCredit.track(state, key, route.queue, state.routes[key], route)
     %{state | routes: Map.put(state.routes, key, route)}
   end
 
-  # Track from the demand command until settlement, abort or route teardown.
-  # Counting here avoids a scan of every Link for each credit grant.
-  defp track_publications(%{config: %{profile: :local_durable}} = state, queue, old, new) do
-    delta = publication_slot(new) - publication_slot(old)
-
-    case delta do
-      0 ->
-        state
-
-      _ ->
-        n = Map.get(state.publications, queue, 0) + delta
-
-        counts =
-          if n == 0,
-            do: Map.delete(state.publications, queue),
-            else: Map.put(state.publications, queue, n)
-
-        %{state | publications: counts}
-    end
-  end
-
-  defp track_publications(state, _, _, _), do: state
-
-  defp publication_slot(%{role: :receiver, phase: :active, recovery: %{durable: true}} = route) do
-    route.publication_credit + map_size(route.publishing)
-  end
-
-  defp publication_slot(%{role: :receiver, phase: :active} = route) do
-    if route.credit or route.receiving or is_reference(route.busy), do: 1, else: 0
-  end
-
-  defp publication_slot(_), do: 0
   defp route_matches?(state, key, token), do: match?(%{token: ^token}, Map.get(state.routes, key))
 
   defp closing?(state, connection),

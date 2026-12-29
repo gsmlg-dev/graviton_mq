@@ -137,6 +137,7 @@ defmodule GravitonMQ.AMQP10.RuntimeBoundariesTest do
       extra = attach!(client, "waiting", :sender)
       assert {:ok, publish} = Client.send_message(client, 0, extra, message("one"))
       eventually!(fn -> Broker.status(manager).deferred_publishers == 1 end)
+      assert %{waiting_publishers: 1, publication_slots: unquote(n * 4)} = Broker.status(manager)
       refute_receive {:graviton_mq, ^client, {:operation, ^publish, _}}, 100
       assert {:ok, _} = operation(Client.detach(client, 0, hd(senders)), client)
 
@@ -172,7 +173,7 @@ defmodule GravitonMQ.AMQP10.RuntimeBoundariesTest do
     assert_receive {:graviton_mq, ^subscriber, {:delivery, ref, 0, ^receiver, ^raw, _}}, 3_000
     assert {:ok, _} = operation(Client.settle(subscriber, ref, %Outcome.Accepted{}), subscriber)
 
-    for op <- [:credit, :group_commit, :enqueue, :claim, :transfer, :settle] do
+    for op <- [:credit, :publisher_grant, :group_commit, :enqueue, :claim, :transfer, :settle] do
       assert_receive {:stage, %{operation: ^op} = metadata, measurements}, 3_000
       assert map_size(metadata) == 1
       assert %{duration: elapsed, count: 1} = measurements

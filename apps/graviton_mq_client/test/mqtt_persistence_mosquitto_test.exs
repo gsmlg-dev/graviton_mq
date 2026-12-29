@@ -488,9 +488,20 @@ defmodule GravitonMQ.MQTTClient.PersistenceMosquittoTest do
 
     second_vm = beam!(script, ["recover"])
 
+    # As on the first boot, include child VM startup. The child still
+    # has five seconds for each recovery event once the client starts.
     Peer.eventually!(
-      fn -> Peer.snapshot(second_vm).output =~ "RECOVERED=" <> stable_identity end,
-      fn -> Peer.snapshot(second_vm) end
+      fn ->
+        case Peer.snapshot(second_vm) do
+          %{exit_status: nil, output: output} ->
+            output =~ "RECOVERED=" <> stable_identity
+
+          %{exit_status: status} ->
+            flunk("recovery VM exited during startup with status #{status}")
+        end
+      end,
+      fn -> Peer.snapshot(second_vm) end,
+      20_000
     )
 
     assert_receive {:puback_loss_proxy, ^proxy, {:connect, 2, %{clean_start: false}}}, 5_000

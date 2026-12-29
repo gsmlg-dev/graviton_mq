@@ -2,6 +2,7 @@ defmodule GravitonMQ.AMQP10.DurableTargetTest do
   use ExUnit.Case, async: false
   @moduletag :tmp_dir
   @moduletag timeout: 60_000
+  @single_slot [session_options: [max_incoming_bytes: 1_048_576]]
 
   alias GravitonMQ.AMQP10Client, as: Client
   alias GravitonMQ.AMQP10.{Outcome, Value}
@@ -33,7 +34,7 @@ defmodule GravitonMQ.AMQP10.DurableTargetTest do
   test "a saturated Session leaves its other Target attached until reservations free", %{
     tmp_dir: dir
   } do
-    {_broker, port} = start_broker(dir, 32, nil, 0, 16, 1_048_576)
+    {_broker, port} = start_broker(dir, 32, window: 16, endpoint_options: @single_slot)
     sender = client(dir, port)
     assert {:ok, 1} = op(sender, Client.open_session(sender, 1))
     first = sender_link(sender, "first")
@@ -49,10 +50,118 @@ defmodule GravitonMQ.AMQP10.DurableTargetTest do
     assert {:ok, %Outcome.Accepted{}} = op(sender, {:ok, ref})
   end
 
+  test "two durable Targets take turns on a single Session reservation without detaching", %{
+    tmp_dir: dir
+  } do
+    assert_turns(dir, "orders", 1, @single_slot)
+  end
+
+  test "one Session rotates a single reservation between different queues", %{tmp_dir: dir} do
+    assert_turns(dir, "items", 1, @single_slot)
+  end
+
+  test "independent Sessions share a single Connection operation across queues", %{tmp_dir: dir} do
+    assert_turns(dir, "items", 2, max_pending_operations: 1)
+  end
+
+  test "a full queue cannot hold a Session reservation needed by another queue", %{tmp_dir: dir} do
+    {broker, sender, orders, items, raw} = full_orders(dir)
+    for tag <- 1..2, do: publish_one(sender, items, raw, tag)
+    await_publications(broker, "items", 2, 1)
+    assert capacity(sender, orders) == 0
+    assert capacity(sender, items) == 0
+
+    consume_order(broker, sender, raw)
+    wait_for(fn -> capacity(sender, orders) == 1 end)
+    assert capacity(sender, items) == 0
+  end
+
+  test "a queue that regains room during a sibling grant keeps the older ticket", %{tmp_dir: dir} do
+    {broker, sender, orders, items, raw} = full_orders(dir)
+    consume_order(broker, sender, raw)
+    # The existing grant cannot be revoked. Both queues will still have
+    # room after it is consumed, so the older waiter must win the next slot.
+    assert capacity(sender, orders) == 0
+    assert capacity(sender, items) == 1
+    publish_one(sender, items, raw, 1)
+    wait_for(fn -> capacity(sender, orders) == 1 end)
+    assert capacity(sender, items) == 0
+    await_publications(broker, "items", 1, 1)
+  end
+
+  test "a slow final settlement holds only its own slot and a fragmented send is timed once", %{
+    tmp_dir: dir
+  } do
+    {armed, pause} = pause_wal()
+
+    {broker, port} =
+      start_broker(dir, 12,
+        fault: pause,
+        window: 1,
+        endpoint_options: [max_frame_size: 512, session_options: [max_incoming_bytes: 2_097_152]]
+      )
+
+    slow = client(dir, port)
+    fast = client(dir, port, "other-sender")
+    for sender <- [slow, fast], do: assert({:ok, 1} = op(sender, Client.open_session(sender, 1)))
+    left = sender_link(slow, "left")
+    right = sender_link(fast, "right")
+    wait_for(fn -> capacity(slow, left) == 1 and capacity(fast, right) == 1 end)
+    id = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        id,
+        [:graviton_mq, :amqp10, :client_transfer],
+        &__MODULE__.record_transfer/4,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(id) end)
+    assert {:ok, raw} = Message.encode_sections([{:data, Value.binary(:binary.copy("a", 2048))}])
+    :atomics.put(armed, 1, 1)
+    start = System.monotonic_time()
+    {:ok, ref} = Client.send_message(slow, 1, left, raw, delivery_tag: Value.binary("held"))
+    assert_receive {:sync, wal}, 5_000
+    wait_for(fn -> capacity(slow, left) == 0 end)
+    :ok = :sys.suspend(slow)
+    send(wal, :continue)
+
+    try do
+      for tag <- 1..4, do: publish_one(fast, right, raw, tag)
+
+      wait_for(fn ->
+        match?(
+          {:ok,
+           %{
+             publication_slots: 2,
+             queues: %{"orders" => %{ready: 5, pending_publications: 1, accepted_publications: 1}}
+           }},
+          GravitonMQ.amqp10_status(broker)
+        )
+      end)
+    after
+      :ok = :sys.resume(slow)
+    end
+
+    assert {:ok, %Outcome.Accepted{}} = op(slow, {:ok, ref})
+    await_publications(broker, "orders", 5, 2)
+
+    for sender <- [slow, fast, fast, fast, fast] do
+      assert_receive {:transfer, ^sender, %{monotonic_time: at, count: 1} = measures, metadata}
+      assert metadata == %{} and map_size(measures) == 2
+      assert at >= start
+    end
+
+    refute_received {:transfer, _, _, _}
+  end
+
+  def record_transfer(_, measures, meta, pid), do: send(pid, {:transfer, self(), measures, meta})
+
   test "a restarted client recovers sixteen receipts with a one-slot broker and a full queue",
        %{tmp_dir: dir} do
     {armed, pause} = pause_wal()
-    {broker, port} = start_broker(dir, 16, pause, 0, 16)
+    {broker, port} = start_broker(dir, 16, fault: pause, window: 16)
     first = client(dir, port)
     assert {:ok, 1} = op(first, Client.open_session(first, 1))
     link = sender_link(first, "publish")
@@ -82,7 +191,7 @@ defmodule GravitonMQ.AMQP10.DurableTargetTest do
     kill(first)
     await_queue(broker, 16, 16)
     stop_supervised!(:target_broker)
-    {broker, ^port} = start_broker(dir, 16, nil, port)
+    {broker, ^port} = start_broker(dir, 16, port: port)
     second = client(dir, port)
 
     assert_receive {:graviton_mq, ^second,
@@ -101,9 +210,124 @@ defmodule GravitonMQ.AMQP10.DurableTargetTest do
     await_queue(broker, 16, 0)
   end
 
-  defp capacity(sender, link) do
+  defp full_orders(dir) do
+    {broker, port} =
+      start_broker(dir, 2,
+        window: 16,
+        endpoint_options: @single_slot,
+        queues: ["orders", "items"],
+        max_pump_actions: 1
+      )
+
+    sender = client(dir, port)
+    assert {:ok, 1} = op(sender, Client.open_session(sender, 1))
+    assert {:ok, raw} = Message.encode_sections([{:data, Value.binary("full queue")}])
+
+    orders = sender_link(sender, "orders")
+    for tag <- 1..2, do: publish_one(sender, orders, raw, tag)
+    await_publications(broker, "orders", 2, 1)
+    items = sender_link(sender, "items", 1, "items")
+    wait_for(fn -> capacity(sender, items) == 1 end)
+    {broker, sender, orders, items, raw}
+  end
+
+  defp publish_one(sender, link, raw, tag) do
+    wait_for(fn -> capacity(sender, link) == 1 end)
+    opts = [delivery_tag: Value.binary(<<tag>>)]
+
+    assert {:ok, %Outcome.Accepted{}} =
+             op(sender, Client.send_message(sender, 1, link, raw, opts))
+  end
+
+  defp consume_order(broker, sender, raw) do
+    assert {:ok, reader} =
+             op(
+               sender,
+               Client.attach(sender, 1, "reader", :receiver, address: Value.string("orders"))
+             )
+
+    assert {:ok, 1} = op(sender, Client.request(sender, 1, reader, 1, 1_048_576))
+    assert_receive {:graviton_mq, ^sender, {:delivery, ref, 1, ^reader, ^raw, _}}, 5_000
+    assert {:ok, _} = op(sender, Client.settle(sender, ref, %Outcome.Accepted{}))
+    await_publications(broker, "orders", 1, 1)
+  end
+
+  defp assert_turns(dir, other_queue, other_sid, endpoint_options) do
+    queues = ["orders", other_queue]
+
+    {broker, port} =
+      start_broker(dir, 32,
+        window: 16,
+        endpoint_options: endpoint_options,
+        queues: Enum.uniq(queues),
+        max_pump_actions: 1
+      )
+
+    sender = client(dir, port)
+
+    for sid <- 1..other_sid do
+      assert {:ok, ^sid} = op(sender, Client.open_session(sender, sid))
+    end
+
+    first = sender_link(sender, "first")
+    wait_for(fn -> capacity(sender, first) == 1 end)
+    second = sender_link(sender, "second", other_sid, other_queue)
+
+    wait_for(fn ->
+      match?(
+        {:ok, %{waiting_publishers: 1, publication_slots: 1}},
+        GravitonMQ.amqp10_status(broker)
+      )
+    end)
+
+    assert {:ok, raw} = Message.encode_sections([{:data, Value.binary("shared budget")}])
+
+    for round <- 1..3 do
+      # Queue a send on the blocked Link before consuming the sole grant.
+      # Replenishing the same Link immediately would strand the waiting send.
+      assert capacity(sender, second, other_sid) == 0
+
+      assert {:ok, waiting} =
+               Client.send_message(sender, other_sid, second, raw,
+                 delivery_tag: Value.binary(<<2, round>>)
+               )
+
+      assert {:ok, active} =
+               Client.send_message(sender, 1, first, raw,
+                 delivery_tag: Value.binary(<<1, round>>)
+               )
+
+      assert {:ok, %Outcome.Accepted{}} = op(sender, {:ok, active})
+      assert {:ok, %Outcome.Accepted{}} = op(sender, {:ok, waiting})
+      wait_for(fn -> capacity(sender, first) == 1 end)
+    end
+
+    for {queue, links} <- Enum.frequencies(queues),
+        do: await_publications(broker, queue, links * 3, links)
+  end
+
+  defp await_publications(broker, queue, messages, links) do
+    wait_for(fn ->
+      match?(
+        {:ok,
+         %{
+           queues: %{
+             ^queue => %{
+               ready: ^messages,
+               messages: ^messages,
+               pending_publications: 0,
+               publishers: ^links
+             }
+           }
+         }},
+        GravitonMQ.amqp10_status(broker)
+      )
+    end)
+  end
+
+  defp capacity(sender, link, sid \\ 1) do
     endpoint = :sys.get_state(sender).endpoint
-    endpoint.connection.sessions_by_identity[1].links_by_identity[link].credit
+    endpoint.connection.sessions_by_identity[sid].links_by_identity[link].credit
   end
 
   defp wait_for(check, tries \\ 500)
@@ -116,12 +340,12 @@ defmodule GravitonMQ.AMQP10.DurableTargetTest do
     end
   end
 
-  defp sender_link(client, name) do
+  defp sender_link(client, name, sid \\ 1, queue \\ "orders") do
     assert {:ok, link} =
              op(
                client,
-               Client.attach(client, 1, name, :sender,
-                 address: Value.string("orders"),
+               Client.attach(client, sid, name, :sender,
+                 address: Value.string(queue),
                  resume_timeout: 120,
                  durable_terminus: true
                )
@@ -157,7 +381,7 @@ defmodule GravitonMQ.AMQP10.DurableTargetTest do
 
   defp lost_outcome(dir, failure) do
     {armed, pause} = pause_wal()
-    {broker, port} = start_broker(dir, 2, pause)
+    {broker, port} = start_broker(dir, 2, fault: pause)
     first = client(dir, port)
     assert {:ok, 1} = op(first, Client.open_session(first, 1))
     link = sender_link(first, "send-orders")
@@ -194,10 +418,10 @@ defmodule GravitonMQ.AMQP10.DurableTargetTest do
         kill(first)
     end
 
-    refute File.read!(Path.join([dir, "sender", "checkpoint"])) =~ "private publication"
+    refute File.read!(Path.join([dir, "durable-sender", "checkpoint"])) =~ "private publication"
     stop_supervised!(:target_broker)
 
-    {broker, ^port} = start_broker(dir, 2, nil, port)
+    {broker, ^port} = start_broker(dir, 2, port: port)
     second = client(dir, port)
 
     assert_receive {:graviton_mq, ^second,
@@ -222,12 +446,12 @@ defmodule GravitonMQ.AMQP10.DurableTargetTest do
     await_queue(broker, 2, 0)
   end
 
-  defp client(dir, port) do
+  defp client(dir, port, container \\ "durable-sender") do
     options = [
       host: {127, 0, 0, 1},
       port: port,
-      container_id: "durable-sender",
-      persistence: [directory: Path.join(dir, "sender")],
+      container_id: container,
+      persistence: [directory: Path.join(dir, container)],
       reconnect: [max_attempts: 2, delay: 100]
     ]
 
@@ -276,7 +500,9 @@ defmodule GravitonMQ.AMQP10.DurableTargetTest do
     end
   end
 
-  defp start_broker(dir, limit, fault \\ nil, bind \\ 0, window \\ 1, bytes \\ 16_777_216) do
+  defp start_broker(dir, limit, options \\ []) do
+    default_endpoint = [session_options: [max_incoming_bytes: 16_777_216]]
+
     broker =
       start_supervised!(
         {GravitonMQ,
@@ -286,16 +512,19 @@ defmodule GravitonMQ.AMQP10.DurableTargetTest do
            container_id: "stable-broker",
            auth: :anonymous,
            max_recoverable_links: 2,
-           max_pending_publications_per_link: window,
-           endpoint_options: [session_options: [max_incoming_bytes: bytes]],
-           queues: ["orders"],
+           max_pending_publications_per_link: Keyword.get(options, :window, 1),
+           max_pump_actions: Keyword.get(options, :max_pump_actions, 16),
+           endpoint_options: Keyword.get(options, :endpoint_options, default_endpoint),
+           queues: Keyword.get(options, :queues, ["orders"]),
            queue_options: [max_messages: limit],
            persistence: [
              directory: Path.join(dir, "broker"),
              stream_id: "restart",
-             fault_injector: fault
+             fault_injector: options[:fault]
            ],
-           listeners: [[transport: :tcp, ip: {127, 0, 0, 1}, port: bind]]
+           listeners: [
+             [transport: :tcp, ip: {127, 0, 0, 1}, port: Keyword.get(options, :port, 0)]
+           ]
          ]},
         id: :target_broker
       )

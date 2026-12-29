@@ -6,7 +6,81 @@ ExUnit.start()
 
 defmodule GravitonMQBench.FairnessTest do
   use ExUnit.Case
-  alias GravitonMQBench.{Fairness, Histogram, Observation}
+  alias GravitonMQBench.{Fairness, Histogram, Observation, TransferTiming}
+
+  test "a single observer routes first Transfers by client PID and detaches after the run" do
+    event = [:graviton_mq, :amqp10, :client_transfer]
+
+    emit = fn ->
+      time = System.convert_time_unit(-123, :microsecond, :native)
+      :telemetry.execute(event, %{monotonic_time: time, count: 1}, %{})
+    end
+
+    TransferTiming.with_observer("0.10.0", fn table ->
+      emit.()
+      refute_received {:bench_transfer, _, _}
+
+      client =
+        spawn_link(fn ->
+          receive do
+            :emit -> emit.()
+          end
+        end)
+
+      TransferTiming.register(table, client)
+      TransferTiming.register(table, self())
+      assert length(:telemetry.list_handlers(event)) == 1
+      send(client, :emit)
+      assert_receive {:bench_transfer, ^client, -123}
+      refute_received {:bench_transfer, _, _}
+    end)
+
+    assert :telemetry.list_handlers(event) == []
+
+    for version <- ["0.8.0", "0.9.0"] do
+      TransferTiming.with_observer(version, fn table ->
+        timing = TransferTiming.register(table, self())
+        assert is_nil(timing)
+        assert TransferTiming.summary([%{timing: timing}]) == %{}
+      end)
+    end
+  end
+
+  test "FIFO Transfers and reverse outcomes split only measured starts through drain" do
+    TransferTiming.with_observer("0.10.0", fn table ->
+      timing =
+        table
+        |> TransferTiming.register(self())
+        |> TransferTiming.enqueue(:warmup)
+        |> TransferTiming.enqueue(:first)
+        |> TransferTiming.enqueue(:second)
+        |> TransferTiming.transfer(15)
+        |> TransferTiming.transfer(18)
+        |> TransferTiming.transfer(20)
+        |> TransferTiming.complete(:second, 14, 29, 10)
+        |> TransferTiming.complete(:first, 10, 50, 10)
+        |> TransferTiming.complete(:warmup, 8, 80, 10)
+
+      assert timing.pre == %{6 => 1, 8 => 1}
+      assert timing.post == %{9 => 1, 32 => 1}
+      assert_raise RuntimeError, ~r/unexpected/, fn -> TransferTiming.transfer(timing, 81) end
+
+      for t <- [nil, 9, 16] do
+        queued = TransferTiming.enqueue(timing, :next)
+        sent = if t, do: TransferTiming.transfer(queued, t), else: queued
+
+        assert_raise RuntimeError, ~r/timestamp/, fn ->
+          TransferTiming.complete(sent, :next, 10, 15, 10)
+        end
+      end
+
+      for invalid <- [%{timing | post: %{}}, TransferTiming.enqueue(timing, :extra)] do
+        assert_raise RuntimeError, ~r/Transfer samples/, fn ->
+          TransferTiming.summary([%{timing: invalid, index: 0, offered: 2}])
+        end
+      end
+    end)
+  end
 
   test "sender count, durability and per-Link publication window are bounded" do
     assert %{ns: [64], durable_target: false, publish_window: 1} = Fairness.options([])
@@ -26,6 +100,21 @@ defmodule GravitonMQBench.FairnessTest do
 
     assert_raise RuntimeError, ~r/requires --durable-target/, fn ->
       Fairness.options(publish_window: 2)
+    end
+  end
+
+  test "the durable publication timeout is finite and opt-in" do
+    assert Fairness.options(durable_target: true).publish_timeout_ms == 60_000
+
+    assert Fairness.options(durable_target: true, publish_timeout: 180).publish_timeout_ms ==
+             180_000
+
+    for opts <- [
+          [publish_timeout: 180],
+          [durable_target: true, publish_timeout: 0],
+          [durable_target: true, publish_timeout: 3601]
+        ] do
+      assert_raise RuntimeError, ~r/--publish-timeout/, fn -> Fairness.options(opts) end
     end
   end
 
@@ -161,6 +250,114 @@ defmodule GravitonMQBench.FairnessTest do
     assert Fairness.jain([0, 0]) == nil
   end
 
+  defp sender(index, count, offered) do
+    %{
+      index: index,
+      count: count,
+      offered: offered,
+      samples: %{},
+      measured: 0,
+      window_start: 10,
+      window_end: 1010,
+      last: 10,
+      max_gap: 0,
+      occupancy_us: 0,
+      latency_us: 0,
+      completed_after_window: 0,
+      accept_tail_us: 0
+    }
+  end
+
+  test "publisher gaps count window edges and latency follows offers through drain" do
+    # Reverse-order completions, a warmup offer at cutoff, one idle sender.
+    active =
+      sender(0, 5, 3)
+      |> Fairness.accepted(1, 4)
+      |> Fairness.accepted(3, 10)
+      |> Fairness.accepted(705, 710)
+      |> Fairness.accepted(10, 1010)
+      |> Fairness.accepted(1009, 1012)
+
+    quiet = sender(1, 1, 0) |> Fairness.accepted(2, 1015)
+    rows = [%{index: 0, slow_ms: 0, in_window: 2, e2e: %{12 => 3}}]
+    summary = Fairness.summary(rows, [quiet, active], %{0 => %{12 => 3}}, 1)
+    assert [first, second] = summary.publishers
+    assert first.index == 0 and first.in_window == 2 and first.total == 5
+    assert first.rate == 2000 and first.max_gap_us == 700
+    assert first.offered == first.accept_latency_us.count and first.e2e_latency_us.count == 3
+    assert first.completed_after_window == 2 and first.accept_tail_us == 2
+    assert first.mean_accept_us == 336.0 and first.mean_inflight == 1.006
+    assert second.mean_accept_us == nil and second.mean_inflight == 1.0
+    assert summary.mean_inflight == 2.006 and summary.mean_accept_us == 336.0
+    assert summary.publisher_max_p99_us == Histogram.upper(1000)
+    assert first.accept_latency_us.p99 == summary.publisher_max_p99_us
+    assert second.rate == 0 and second.max_gap_us == 1000
+    refute second.accept_latency_us
+    refute second.e2e_latency_us
+    assert summary.publisher_max_gap_us == 1000
+    assert summary.idle_publishers == 1
+
+    assert_raise RuntimeError, ~r/latency samples/, fn ->
+      Fairness.summary(rows, [active, quiet], %{1 => %{12 => 3}}, 1)
+    end
+  end
+
+  test "the ledger merges all receivers per publisher, excluding warmup timestamps" do
+    parent = self()
+    pid = spawn_link(fn -> Fairness.collect(parent, 2, 2) end)
+    send(pid, {:arrived, {0, 2}, 3})
+    send(pid, {:arrived, {1, 1}, 0})
+    send(pid, {:report, :first})
+    send(pid, {:arrived, {0, 1}, nil})
+    send(pid, {:arrived, {0, 3}, 3})
+    send(pid, {:report, :second})
+    assert_receive {:consumed, ^pid, {ledger, arrivals, [:second, :first]}}
+    assert :ok = Fairness.verify(%{0 => 3, 1 => 1}, ledger)
+    assert arrivals == %{0 => %{3 => 2}, 1 => %{0 => 1}}
+  end
+
+  test "64 senders with 16 outstanding sends each reconcile through drain" do
+    ledger =
+      for sequence <- 16..1//-1, publisher <- 0..63, reduce: %{} do
+        acc -> Fairness.track(acc, {publisher, sequence}, 64)
+      end
+
+    assert :ok = Fairness.verify(Map.new(0..63, &{&1, 16}), ledger)
+
+    senders =
+      TransferTiming.with_observer("0.10.0", fn table ->
+        empty = TransferTiming.register(table, self())
+
+        for index <- 0..63 do
+          queued = Enum.reduce(1..16, empty, &TransferTiming.enqueue(&2, &1))
+          sent = Enum.reduce(1..16, queued, &TransferTiming.transfer(&2, 50 + index + &1))
+          state = Map.put(sender(index, 16, 16), :timing, sent)
+
+          Enum.reduce(1..16, state, fn seq, state ->
+            started = 10 + seq
+            finished = 900 + seq * 10
+            timing = TransferTiming.complete(state.timing, seq, started, finished, 10)
+            Fairness.accepted(%{state | timing: timing}, started, finished)
+          end)
+        end
+      end)
+
+    arrivals = Map.new(0..63, &{&1, %{50 => 16}})
+    rows = [%{index: 0, slow_ms: 0, in_window: 1_024, e2e: %{50 => 1_024}}]
+    summary = Fairness.summary(rows, senders, arrivals, 1)
+    assert summary.publisher_jain == 1.0 and summary.idle_publishers == 0
+    assert summary.publisher_max_gap_us == 900
+    assert summary.accept_latency_us.count == 1024
+    assert summary.pre_transfer_us.count == 1024 and summary.pre_transfer_us.p99 == 103
+    assert summary.post_transfer_us.count == 1024
+
+    assert Enum.all?(summary.publishers, fn row ->
+             row.pre_transfer_us.p99 == 40 + row.index and row.post_transfer_us.count == 16
+           end)
+
+    assert Enum.all?(summary.publishers, &(&1.completed_after_window == 6))
+  end
+
   test "only the designated receiver is excluded from the fast group" do
     row = %{total: 10, in_window: 5, completed: 4, e2e: %{12 => 5}, max_gap_us: 4, slow_ms: 0}
 
@@ -170,8 +367,9 @@ defmodule GravitonMQBench.FairnessTest do
       Map.merge(row, %{index: 0, slow_ms: 3, in_window: 1})
     ]
 
-    publishers = [%{samples: %{12 => 5}, measured: 5}, %{samples: %{}, measured: 0}]
-    summary = Fairness.summary(rows, publishers, 1000)
+    publishers = [%{sender(0, 15, 15) | samples: %{12 => 15}, measured: 5}, sender(1, 0, 0)]
+    arrivals = %{0 => %{12 => 15}}
+    summary = Fairness.summary(rows, publishers, arrivals, 1000)
     assert summary.publisher_jain == 0.5
     assert summary.idle_publishers == 1
     assert summary.publisher_min_rate == 0.0
@@ -181,15 +379,15 @@ defmodule GravitonMQBench.FairnessTest do
     assert summary.e2e_latency_us.count == 15
 
     assert_raise RuntimeError, ~r/no publications started/, fn ->
-      Fairness.summary(rows, [%{samples: %{}, measured: 1}], 1000)
+      Fairness.summary(rows, [%{samples: %{}, measured: 1}], %{}, 1000)
     end
 
     assert_raise RuntimeError, ~r/no publisher completions/, fn ->
-      Fairness.summary(rows, [%{samples: %{12 => 1}, measured: 0}], 1000)
+      Fairness.summary(rows, [%{samples: %{12 => 1}, measured: 0}], %{}, 1000)
     end
 
     assert_raise RuntimeError, ~r/no progress/, fn ->
-      Fairness.summary([Map.put(hd(rows), :in_window, 0) | tl(rows)], publishers, 1000)
+      Fairness.summary([Map.put(hd(rows), :in_window, 0) | tl(rows)], publishers, arrivals, 1000)
     end
   end
 
@@ -225,6 +423,8 @@ defmodule GravitonMQBench.FairnessTest do
           publication_checkpoint: 1,
           publication_resume: 1,
           publication_activate: 1,
+          publisher_grant: 8,
+          publisher_retry: 1,
           publisher_wait: 1,
           publisher_probe: 1
         ] do
@@ -250,6 +450,9 @@ defmodule GravitonMQBench.FairnessTest do
     assert result["mixed_group_commit_us"].p99 == 56
     assert result["publisher_wait_us"].p99 == 56
     assert result["publisher_probe_us"].p99 == 56
+    assert result["publisher_retry_us"].p99 == 56
+    assert result["publisher_grant_us"].p99 == 56
+    assert result.publisher_grant_size.p99 == 8
     assert result.claim_group_size.p99 == 4
     assert result.retire_group_size.p99 == 3
     assert result["claim_group_commit_us"].p99 == 56

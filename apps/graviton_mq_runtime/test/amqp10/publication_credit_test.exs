@@ -5,6 +5,7 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCreditTest do
   @busy %{
     config: %{profile: :local_durable},
     publications: %{q: 4},
+    publishing_links: %{q: 1},
     consumer_progress: %{q: 500},
     next_grant: %{},
     retire_progress: %{}
@@ -148,5 +149,97 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCreditTest do
 
     assert [^a, ^b, ^c, ^newcomer, nil] =
              Enum.sort_by([newcomer, c, b, nil, a], &PublicationCredit.priority/1)
+  end
+
+  test "grant sizes follow contention without revoking existing credit" do
+    for {links, expected} <- [{1, 16}, {2, 4}, {3, 2}, {4, 2}, {8, 1}, {64, 1}] do
+      state = %{@busy | publications: %{}, publishing_links: %{q: links}}
+      queue = %{@queue | consumers: 4}
+      assert expected == PublicationCredit.window(state, @due, queue, 16)
+
+      assert max(1, div(16, links)) ==
+               PublicationCredit.window(state, @due, %{queue | consumers: 0}, 16)
+
+      assert 1 == PublicationCredit.window(state, @due, queue, 1)
+    end
+  end
+
+  @link %{
+    phase: :active,
+    role: :receiver,
+    credit_order: nil,
+    credit_blocked: false,
+    busy: nil,
+    publication_credit: 0,
+    publishing: %{},
+    receiving: false
+  }
+  @empty %{
+    config: %{publication_budgets: %{session: 4, connection: 6}},
+    session_slots: %{},
+    connection_slots: %{},
+    session_links: %{},
+    connection_links: %{},
+    publishing_links: %{},
+    publications: %{},
+    publisher_waiters: %{}
+  }
+
+  test "demand, clipping, incoming deliveries and retirements charge a slot exactly once" do
+    key = {:c, 1, :a}
+    track = &PublicationCredit.track(&1, key, :q, &2, &3)
+    request = %{@link | publication_credit: 4, busy: make_ref()}
+    grant = %{@link | publication_credit: 2}
+    pending = %{@link | publication_credit: 1, publishing: %{tag: :received}}
+    state = track.(@empty, nil, request)
+    assert PublicationCredit.capacity(state, key) == 0
+    state = track.(state, request, grant)
+    assert PublicationCredit.capacity(state, key) == 2
+    assert ^state = track.(state, grant, pending)
+
+    assert %{publications: %{q: 2}, session_slots: %{{:c, 1} => 2}, connection_slots: %{c: 2}} =
+             state
+
+    ordinary = %{@link | receiving: true}
+    state = track.(state, pending, ordinary)
+    assert PublicationCredit.capacity(state, key) == 3
+    assert @empty == track.(state, ordinary, nil)
+    assert @empty == track.(@empty, nil, %{ordinary | phase: :accepting})
+    assert @empty == track.(@empty, nil, %{pending | role: :sender})
+  end
+
+  test "older tickets reserve scarce slots across queues and skip saturated Sessions" do
+    a = {:c, 1, :a}
+    b = {:c, 2, :b}
+    c = {:c, 2, :c}
+    active = %{@link | publication_credit: 6}
+    first = %{@link | credit_order: -2}
+    second = %{@link | credit_order: -1}
+    third = %{@link | credit_order: 0}
+
+    state =
+      put_in(@empty.config.publication_budgets, %{session: 6, connection: 8})
+      |> PublicationCredit.track({:c, 1, :busy}, :q, nil, active)
+      |> PublicationCredit.track(a, :q, nil, first)
+      |> PublicationCredit.track(b, :other, nil, second)
+      |> PublicationCredit.track(c, :third, nil, third)
+
+    assert PublicationCredit.allowance(state, a, -2) == 0
+    assert PublicationCredit.allowance(state, b, -1) == 2
+    assert PublicationCredit.allowance(state, c, 0) == 1
+    state = put_in(state.config.publication_budgets.connection, 7)
+    assert PublicationCredit.allowance(state, c, 0) == 0
+    blocked = %{second | credit_blocked: true}
+    state = PublicationCredit.track(state, b, :other, second, blocked)
+    assert PublicationCredit.allowance(state, c, 0) == 1
+
+    result =
+      state
+      |> PublicationCredit.track(c, :third, third, nil)
+      |> PublicationCredit.track(a, :q, first, nil)
+      |> PublicationCredit.track(b, :other, blocked, nil)
+      |> PublicationCredit.track({:c, 1, :busy}, :q, active, nil)
+
+    assert result == put_in(@empty.config.publication_budgets, %{session: 6, connection: 7})
   end
 end

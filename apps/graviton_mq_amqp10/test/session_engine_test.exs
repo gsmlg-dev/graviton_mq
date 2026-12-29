@@ -654,6 +654,39 @@ defmodule GravitonMQ.AMQP10.SessionEngineTest do
            ] = emits(effects)
   end
 
+  test "broker tracks returned publisher credit separately from an aborted fragment" do
+    {broker, id} = attached(:receiver, peer_attach_policy: :defer, max_message_bytes: 16)
+    {broker, _} = SessionEngine.step(broker, {:command, :request, {:demand, id, 3, 48}}, ctx())
+    {broker, _} = SessionEngine.step(broker, {:peer, transfer(9, 7, "tag", true), "a"}, ctx())
+    drain = %{peer_flow(9, 0, 100) | drain: Value.boolean(true), delivery_count: Value.uint(3)}
+
+    {broker, events} = SessionEngine.step(broker, {:peer, drain, <<>>}, ctx())
+    assert events == [{:link_event, {:publication_drained, id, 2}}]
+    assert broker.incoming_reserved_slots == 1
+    assert broker.incoming_reserved_bytes == 16
+    assert broker.links_by_identity[id].credit == 0
+    assert {^broker, []} = SessionEngine.step(broker, {:peer, drain, <<>>}, ctx())
+
+    abort = %Transfer{handle: Value.uint(9), aborted: Value.boolean(true)}
+    {broker, events} = SessionEngine.step(broker, {:peer, abort, <<>>}, ctx())
+    assert [{:aborted, id, 7}] == for({:link_event, event} <- events, do: event)
+    assert broker.incoming_reserved_slots == 0
+    assert broker.incoming_reserved_bytes == 0
+  end
+
+  test "ordinary client drains release reservations without broker notifications" do
+    {client, id} = attached(:receiver)
+
+    {client, _} =
+      SessionEngine.step(client, {:command, :request, {:demand, id, 1, 1_048_576}}, ctx())
+
+    drain = %{peer_flow(9, 0, 100) | drain: Value.boolean(true), delivery_count: Value.uint(1)}
+    {client, []} = SessionEngine.step(client, {:peer, drain, <<>>}, ctx())
+    assert client.incoming_reserved_slots == 0
+    assert client.incoming_reserved_bytes == 0
+    assert client.links_by_identity[id].credit == 0
+  end
+
   test "broker drain waits for owner exhaustion and fences superseded confirmations" do
     {state, id} = attached(:sender, peer_attach_policy: :defer)
     flow = %{peer_flow(9, 3, 10) | drain: Value.boolean(true)}

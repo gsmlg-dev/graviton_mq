@@ -17,8 +17,9 @@ client IDs, topics, reason strings, payloads or raw exception details.
 | `[:health]` | duration | status, mqtt, amqp10 |
 | `[:mqtt, :transition]` | duration, count, connections, sessions, prepared, writes | operation, storage, status |
 | `[:mqtt, :status]` | connections, sessions, retained, pending_deliveries, prepared | empty |
-| `[:amqp10, :status]` | connections, links, suspended_links, deferred_publishers, operations, queue_requests, queue_fences, queues, unavailable, unresponsive, storage_failures, consumers, publishers, pending_publications, accepted_publications, partial_publications, publication_bytes, oldest_publication_ms, messages, ready, inflight, bytes | empty |
+| `[:amqp10, :status]` | connections, links, suspended_links, waiting_publishers, deferred_publishers, publication_slots, operations, queue_requests, queue_fences, queues, unavailable, unresponsive, storage_failures, consumers, publishers, pending_publications, accepted_publications, partial_publications, publication_bytes, oldest_publication_ms, messages, ready, inflight, bytes | empty |
 | `[:amqp10, :transition]` | duration, count | operation, phase |
+| `[:amqp10, :client_transfer]` | monotonic_time, count | empty |
 | `[:amqp10, :stage]` | duration, count | operation |
 | `[:amqp10, :queue]` | duration, messages, ready, inflight, bytes, pending_publications | status |
 | `[:mqtt, :auth]` and `[:amqp10, :auth]` | duration | kind, status |
@@ -54,8 +55,18 @@ different instants. `queues` includes fenced and timed-out queues. Check
 that answered contribute consumers, messages, ready, inflight and bytes.
 `storage_failures` counts responding queues reporting failed storage.
 `queue_fences` is cumulative for this Manager. `deferred_publishers` counts
-Links waiting since a pressure-based deferral, including retries. A Link
-blocked only by hard queue capacity may never enter that count.
+Links in a soft pressure wait up to the decision to issue demand.
+`waiting_publishers` counts tickets from eligibility until a successful
+grant, including hard capacity waits, demand in progress and retries.
+`publication_slots` sums all active publisher reservations, including
+unused credit and received messages awaiting settlement or cleanup.
+A pending demand can contribute to both the waiting and slot counts.
+
+The client emits `client_transfer` once before encoding the first
+non-aborted Transfer of a send, after Link credit and Session windows
+permit it. The timestamp is local BEAM monotonic time in native units.
+Use it only with the same VM's timestamps. Continuations are excluded.
+A resumed send can produce a new sample. A write can still fail.
 
 `publishers` counts durable Target leases. `pending_publications` counts
 records, including parked ones. It is the sum of `accepted_publications`
@@ -89,13 +100,15 @@ one final sync. No event replaces an acknowledgement or a durable CommitRef.
 ## Durable queue and storage timing
 
 The AMQP stage event measures elapsed time at the owner boundary. Its only
-metadata is the operation. Count is one except for a group.
+metadata is the operation. Count is one except for a group or a credit grant.
 
 | Operation | Start and end |
 | --- | --- |
 | `:publisher_wait` | First soft deferral to normal decision to issue publisher demand |
 | `:publisher_probe` | First soft deferral to timed probe decision under pressure |
 | `:credit` | Publisher demand command to its completion |
+| `:publisher_grant` | First eligibility through successful demand, including retries. Count is the actual number of slots |
+| `:publisher_retry` | Demand command through retryable capacity refusal, excluding the subsequent delay |
 | `:transfer` | Send command to its resolution, potentially including remote settlement |
 | `:claim`, `:enqueue`, `:settle` | Queue request to the Manager receiving an on-time reply, including queue wait and storage work |
 | `:group_commit` | First staged enqueue to commit result before releasing replies, with the number of enqueues in the group |

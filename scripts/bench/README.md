@@ -28,6 +28,7 @@ the same idle volume.
 | `--publishers` | 64 | 1–64 | Independent connections sending durable messages |
 | `--durable-target` | off | flag | Request a durable Target with receiver-settle-mode second |
 | `--publish-window` | 1 | 1–16 | Pending client sends per Link. Values over one require `--durable-target` |
+| `--publish-timeout` | 60 | 1–3600 | Per-send deadline in seconds, including the wait for credit. Requires `--durable-target` |
 | `--consumers` | 4 | 1–16 | Competing receivers |
 | `--credit` | 1 | 1–64 | Slots per receiver, replenished in batches of min(16, credit) after local settlement completion |
 | `--slow-ms` | 0 | 0–1000 | Receiver 0 sleeps after each arrival before settling. A positive value requires at least two receivers |
@@ -87,8 +88,33 @@ leases remain active and that settlement and retirement counts both match
 the total number of publishes, including warmup and drain. The last
 `drained_queue` status and `runtime_version` appear in each successful
 fairness result. For comparisons, run this same script by absolute path
-from a compiled 0.8.0 checkout with window one. That version has no
-per-receipt stage events, so only the two event count checks are omitted.
+from a compiled 0.9.0 checkout, keeping storage and timing options fixed.
+Version 0.8.0 works with window one. That version has no
+per-receipt stage events, so the two receipt event count checks are omitted.
+Clients 0.8.0 and 0.9.0 also lack first-Transfer timing and omit the
+two latency segments described below.
+
+To compare scheduling policies, run the following matrix from each
+compiled checkout with `DRIVER` set to the same absolute path to the
+current `run.exs`. Choose a separate `OUT` for each checkout and repeat
+in reverse order.
+
+```sh
+for publishers in 1 8 64; do
+  for window in 1 4 16; do
+    mix run --no-compile --no-start "$DRIVER" --profile fairness \
+      --durable-target --publishers "$publishers" --publish-window "$window" \
+      --publish-timeout 180 --duration 120 --consumers 4 --credit 1 --slow-ms 200 \
+      --data-dir "$DATA" --out "$OUT/p$publishers-w$window" || exit 1
+  done
+done
+```
+
+At 64 publishers and window 16, up to 1,024 operations can be waiting at
+cutoff. Set a finite timeout appropriate to the volume. The send deadline
+is recorded as `publish_timeout_ms`. It does not change the measurement
+window, the Target recovery timeout or the separate queue drain check.
+A timeout or a disconnect still fails the run.
 
 ## Reading the results
 
@@ -105,6 +131,38 @@ per-receipt stage events, so only the two event count checks are omitted.
   `publisher_min_rate` is the slowest sender's completion rate in messages
   per second. `idle_publishers` counts senders with zero completions
   during measurement, even when all their sends finish during drain.
+- `publishers` lists each sender by index. `total` includes warmup,
+  `offered` counts starts during measurement, `in_window` counts completions
+  during measurement and `completed_after_window` counts completions at or
+  after cutoff. `rate` uses completions. `max_gap_us` includes the silent
+  intervals before the first and after the last completion in the window.
+  `publisher_max_gap_us` is the longest of those gaps across publishers.
+  `accept_tail_us` measures how long the final acceptance took after cutoff.
+- Each sender's `accept_latency_us` and `e2e_latency_us` cover the same
+  measured starts through drain. The first includes client-side queuing,
+  credit wait and final settlement write for durable senders. The second
+  uses arrival at any receiver. No measured starts yields null histograms.
+  `publisher_max_p99_us` is the largest per-sender acceptance p99 among
+  sampled senders. Check it alongside idle counts and the aggregate p99.
+- With `--durable-target` and client 0.10.0 or later, each publisher
+  and the overall result split acceptance latency at the first Transfer.
+  `pre_transfer_us` covers request creation, payload encoding, client
+  scheduling and waiting for credit or Session windows. `post_transfer_us`
+  runs from just before frame encoding and transport write until the
+  driver observes acceptance, including the final settlement write.
+  The two intervals add up per request. Their p99s need not add up.
+  One synchronous Telemetry handler routes timestamps by client process.
+  Each client sends on one FIFO Link without retries, so the driver pairs
+  first Transfers in submission order and outcomes by operation reference.
+  Both distributions must cover every measured start, including sends
+  that complete during drain. Missing timestamps fail the run.
+- `mean_inflight` measures the average number of pending client sends
+  per sender or across the whole run. Each request contributes its time
+  from start to completion clipped to the sample window, even if started
+  during warmup. Divide their sum by the window duration. This includes
+  time waiting for credit. `mean_accept_us` averages the full elapsed
+  times of measured starts, including drain. These two means use direct
+  timestamps, independent of histogram binning.
 - Only this profile uses bounded histograms. All distribution statistics
   (including max) are **upper bounds** using nearest ranks. Bins are exact
   through 127 units, then 64 per doubling, with less than 1.563% rounding
@@ -127,8 +185,11 @@ per-receipt stage events, so only the two event count checks are omitted.
   shared `mixed_group_commit_us` timing. Each staged batch belongs to
   only one of these distributions. `publisher_wait_us` and
   `publisher_probe_us` measure completed waits for normal and probe
-  decisions, respectively. Compare them with `credit_us` to separate
-  intentional pressure delays from Connection command latency. Stages can
+  decisions, respectively. `publisher_grant_us` tracks elapsed time from
+  eligibility to successful grant and `publisher_grant_size` reports
+  granted slots. `publisher_retry_us` tracks Session credit retries.
+  Compare them with `credit_us` to separate intentional pressure delays
+  from Connection command latency. Stages can
   overlap. Missing events are omitted. Observation adds synchronous work
   to the broker.
 - Success requires a drained durable queue, accepted publications, progress

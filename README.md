@@ -413,6 +413,11 @@ CI runs the same substantive checks with Elixir 1.18.4 and OTP 28.5.0.1.
 
 ## Releases and Hex packages
 
+[0.10.0](docs/releases/0.10.0.md) shares AMQP publisher credit across Links,
+Sessions and queues. The durable window still defaults to one. See the
+[scheduling and recovery checks](docs/qualification/2026-12-29-phase10.md)
+and [per-publisher measurements](scripts/bench/README.md#comparing-publisher-windows).
+
 [0.9.0](docs/releases/0.9.0.md) supports up to 16 outstanding durable AMQP
 publications per Link. The [broker window](docs/AMQP10_BROKER.md#recovering-a-publication)
 defaults to one. See the [failure and upgrade checks](docs/qualification/2026-12-29-phase9.md)

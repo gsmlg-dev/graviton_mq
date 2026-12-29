@@ -852,8 +852,23 @@ defmodule GravitonMQ.Client.AMQP10 do
   defp effect({:send_header, generation, id, bytes}, state),
     do: write(state, generation, id, {:ok, bytes})
 
-  defp effect({:send_frame, generation, id, channel, pdu, payload}, state),
-    do: write(state, generation, id, encode_frame(state, channel, pdu, payload))
+  defp effect({:send_frame, generation, id, channel, pdu, payload}, state) do
+    # Timestamp only the first fragment, after credit and both windows
+    # allow emission. A write or settlement can still fail afterwards.
+    case pdu do
+      %GravitonMQ.AMQP10.Performative.Transfer{delivery_id: %Value{}, aborted: nil} ->
+        :telemetry.execute(
+          [:graviton_mq, :amqp10, :client_transfer],
+          %{monotonic_time: System.monotonic_time(), count: 1},
+          %{}
+        )
+
+      _ ->
+        :ok
+    end
+
+    write(state, generation, id, encode_frame(state, channel, pdu, payload))
+  end
 
   defp effect({:operation, reference, result}, state) do
     case Map.pop(state.operations, reference) do

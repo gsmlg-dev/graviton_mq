@@ -34,6 +34,8 @@ defmodule GravitonMQBench.Observation do
              :publication_checkpoint,
              :publication_resume,
              :publication_activate,
+             :publisher_grant,
+             :publisher_retry,
              :publisher_wait,
              :publisher_probe
            ] do
@@ -45,6 +47,7 @@ defmodule GravitonMQBench.Observation do
       :retire_group_commit -> record(table, :retire_group_size, m.count)
       :mixed_group_commit -> record(table, :mixed_group_size, m.count)
       :publication_group_commit -> record(table, :publication_group_size, m.count)
+      :publisher_grant -> record(table, :publisher_grant_size, m.count)
       _ -> :ok
     end
   end
