@@ -32,12 +32,23 @@ defmodule GravitonMQ.Runtime.AMQP10.Connection do
   def command(
         handle,
         reference,
-        {:session, sid, {:accept_link, link, token, [{tag, bytes}]}} = command
+        {:session, sid, {:accept_link, link, token, entries}} = command
       )
-      when is_binary(bytes) do
+      when is_list(entries) do
     case offer(handle, {:command, reference, command}, :command) do
-      {:error, :mailbox_full} ->
-        command(handle, reference, {:session, sid, {:accept_link, link, token, [tag]}})
+      {:error, :mailbox_full} = error ->
+        fallback =
+          Enum.map(entries, fn
+            {tag, bytes} when is_binary(bytes) -> tag
+            other -> other
+          end)
+
+        if fallback == entries do
+          error
+        else
+          smaller = {:session, sid, {:accept_link, link, token, fallback}}
+          offer(handle, {:command, reference, smaller}, :command)
+        end
 
       result ->
         result

@@ -104,11 +104,11 @@ defmodule GravitonMQ.AMQP10Client do
   Set `:resume_timeout` to 1..300 seconds to request a resumable Source
   (receiver) or Target (sender) with expiry policy `link-detach`. Add
   `durable_terminus: true` to request `unsettled-state` durability from a
-  supporting peer. A resumable Link allows up to 64 concurrent deliveries
-  when both endpoints allow frames of at least 4 KiB, and 16 otherwise.
-  A GravitonMQ durable Target grants credit for one outstanding publication
-  per Link. Session credit and byte limits also apply. Resumable Links do
-  not support `suspend/3`.
+  supporting peer. A durable sender allows up to 16 outstanding publications.
+  A GravitonMQ durable Target grants one credit by default, configurable up to
+  16 per Link. Other resumable Links allow up to 64 concurrent deliveries when
+  both endpoints allow frames of at least 4 KiB, and 16 otherwise. Session
+  credit and byte limits also apply. Resumable Links do not support `suspend/3`.
   The complete recovery Attach must fit the peer frame limit.
 
   On reconnect the client sends a complete unsettled map to the original
@@ -160,9 +160,9 @@ defmodule GravitonMQ.AMQP10Client do
 
   After `{:restored, {:link, session, link}, result}` the observer receives
   `{:sender_recovery, session, link, %{resumable: tags, unknown: missing}}`.
-  Supply one of the agreed AMQP binary tags and the original complete
-  encoded bytes. The client checks the saved SHA-256 digest and honors the
-  peer's requested position, fresh credit and negotiated limits. For a
+  Call this function once per agreed tag, in any order, with its original
+  complete encoded message. The client checks the saved SHA-256 digest
+  and honors the peer's requested position, credit and limits. For a
   shared `Accepted` state on a durable Target, the resumed Transfer carries
   no message bytes. The new operation completes after the peer outcome
   and the final sender Disposition write. The interrupted operation is final.

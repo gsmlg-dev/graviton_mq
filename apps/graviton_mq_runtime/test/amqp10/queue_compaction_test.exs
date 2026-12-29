@@ -118,6 +118,75 @@ defmodule GravitonMQ.Runtime.AMQP10.QueueCompactionTest do
   defp retained_id(n),
     do: Terminus.encode(%{id: <<n::256>>, principal: <<2::256>>, seconds: 30})
 
+  test "publisher cohorts reconstruct tags, receipt metrics, and activation through compaction" do
+    id = Terminus.encode_target(%{id: <<44::256>>, principal: <<2::256>>, seconds: 30})
+
+    publications =
+      for n <- 1..15 do
+        {:enqueue, :op, msg} = enqueue(<<n>>)
+        {:publish, :op, id, 1, <<n>>, :crypto.hash(:sha256, msg.encoded_content), msg, 99 - n}
+      end
+
+    {parked, history, []} =
+      run(
+        fresh(),
+        [
+          {:register_consumer, :op, id, 1},
+          {:lease_deadline, :op, id, 1, nil},
+          {:checkpoint_publication, :op, id, 1, <<0>>, nil, nil, 84}
+        ] ++ publications ++ [{:lease_deadline, :op, id, 1, 120}]
+      )
+
+    assert {:ok, [initial | _] = compacted} =
+             Persistence.compaction_events(parked, @address, @record)
+
+    assert length(compacted) > 3
+
+    {activated, [activation, retired], []} =
+      run(parked, [
+        {:activate_publisher, :op, id, 1, 120, [<<0>>, <<15>>, <<2>>, <<8>>]},
+        {:forget_publication, :op, id, 1, <<15>>}
+      ])
+
+    for source <- [compacted, [initial | history]] do
+      restored = recover(source ++ [activation, retired])
+      assert restored.publications == activated.publications
+      assert restored.pending_publications == 3
+      assert restored.partial_publications == 1
+      assert restored.publication_bytes == 67
+      assert GravitonMQ.Queue.Publications.oldest_ms(restored, 85) == 1
+      assert restored.message_count == 15
+    end
+
+    assert {:ok, [initial, chunk]} = Persistence.compaction_events(parked, @address, 32_768)
+    data = :erlang.binary_to_term(chunk.data["bytes"], [:safe])
+    [[^id, [partial, receipt | _] = records]] = data["publications"]
+    assert partial["status"] == "partial"
+
+    for malformed <- [
+          [receipt | tl(records)],
+          [Map.put(receipt, "tag", <<32>>) | records],
+          [Map.put(receipt, "created_at_ms", nil)],
+          [Map.put(receipt, "prefix", "invalid")],
+          [Map.put(receipt, "digest", <<0>>)]
+        ] do
+      term = %{data | "publications" => [[id, malformed]]}
+      bad = put_in(chunk.data["bytes"], :erlang.term_to_binary(term))
+      assert {:error, :invalid_queue_history} = recover([initial, bad])
+    end
+
+    for invalid <- [
+          put_in(activation.data["keep_mask"], -1),
+          put_in(activation.data["keep_mask"], 65_536),
+          put_in(activation.data["expires_at_ms"], 121),
+          put_in(activation.data["generation"], 2)
+        ] do
+      assert {:error, :invalid_queue_history} = Persistence.replay(invalid, parked)
+    end
+
+    assert {:error, :invalid_queue_history} = Persistence.replay(retired, activated)
+  end
+
   test "a compacted history recovers exactly the state of the full history" do
     {machine, history} = scenario()
     assert {:ok, compacted} = Persistence.compaction_events(machine, @address, @record)

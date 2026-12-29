@@ -72,6 +72,8 @@ jobs:
     strategy:
       matrix:
         include:
+          - version: 0.8.0
+            sha: 1ecef02d3d8fa5f84f00fbde30bbdf58e7c62873
           - version: 0.7.0
             sha: 99e0a052e1cfbb73b293c3350fb976c97f0239fa
           - version: 0.4.0
@@ -143,6 +145,11 @@ jobs:
       - name: Four network roles and crash recovery against independent peers
         if: matrix.profile == 'standard'
         run: python scripts/interop/run.py --directory "$RUNNER_TEMP/graviton-peers" --logs "$RUNNER_TEMP/interop-tests" -- mix test
+      - name: AMQP WS and WSS with Gaoxy default Linux memory sampling
+        if: matrix.profile == 'standard'
+        env:
+          GRAVITON_PROTON_PYTHON: ${{ runner.temp }}/graviton-peers/python/bin/python
+        run: bash scripts/qualification/amqp_wss.sh
       - name: Sustained four-role memory traffic and resource bounds
         if: matrix.profile == 'standard'
         run: python scripts/interop/run.py --directory "$RUNNER_TEMP/graviton-peers" --logs "$RUNNER_TEMP/interop-soak" -- mix run --no-start scripts/interop/soak.exs --duration 300 --rate 10 --payload-bytes 2048 --logs "$RUNNER_TEMP/soak"

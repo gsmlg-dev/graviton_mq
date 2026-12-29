@@ -629,6 +629,84 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
     end
 
     @tag :tmp_dir
+    test "multiple durable digests survive client restart and only unconfirmed tags survive another",
+         %{tmp_dir: dir} do
+      {listener, first, socket, link} = resumable_sender!(true, persistence: [directory: dir])
+      [a, b, missing] = tags = Enum.map(~w(alpha beta lost), &Value.binary/1)
+
+      for tag <- tags do
+        assert {:ok, _} =
+                 Client.send_message(first, 1, link, "original-" <> tag.value, delivery_tag: tag)
+      end
+
+      :ok = :gen_tcp.send(socket, grant(3))
+
+      for tag <- tags do
+        assert {%Transfer{delivery_tag: ^tag}, body} = recv_transfer!(socket)
+        assert body == "original-" <> tag.value
+      end
+
+      kill!(first)
+      second = restart_client!(listener, dir)
+      socket = restore_session!(listener, second, socket, "peer")
+      assert %Attach{} = request = recv_pdu!(socket)
+      assert request.unsettled == unsettled(tags)
+
+      {:ok, accepted} =
+        GravitonMQ.AMQP10.Codec.DeliveryState.encode_value(
+          %Accepted{},
+          :performative_encode,
+          :invalid_value
+        )
+
+      states = Value.map([{b, accepted}, {a, accepted}])
+      :ok = :gen_tcp.send(socket, [sender_reply(%{request | unsettled: states}), grant(1)])
+
+      assert_receive {:graviton_mq, ^second,
+                      {:sender_recovery, 1, ^link, %{resumable: [^a, ^b], unknown: [^missing]}}},
+                     5_000
+
+      assert {:error, :resume_not_admitted} =
+               Client.resume_message(second, 1, link, b, "original-alpha")
+
+      assert {:error, :resume_not_admitted} =
+               Client.resume_message(second, 1, link, missing, "original-lost")
+
+      assert [] == drain_frames(socket)
+      assert {:ok, op} = Client.resume_message(second, 1, link, b, "original-beta")
+      assert {:ok, _} = Client.resume_message(second, 1, link, a, "original-alpha")
+
+      assert {%Transfer{delivery_id: id, delivery_tag: ^b, state: %Accepted{}}, <<>>} =
+               recv_transfer!(socket)
+
+      confirm_sender!(socket, id)
+      assert_receive {:graviton_mq, ^second, {:operation, ^op, {:ok, %Accepted{}}}}, 5_000
+
+      # The second resume is still waiting for credit. Only that tag must
+      # remain in the checkpoint if the process dies here.
+      kill!(second)
+      third = restart_client!(listener, dir)
+      socket = restore_session!(listener, third, socket, "peer")
+      assert %Attach{} = request = recv_pdu!(socket)
+      assert request.unsettled == unsettled([a])
+      states = Value.map([{a, accepted}])
+      :ok = :gen_tcp.send(socket, [sender_reply(%{request | unsettled: states}), grant(1)])
+
+      assert_receive {:graviton_mq, ^third,
+                      {:sender_recovery, 1, ^link, %{resumable: [^a], unknown: []}}},
+                     5_000
+
+      assert [] == drain_frames(socket)
+      assert {:ok, retry} = Client.resume_message(third, 1, link, a, "original-alpha")
+
+      assert {%Transfer{delivery_id: id, delivery_tag: ^a, state: %Accepted{}}, <<>>} =
+               recv_transfer!(socket)
+
+      confirm_sender!(socket, id)
+      assert_receive {:graviton_mq, ^third, {:operation, ^retry, {:ok, %Accepted{}}}}, 5_000
+    end
+
+    @tag :tmp_dir
     test "a reused tag cannot persist a different digest before the next grant", %{tmp_dir: dir} do
       {listener, client, socket, link} = resumable_sender!(true, persistence: [directory: dir])
       tag = Value.binary("recent")
@@ -678,6 +756,22 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
                      1_000
     end
 
+    test "durable senders reject a 17th queued delivery before peer credit" do
+      {_, client, socket, link} = resumable_sender!(true)
+
+      for i <- 1..16 do
+        assert {:ok, _} =
+                 Client.send_message(client, 1, link, "body", delivery_tag: Value.binary(<<i>>))
+      end
+
+      assert {:error, :send_not_admitted} =
+               Client.send_message(client, 1, link, "overflow",
+                 delivery_tag: Value.binary("overflow")
+               )
+
+      assert [] == drain_frames(socket)
+    end
+
     test "the sender refuses a downgraded, moved, expired or incomplete Target" do
       for change <- [
             &put_in(&1.target.durable, Value.uint(0)),
@@ -686,7 +780,8 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
             &put_in(&1.target.address, Value.string("other")),
             &put_in(&1.target.timeout, Value.uint(42)),
             &%{&1 | incomplete_unsettled: Value.boolean(true)},
-            &%{&1 | unsettled: nil}
+            &%{&1 | unsettled: nil},
+            &%{&1 | unsettled: unsettled(for i <- 1..17, do: Value.binary(<<i>>))}
           ] do
         {listener, client, socket, link} = resumable_sender!(true)
         socket = restore_session!(listener, client, socket, "peer")

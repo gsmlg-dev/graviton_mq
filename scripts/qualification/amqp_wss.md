@@ -1,56 +1,21 @@
 # AMQP 1.0 over WS and WSS
 
 Use the versions in `.tool-versions`, OpenSSL and a Linux host where Gaoxy
-can read memory and cgroup information. The external Mix project below
-keeps HTTP dependencies outside the umbrella. From the repository root,
-set `GRAVITON_PROTON_PYTHON` to the Python interpreter with Qpid Proton
-0.40.0 from [peer preparation](../interop/README.md).
+can read memory and cgroup information. The test script builds a [locked external HTTP host](wss_host/mix.exs)
+in a temporary directory. No HTTP package is added to the umbrella.
+From the repository root, set `GRAVITON_PROTON_PYTHON` to the interpreter
+with Qpid Proton 0.40.0 from [peer preparation](../interop/README.md).
 
 ```bash
-export GRAVITON_PROTON_PYTHON=/tmp/graviton-peers/python/bin/python
-export GAOXY_HOST="$(mktemp -d)"
-cat > "$GAOXY_HOST/mix.exs" <<'MIX'
-defmodule WssHost.MixProject do
-  use Mix.Project
-
-  def project do
-    [
-      app: :wss_host,
-      version: "0.0.1",
-      deps: [
-        {:gaoxy_http, "== 0.16.10"},
-        {:gaoxy, "== 0.16.10"},
-        {:websock_adapter, "== 0.16.10", hex: :gaoxy_websock_adapter},
-        {:http_web_socket, "== 1.0.0-rc.17"},
-        {:abyss, "== 1.0.0-rc.17"},
-        {:hell, "== 1.0.0-rc.17"},
-        {:plug, "== 1.21.0"},
-        {:plug_crypto, "== 2.2.1"},
-        {:mime, "== 2.0.7"},
-        {:telemetry, "== 1.4.2"},
-        {:telemetry_metrics, "== 1.2.0"},
-        {:websock, "== 0.5.4"}
-      ]
-    ]
-  end
-end
-MIX
-(cd "$GAOXY_HOST" && MIX_ENV=prod mix deps.get && MIX_ENV=prod mix compile)
 mix deps.get
-MIX_ENV=test mix compile --warnings-as-errors
-GRAVITON_REQUIRE_AMQP_WS=1 \
-elixir -pa "$GAOXY_HOST/_build/prod/lib/*/ebin" -pa '_build/test/lib/*/ebin' -e '
-  Mix.start()
-  Mix.env(:test)
-  for app <- [:graviton_mq_runtime, :graviton_mq_client, :gaoxy_http, :http_web_socket] do
-    {:ok, _} = Application.ensure_all_started(app)
-  end
-  root = "apps/graviton_mq/test"
-  Code.require_file("test_helper.exs", root)
-  Code.require_file("graviton_mq/amqp10_web_socket_test.exs", root)
-  Code.require_file("apps/graviton_mq_client/test/amqp10_websocket_test.exs")
-'
+GRAVITON_PROTON_PYTHON=/tmp/graviton-peers/python/bin/python \
+  bash scripts/qualification/amqp_wss.sh
 ```
+
+The script requires a visible Linux memory controller and a successful
+Gaoxy safety sample, then exercises the unmodified default sampler. An
+unreadable mount or missing controller fails this check before ExUnit starts.
+The standard interoperability job runs it on a Linux runner.
 
 Expect nine tests with no failures or exclusions. Without
 `GRAVITON_PROTON_PYTHON` ExUnit excludes the independent peer check.

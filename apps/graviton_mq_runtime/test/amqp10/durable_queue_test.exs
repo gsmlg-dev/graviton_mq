@@ -1115,7 +1115,7 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     assert :ok = Queue.request(queue, {:publication, id, g, {"tag", nil}})
 
     assert {:error, :unresolved_publication} =
-             Queue.request(queue, {:publish, id, g, "other", command("wrong")})
+             Queue.request(queue, {:publication, id, g, {"other", nil}})
 
     table = :ets.new(:exchange, [:public, :set])
 
@@ -1130,10 +1130,13 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
 
     expiry = System.system_time(:millisecond) + 60_000
     assert :ok = Queue.request(queue, {:park, id, g, expiry, []})
-    assert {:error, :inactive_publisher} = Queue.request(queue, {:publication, id, g, nil})
+
+    assert {:error, :inactive_publisher} =
+             Queue.request(queue, {:forget_publication, id, g, "tag"})
+
     assert {:error, :expired} = Queue.request(queue, {:resume, id, g, ["tag"], 0})
-    assert {:ok, {:publisher, nil}} = Queue.request(queue, {:resume, id, g, ["other"], expiry})
-    assert :ok = Queue.request(queue, {:activate_target, id, g, expiry, false})
+    assert {:ok, {:publisher, []}} = Queue.request(queue, {:resume, id, g, ["other"], expiry})
+    assert :ok = Queue.request(queue, {:activate_target, id, g, expiry, []})
     assert %{ready: 2, pending_publications: 0, consumers: 0, publishers: 1} = Queue.status(queue)
     assert :ok = Queue.request(queue, {:publication, id, g, {"expired", nil}})
     assert :ok = Queue.request(queue, {:park, id, g, 0, []})
@@ -1158,19 +1161,246 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     expiry = System.system_time(:millisecond) + 60_000
     assert :ok = Queue.request(queue, {:park, id, g, expiry, []})
 
-    assert {:ok, {:publisher, %{"tag" => "tag", "prefix" => nil, "digest" => nil}}} =
+    assert {:ok, {:publisher, [%{"tag" => "tag", "prefix" => nil, "digest" => nil}]}} =
              Queue.request(queue, {:resume, id, g, ["tag"], expiry})
 
     # A crash between reading the unsettled map and sending Attach does
     # not renew the parked deadline or admit work.
-    assert {:error, :inactive_publisher} = Queue.request(queue, {:publication, id, g, nil})
+    assert {:error, :inactive_publisher} =
+             Queue.request(queue, {:forget_publication, id, g, "tag"})
+
     :ok = GenServer.stop(queue)
     queue = open!(config)
     assert :ok = Queue.watch(queue, self())
     assert {:ok, [%{expires: ^expiry}]} = Queue.request(queue, {:recover_termini, self()})
-    assert :ok = Queue.request(queue, {:activate_target, id, g, expiry, true})
+    assert :ok = Queue.request(queue, {:activate_target, id, g, expiry, ["tag"]})
     assert :ok = Queue.disconnect(queue, id, g)
     assert %{pending_publications: 0, publishers: 0, storage: :ready} = Queue.status(queue)
+  end
+
+  test "16 durable admissions and 16 reverse-order withdrawals need just two barriers", context do
+    counts = :ets.new(:syncs, [:public])
+
+    fault = fn
+      stage, _ when stage in [:append_write, :wal_sync, :checkpoint_sync, :directory_sync] ->
+        :ets.update_counter(counts, stage, 1, {stage, 0})
+        :ok
+
+      _, _ ->
+        :ok
+    end
+
+    config =
+      config(context)
+      |> put_in([:queue_options, :max_messages], 17)
+      |> put_in([:persistence, :fault_injector], fault)
+
+    queue = open!(config)
+    exchange = :ets.new(:exchange, [:public])
+    {id, g} = target(queue)
+    :ets.delete_all_objects(counts)
+    tags = for i <- 1..16, do: <<i>>
+    commands = for tag <- tags, do: {:publish, id, g, tag, command(tag)}
+
+    refs =
+      for item <- burst(queue, exchange, commands) do
+        assert {:known, {:ok, {:accepted_durable, ref}}} = response(exchange, item)
+        ref
+      end
+
+    assert [_] = Enum.uniq(refs)
+
+    assert %{
+             pending_publications: 16,
+             accepted_publications: 16,
+             partial_publications: 0,
+             publication_bytes: 528,
+             ready: 16
+           } = Queue.status(queue)
+
+    assert {:error, :recovery_limit} =
+             Queue.request(queue, {:publish, id, g, <<17>>, command(<<17>>)})
+
+    assert {:error, :unresolved_publication} =
+             Queue.request(queue, {:publish, id, g, <<8>>, command("duplicate")})
+
+    assert {:error, :stale_consumer} =
+             Queue.request(queue, {:forget_publication, id, g + 1, <<8>>})
+
+    retire = for tag <- Enum.reverse(tags), do: {:forget_publication, id, g, tag}
+
+    for item <- burst(queue, exchange, retire),
+        do: assert({:known, :ok} = response(exchange, item))
+
+    assert Map.new(:ets.tab2list(counts)) ==
+             %{append_write: 32, wal_sync: 2, checkpoint_sync: 2, directory_sync: 2}
+
+    assert %{pending_publications: 0, publication_bytes: 0, oldest_publication_ms: 0} =
+             Queue.status(queue)
+
+    :ok = GenServer.stop(queue)
+    restored = open!(config)
+    assert %{pending_publications: 0, ready: 16} = Queue.status(restored)
+    assert {:ok, reader} = Queue.register(restored, "reader", self())
+    assert {:ok, messages} = Queue.claim(restored, "reader", reader, 16, 8192)
+    assert tags == Enum.map(messages, fn {_, msg, _} -> msg.encoded_content end)
+  end
+
+  test "16 maximum-length tags can reactivate together under a 1 KiB record cap", context do
+    config =
+      config(context)
+      |> put_in([:queue_options, :max_messages], 16)
+      |> put_in([:persistence, :max_record_bytes], 1024)
+      |> put_in([:persistence, :stream_id], :binary.copy("s", 72))
+
+    queue = open!(config)
+    {id, g} = target(queue)
+    tags = for n <- 16..1//-1, do: <<n::256>>
+
+    for tag <- tags do
+      assert {:ok, _} = Queue.request(queue, {:publish, id, g, tag, command("payload")})
+    end
+
+    expiry = System.system_time(:millisecond) + 60_000
+    assert :ok = Queue.request(queue, {:park, id, g, expiry, []})
+    assert :ok = Queue.request(queue, {:activate_target, id, g, expiry, tags})
+    :ok = GenServer.stop(queue)
+    restored = open!(config)
+    :ok = Queue.watch(restored, self())
+    assert {:ok, [%{expires: expires}]} = Queue.request(restored, {:recover_termini, self()})
+    assert {:ok, {:publisher, records}} = Queue.request(restored, {:resume, id, g, tags, expires})
+    assert tags == Enum.map(records, & &1["tag"])
+  end
+
+  test "reconciliation preserves exactly the shared tags even after a full-queue rejection",
+       context do
+    config = put_in(config(context).queue_options[:max_messages], 2)
+    queue = open!(config)
+    {id, g} = target(queue)
+    :ok = Queue.request(queue, {:publication, id, g, {"x", nil}})
+    first = {:publish, id, g, "a", command("first")}
+    assert {:ok, _} = Queue.request(queue, first)
+    assert {:ok, _} = Queue.request(queue, {:publish, id, g, "b", command("second")})
+
+    # A rejected enqueue cannot leave an obsolete checkpoint blocking the next fragment.
+    exchange = :ets.new(:exchange, [:public])
+    prefix = <<0, 83, 117, 160, 8, 97, 98>>
+
+    [reject, checkpoint] =
+      burst(queue, exchange, [
+        {:publish, id, g, "x", command("full")},
+        {:publication, id, g, {"y", prefix}}
+      ])
+
+    assert {:known, {:error, :queue_full}} = response(exchange, reject)
+    assert {:known, :ok} = response(exchange, checkpoint)
+
+    expiry = System.system_time(:millisecond) + 60_000
+    assert :ok = Queue.request(queue, {:park, id, g, expiry, []})
+
+    assert {:error, :invalid_publications} =
+             Queue.request(queue, {:resume, id, g, ["a", "a"], expiry})
+
+    assert {:error, :invalid_publications} =
+             Queue.request(queue, {:activate_target, id, g, expiry, ["missing"]})
+
+    assert {:error, :expired} = Queue.request(queue, {:activate_target, id, g, expiry + 1, ["a"]})
+
+    assert {:ok,
+            {:publisher,
+             [%{"tag" => "y", "prefix" => ^prefix}, %{"tag" => "a", "status" => "accepted"}]}} =
+             Queue.request(queue, {:resume, id, g, ["x", "y", "a"], expiry})
+
+    assert %{pending_publications: 3, publication_bytes: 106, ready: 2} =
+             before = Queue.status(queue)
+
+    assert :ok = Queue.request(queue, {:activate_target, id, g, expiry, ["y", "a"]})
+    assert Queue.status(queue).event_sequence == before.event_sequence + 1
+    assert :ok = Queue.request(queue, {:forget_publication, id, g, "b"})
+    :ok = GenServer.stop(queue)
+
+    restored = open!(config)
+
+    assert %{
+             pending_publications: 2,
+             accepted_publications: 1,
+             partial_publications: 1,
+             publication_bytes: 73,
+             ready: 2
+           } = Queue.status(restored)
+
+    assert :ok = Queue.watch(restored, self())
+    assert {:ok, [%{expires: expires}]} = Queue.request(restored, {:recover_termini, self()})
+    offered = ["x", "y", "a", "b" | Enum.map(1..60, &Integer.to_string/1)]
+
+    assert {:ok, {:publisher, [%{"tag" => "y", "prefix" => ^prefix}, %{"tag" => "a"}]}} =
+             Queue.request(restored, {:resume, id, g, offered, expires})
+
+    assert {:error, :invalid_publications} =
+             Queue.request(restored, {:resume, id, g, ["over" | offered], expires})
+
+    assert :ok = Queue.request(restored, {:activate_target, id, g, expires, ["a"]})
+    assert {:error, :unresolved_publication} = Queue.request(restored, first)
+    assert %{pending_publications: 1, publication_bytes: 33, ready: 2} = Queue.status(restored)
+  end
+
+  test "a torn receipt retirement group never returns success or drops a message", context do
+    control = :ets.new(:fault, [:public])
+
+    fault = fn
+      :append_write, _ ->
+        if :ets.member(control, :armed) and :ets.update_counter(control, :armed, 1) == 2,
+          do: {:partial, 13},
+          else: :ok
+
+      _, _ ->
+        :ok
+    end
+
+    config = config(context)
+    queue = open!(put_in(config.persistence.fault_injector, fault))
+    {id, g} = target(queue)
+
+    for tag <- ~w(a b c) do
+      assert {:ok, _} = Queue.request(queue, {:publish, id, g, tag, command(tag)})
+    end
+
+    before = Queue.status(queue)
+    exchange = :ets.new(:exchange, [:public])
+    :ets.insert(control, {:armed, 0})
+
+    commands = for tag <- ~w(b c a), do: {:forget_publication, id, g, tag}
+
+    for item <- burst(queue, exchange, commands) do
+      assert {:known, {:error, :unknown_outcome}} = response(exchange, item)
+    end
+
+    assert %{storage: :failed, ready: 3, pending_publications: 3} = failed = Queue.status(queue)
+    assert failed.durable_through == before.durable_through
+    assert failed.event_sequence == before.event_sequence
+    :ok = GenServer.stop(queue)
+    restored = open!(config)
+    assert %{ready: 3, pending_publications: n} = Queue.status(restored)
+    assert n in [2, 3]
+    assert :ok = Queue.watch(restored, self())
+    assert {:ok, [%{expires: expires}]} = Queue.request(restored, {:recover_termini, self()})
+
+    assert {:ok, {:publisher, shared}} =
+             Queue.request(restored, {:resume, id, g, ~w(a b c), expires})
+
+    assert Enum.map(shared, & &1["tag"]) in [~w(a b c), ~w(a c)]
+  end
+
+  defp target(queue) do
+    id =
+      GravitonMQ.Runtime.AMQP10.Terminus.encode_target(%{
+        id: <<1::256>>,
+        principal: <<2::256>>,
+        seconds: 60
+      })
+
+    assert {:ok, g} = Queue.request(queue, {:register_terminus, id, self()})
+    {id, g}
   end
 
   defp queue_directory(config),

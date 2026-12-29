@@ -12,30 +12,7 @@ defmodule GravitonMQ.AMQP10Client.SenderRecoveryProtonTest do
   @peer Path.join(__DIR__, "support/amqp_sender_recovery_peer.py")
 
   test "a Proton receiver resumes a cut sender after byte six and validates the original body" do
-    python = System.fetch_env!("GRAVITON_PROTON_PYTHON")
-    peer = start_supervised!({PeerProcess, executable: python, args: [@peer]})
-    port = await(peer, :ready)
-
-    client =
-      start_supervised!(
-        {Client,
-         container_id: "sender",
-         host: "127.0.0.1",
-         port: port,
-         reconnect: [max_attempts: 1, delay: 10]}
-      )
-
-    assert_receive {:graviton_mq, ^client, {:connected, "proton-target"}}, 5_000
-    assert {:ok, open} = Client.open_session(client, 1)
-    assert_receive {:graviton_mq, ^client, {:operation, ^open, {:ok, 1}}}, 5_000
-
-    assert {:ok, attach} =
-             Client.attach(client, 1, "resume", :sender,
-               address: Value.string("q"),
-               resume_timeout: 30
-             )
-
-    assert_receive {:graviton_mq, ^client, {:operation, ^attach, {:ok, link}}}, 5_000
+    {peer, client, link} = sender!(false)
     tag = Value.binary("tag-one")
     body = :binary.copy("0123456789", 128)
     {:ok, raw} = Message.encode_sections([{:data, Value.binary(body)}])
@@ -55,6 +32,75 @@ defmodule GravitonMQ.AMQP10Client.SenderRecoveryProtonTest do
 
     assert {:ok, _} = Client.close(client)
     assert await(peer, :finished) =~ "resumed fragment matched"
+  end
+
+  test "Proton resumes 15 terminal receipts and one fragment in reverse order on a durable sender" do
+    {peer, client, link} = sender!(true)
+    tags = for i <- 0..15, do: Value.binary(<<i>>)
+
+    attempts =
+      for tag <- tags do
+        body = if tag.value == <<15>>, do: :binary.copy("partial", 100), else: tag.value
+        {:ok, raw} = Message.encode_sections([{:data, Value.binary(body)}])
+        assert {:ok, op} = Client.send_message(client, 1, link, raw, delivery_tag: tag)
+        {tag, raw, op}
+      end
+
+    for {_, _, op} <- attempts do
+      assert_receive {:graviton_mq, ^client, {:operation, ^op, {:unknown, _}}},
+                     5_000,
+                     PeerProcess.snapshot(peer).output
+    end
+
+    assert_receive {:graviton_mq, ^client,
+                    {:sender_recovery, 1, ^link, %{resumable: ^tags, unknown: []}}},
+                   5_000,
+                   PeerProcess.snapshot(peer).output
+
+    operations =
+      for {tag, raw, _} <- Enum.reverse(attempts) do
+        assert {:ok, op} = Client.resume_message(client, 1, link, tag, raw)
+        op
+      end
+
+    for op <- operations do
+      assert_receive {:graviton_mq, ^client, {:operation, ^op, {:ok, %Outcome.Accepted{}}}},
+                     5_000,
+                     PeerProcess.snapshot(peer).output
+    end
+
+    assert {:ok, _} = Client.close(client)
+    assert await(peer, :finished) =~ "16 publications settled"
+  end
+
+  defp sender!(durable) do
+    python = System.fetch_env!("GRAVITON_PROTON_PYTHON")
+    args = if durable, do: [@peer, "batch"], else: [@peer]
+    peer = start_supervised!({PeerProcess, executable: python, args: args})
+    port = await(peer, :ready)
+
+    client =
+      start_supervised!(
+        {Client,
+         container_id: "sender",
+         host: "127.0.0.1",
+         port: port,
+         reconnect: [max_attempts: 1, delay: 10]}
+      )
+
+    assert_receive {:graviton_mq, ^client, {:connected, "proton-target"}}, 5_000
+    assert {:ok, open} = Client.open_session(client, 1)
+    assert_receive {:graviton_mq, ^client, {:operation, ^open, {:ok, 1}}}, 5_000
+
+    assert {:ok, attach} =
+             Client.attach(client, 1, "resume", :sender,
+               address: Value.string("q"),
+               resume_timeout: 30,
+               durable_terminus: durable
+             )
+
+    assert_receive {:graviton_mq, ^client, {:operation, ^attach, {:ok, link}}}, 5_000
+    {peer, client, link}
   end
 
   defp await(peer, stage, remaining \\ 500) do

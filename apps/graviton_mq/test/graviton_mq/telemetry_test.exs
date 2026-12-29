@@ -54,6 +54,12 @@ defmodule GravitonMQ.TelemetryTest do
       | messages: 3,
         ready: 2,
         inflight: 1,
+        publishers: 3,
+        pending_publications: 4,
+        accepted_publications: 3,
+        partial_publications: 1,
+        publication_bytes: 45,
+        oldest_publication_ms: 500,
         consumers: 1,
         storage: :failed,
         bytes: 300
@@ -85,6 +91,12 @@ defmodule GravitonMQ.TelemetryTest do
              messages: 6,
              ready: 4,
              inflight: 2,
+             publishers: 6,
+             pending_publications: 8,
+             accepted_publications: 6,
+             partial_publications: 2,
+             publication_bytes: 90,
+             oldest_publication_ms: 500,
              consumers: 2,
              bytes: 600
            }

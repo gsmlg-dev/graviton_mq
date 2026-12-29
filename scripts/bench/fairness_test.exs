@@ -8,6 +8,74 @@ defmodule GravitonMQBench.FairnessTest do
   use ExUnit.Case
   alias GravitonMQBench.{Fairness, Histogram, Observation}
 
+  test "sender count, durability and per-Link publication window are bounded" do
+    assert %{ns: [64], durable_target: false, publish_window: 1} = Fairness.options([])
+
+    opts = [publishers: 1, durable_target: true, publish_window: 16]
+    assert %{ns: [1], durable_target: true, publish_window: 16} = Fairness.options(opts)
+
+    for n <- [0, 65],
+        do:
+          assert_raise(RuntimeError, ~r/--publishers/, fn -> Fairness.options(publishers: n) end)
+
+    for n <- [0, 17] do
+      assert_raise RuntimeError, ~r/--publish-window/, fn ->
+        Fairness.options(durable_target: true, publish_window: n)
+      end
+    end
+
+    assert_raise RuntimeError, ~r/requires --durable-target/, fn ->
+      Fairness.options(publish_window: 2)
+    end
+  end
+
+  test "receipt drain requires all attached publishers, zero receipts and two complete counts" do
+    opts = Fairness.options(publishers: 1, durable_target: true, publish_window: 16)
+
+    queue = %{
+      "messages" => 0,
+      "inflight" => 0,
+      "storage" => "ready",
+      "publishers" => 1,
+      "pending_publications" => 0
+    }
+
+    status = %{"suspended_links" => 0, "queue" => queue}
+    assert Fairness.drained?(opts, status)
+    refute Fairness.drained?(opts, %{status | "suspended_links" => 1})
+
+    refute Fairness.drained?(opts, %{
+             status
+             | "queue" => Map.delete(queue, "pending_publications")
+           })
+
+    for {field, value} <- [
+          {"publishers", 0},
+          {"pending_publications", 1},
+          {"inflight", 1},
+          {"messages", 1},
+          {"storage", "failed"}
+        ] do
+      refute Fairness.drained?(opts, put_in(status, ["queue", field], value))
+    end
+
+    metrics = %{
+      "publication_settle_us" => %{"count" => 100},
+      "publication_retire_us" => %{"count" => 100}
+    }
+
+    assert :ok = Fairness.verify_receipts(opts, "0.9.0", 100, metrics)
+
+    for op <- Map.keys(metrics), count <- [99, 101] do
+      assert {:error, _} =
+               Fairness.verify_receipts(opts, "0.9.0", 100, put_in(metrics, [op, "count"], count))
+    end
+
+    assert {:error, _} = Fairness.verify_receipts(opts, "0.9.0", 100, %{})
+    assert {:error, _} = Fairness.verify_receipts(opts, "0.8.0", 100, %{})
+    assert :ok = Fairness.verify_receipts(%{opts | publish_window: 1}, "0.8.0", 100, %{})
+  end
+
   test "drain accounts for overlapping sender and receiver tails only once" do
     for {accepted, arrived} <- [{100, 300}, {300, 100}, {0, 0}, {300, 300}] do
       stages =
@@ -102,12 +170,23 @@ defmodule GravitonMQBench.FairnessTest do
       Map.merge(row, %{index: 0, slow_ms: 3, in_window: 1})
     ]
 
-    publishers = [%{samples: %{12 => 5}}]
+    publishers = [%{samples: %{12 => 5}, measured: 5}, %{samples: %{}, measured: 0}]
     summary = Fairness.summary(rows, publishers, 1000)
+    assert summary.publisher_jain == 0.5
+    assert summary.idle_publishers == 1
+    assert summary.publisher_min_rate == 0.0
     assert summary.fast_jain == 1.0 and summary.jain < 1.0
     assert summary.fast_rate == 10
     assert summary.fast_e2e_latency_us.count == 10
     assert summary.e2e_latency_us.count == 15
+
+    assert_raise RuntimeError, ~r/no publications started/, fn ->
+      Fairness.summary(rows, [%{samples: %{}, measured: 1}], 1000)
+    end
+
+    assert_raise RuntimeError, ~r/no publisher completions/, fn ->
+      Fairness.summary(rows, [%{samples: %{12 => 1}, measured: 0}], 1000)
+    end
 
     assert_raise RuntimeError, ~r/no progress/, fn ->
       Fairness.summary([Map.put(hd(rows), :in_window, 0) | tl(rows)], publishers, 1000)
@@ -140,6 +219,12 @@ defmodule GravitonMQBench.FairnessTest do
           claim_group_commit: 4,
           retire_group_commit: 3,
           mixed_group_commit: 6,
+          publication_settle: 1,
+          publication_retire: 1,
+          publication_group_commit: 12,
+          publication_checkpoint: 1,
+          publication_resume: 1,
+          publication_activate: 1,
           publisher_wait: 1,
           publisher_probe: 1
         ] do
@@ -148,7 +233,19 @@ defmodule GravitonMQBench.FairnessTest do
       })
     end
 
+    :telemetry.execute(
+      [:graviton_mq, :amqp10, :queue],
+      %{duration: us.(3), ready: 1, inflight: 2, pending_publications: 14},
+      %{}
+    )
+
     result = Observation.snapshot(table)
+    assert result.pending_publications.p99 == 14
+    assert result.publication_group_size.p99 == 12
+
+    for op <- ~w(settle retire group_commit checkpoint resume activate),
+        do: assert(result["publication_#{op}_us"].p99 == 56)
+
     assert result.mixed_group_size.p99 == 6
     assert result["mixed_group_commit_us"].p99 == 56
     assert result["publisher_wait_us"].p99 == 56

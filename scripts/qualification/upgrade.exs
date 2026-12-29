@@ -236,6 +236,100 @@ defmodule Upgrade do
   end
 end
 
+# The v0.8.0 build introduced durable publish receipts. Exercise the
+# original queue owner directly so that both compaction and the crash point
+# between admission and second settlement are deterministic.
+[stage, directory, version] = System.argv()
+marker = Path.join(directory, "baseline")
+if stage == "write", do: File.write!(marker, version)
+
+if File.read!(marker) == "0.8.0" do
+  defmodule PublisherUpgrade do
+    alias GravitonMQ.Core.Message
+    alias GravitonMQ.Runtime.AMQP10.{Persistence, Queue, Terminus}
+    alias GravitonMQ.Storage.WAL
+
+    @prefix <<0, 83, 117, 160, 8, 97, 98>>
+    @raw @prefix <> "cdefgh"
+
+    def run(stage, directory) do
+      File.mkdir_p!(directory)
+
+      config = %{
+        queue_options: [],
+        max_connections: 2,
+        persistence: %{
+          directory: directory,
+          stream_id: "publisher-upgrade",
+          max_record_bytes: 8192,
+          max_log_bytes: 1_048_576,
+          fault_injector: nil
+        }
+      }
+
+      if stage == "write" do
+        {:ok, queue} = Queue.start_link({config, "orders"})
+        id = Terminus.encode_target(%{id: <<1::256>>, principal: <<2::256>>, seconds: 300})
+        {:ok, g} = Queue.request(queue, {:register_terminus, id, self()})
+        :ok = Queue.request(queue, {:publication, id, g, {"old", @prefix}})
+        :ok = GenServer.stop(queue)
+        compact(config, 3)
+      end
+
+      {:ok, queue} = Queue.start_link({config, "orders"})
+      :ok = Queue.watch(queue, self())
+
+      {:ok, [%{consumer: id, generation: g, expires: expires}]} =
+        Queue.request(queue, {:recover_termini, self()})
+
+      resume = {:resume, id, g, ["old", "new"], expires}
+
+      publish =
+        {:enqueue, @raw, %Message.Format{family: "amqp-1.0", identifier: 0}, %Message.Index{},
+         true}
+
+      hash = :crypto.hash(:sha256, @raw)
+
+      case stage do
+        "write" ->
+          # Append the real v1 admission to the compacted v3 partial.
+          {:ok, {:publisher, %{"prefix" => @prefix}}} = Queue.request(queue, resume)
+          :ok = Queue.request(queue, {:activate_target, id, g, expires, true})
+          {:ok, {:accepted_durable, _}} = Queue.request(queue, {:publish, id, g, "old", publish})
+
+        "recover" ->
+          {:ok, {:publisher, [%{"tag" => "old", "status" => "accepted", "digest" => ^hash}]}} =
+            Queue.request(queue, resume)
+
+          :ok = Queue.request(queue, {:activate_target, id, g, expires, ["old"]})
+          {:ok, {:accepted_durable, _}} = Queue.request(queue, {:publish, id, g, "new", publish})
+          :ok = GenServer.stop(queue)
+          compact(config, 4)
+
+        "verify" ->
+          {:ok,
+           {:publisher,
+            [%{"tag" => "old", "digest" => ^hash}, %{"tag" => "new", "digest" => ^hash}]}} =
+            Queue.request(queue, resume)
+
+          :ok = Queue.request(queue, {:activate_target, id, g, expires, ["old", "new"]})
+          :ok = Queue.request(queue, {:forget_publication, id, g, "old"})
+          %{ready: 2, pending_publications: 1, accepted_publications: 1} = Queue.status(queue)
+      end
+    end
+
+    defp compact(config, version) do
+      {:ok, p, machine} = Persistence.open(config.persistence, "orders", config.queue_options)
+      {:ok, [_, chunk] = base} = Persistence.compaction_events(machine, "orders", 8192)
+      %{"version" => ^version} = :erlang.binary_to_term(chunk.data["bytes"], [:safe])
+      {:ok, _} = WAL.compact(p.owner, base)
+      Persistence.close(p)
+    end
+  end
+
+  PublisherUpgrade.run(stage, Path.join(directory, "publisher"))
+end
+
 Upgrade.run(System.argv())
 # No client disconnect or orderly OTP shutdown before reopening the stores.
 System.halt(0)

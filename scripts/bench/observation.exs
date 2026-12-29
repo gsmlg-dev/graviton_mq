@@ -28,6 +28,12 @@ defmodule GravitonMQBench.Observation do
              :claim_group_commit,
              :retire_group_commit,
              :mixed_group_commit,
+             :publication_settle,
+             :publication_retire,
+             :publication_group_commit,
+             :publication_checkpoint,
+             :publication_resume,
+             :publication_activate,
              :publisher_wait,
              :publisher_probe
            ] do
@@ -38,6 +44,7 @@ defmodule GravitonMQBench.Observation do
       :claim_group_commit -> record(table, :claim_group_size, m.count)
       :retire_group_commit -> record(table, :retire_group_size, m.count)
       :mixed_group_commit -> record(table, :mixed_group_size, m.count)
+      :publication_group_commit -> record(table, :publication_group_size, m.count)
       _ -> :ok
     end
   end
@@ -46,6 +53,9 @@ defmodule GravitonMQBench.Observation do
     duration(table, :queue, m.duration)
     record(table, :ready_count, m.ready)
     record(table, :inflight_count, m.inflight)
+
+    if Map.has_key?(m, :pending_publications),
+      do: record(table, :pending_publications, m.pending_publications)
   end
 
   def observe([_, :wal, :sync], m, _, table) do

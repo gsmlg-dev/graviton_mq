@@ -19,6 +19,7 @@ defmodule GravitonMQ.Runtime.AMQP10.ConnectionInputTest do
     :ets.insert(table, {:credits, 0, 0})
     handle = %{table: table, pid: self(), max_entries: 1, max_bytes: 65_536}
     tag = Value.binary("interrupted")
+    receipt = {Value.binary("done"), :accepted}
     link = {Value.string("publisher"), :receiver}
     ref = make_ref()
     token = make_ref()
@@ -28,12 +29,15 @@ defmodule GravitonMQ.Runtime.AMQP10.ConnectionInputTest do
              Connection.command(
                handle,
                ref,
-               {:session, 1, {:accept_link, link, token, [{tag, prefix}]}}
+               {:session, 1, {:accept_link, link, token, [receipt, {tag, prefix}]}}
              )
 
     assert_receive {:command, key}
 
-    assert [{^key, bytes, {:command, ^ref, {:session, 1, {:accept_link, ^link, ^token, [^tag]}}}}] =
+    assert [
+             {^key, bytes,
+              {:command, ^ref, {:session, 1, {:accept_link, ^link, ^token, [^receipt, ^tag]}}}}
+           ] =
              :ets.lookup(table, key)
 
     assert [{:credits, 1, ^bytes}] = :ets.lookup(table, :credits)

@@ -45,6 +45,79 @@ defmodule GravitonMQ.Queue.MachineTest do
     assert metadata.mutations == []
   end
 
+  test "publishers own bounded independent tag sets, ages and lease generations" do
+    alias GravitonMQ.Queue.Publications
+
+    {active, _} =
+      run(new(profile: :local_durable), [
+        {:register_consumer, :reg, "p", 1},
+        {:lease_deadline, :lease, "p", 1, nil},
+        {:register_consumer, :reg, "q", 2},
+        {:lease_deadline, :lease, "q", 2, nil}
+      ])
+
+    checkpoint = {:checkpoint_publication, :op, "p", 1, <<0>>, "part", <<0::256>>, 10}
+
+    publish = fn n ->
+      {:publish, :op, "p", 1, <<n>>, <<1::256>>, message(<<n>>), 20}
+    end
+
+    {filled, effects} = run(active, [checkpoint | Enum.map(1..15, publish)])
+    assert Enum.all?(for({:event, item} <- effects, do: item), &event_data?/1)
+    assert filled.message_count == 15
+    assert filled.pending_publications == 16
+    assert filled.partial_publications == 1
+    assert filled.publication_bytes == 16 * 33 + 4
+    assert Publications.oldest_ms(filled, 15) == 5
+    refute contains_runtime?(filled)
+
+    for {command, reason} <- [
+          {publish.(16), :recovery_limit},
+          {publish.(1), :unresolved_publication},
+          {put_elem(checkpoint, 4, <<1>>), :unresolved_publication},
+          {put_elem(checkpoint, 4, <<0::264>>), :invalid_tag},
+          {put_elem(checkpoint, 7, -1), :invalid_timestamp},
+          {{:forget_publication, :op, "p", 3, <<1>>}, :stale_consumer},
+          {{:forget_publication, :op, "p", 1}, :invalid_publications}
+        ] do
+      assert {^filled, [{:operation, :op, {:error, ^reason}}]} = Machine.apply(filled, command)
+    end
+
+    assert {^filled, [{:operation, :op, {:ok, :updated}}]} =
+             Machine.apply(filled, {:forget_publication, :op, "q", 2, <<1>>})
+
+    {full, _} = Machine.apply(filled, publish.(0))
+    assert full.message_count == 16 and full.pending_publications == 16
+    assert full.partial_publications == 0 and full.publication_bytes == 16 * 33
+    assert Publications.oldest_ms(full, 15) == 0
+    assert Publications.oldest_ms(full, 25) == 5
+
+    {parked, _} = Machine.apply(full, {:lease_deadline, :op, "p", 1, 38})
+
+    for {tags, deadline, reason} <- [
+          {[<<0>>, <<0>>], 38, :invalid_publications},
+          {[<<18>>], 38, :invalid_publications},
+          {[<<0>>], 39, :expired}
+        ] do
+      assert {^parked, [{:operation, :op, {:error, ^reason}}]} =
+               Machine.apply(parked, {:activate_publisher, :op, "p", 1, deadline, tags})
+    end
+
+    assert {activated, [{:event, activation}, {:operation, :op, {:ok, :updated}}]} =
+             Machine.apply(parked, {:activate_publisher, :op, "p", 1, 38, [<<4>>, <<1>>]})
+
+    assert activation.type == "publisher_activated/v1"
+    assert activated.publications["p"] == Map.take(full.publications["p"], [<<4>>, <<1>>])
+    assert activated.lease_deadlines["p"] == nil
+    assert activated.pending_publications == 2
+
+    {replaced, _} = Machine.apply(activated, {:register_consumer, :op, "p", 3})
+    assert replaced.message_count == 16 and replaced.publications == %{}
+    assert replaced.pending_publications == 0 and replaced.publication_bytes == 0
+    assert Publications.oldest_ms(replaced, 30) == 0
+    assert :gb_sets.is_empty(replaced.publication_times)
+  end
+
   test "operation runtime references never enter canonical state or logical events" do
     op = make_ref()
     {state, effects} = Machine.apply(new(), {:enqueue, op, message("m")})

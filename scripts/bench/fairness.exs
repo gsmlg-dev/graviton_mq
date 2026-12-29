@@ -6,11 +6,17 @@ defmodule GravitonMQBench.Fairness do
   alias GravitonMQBench.{Histogram, Stats}
 
   def options(options) do
+    publishers = Keyword.get(options, :publishers, 64)
+    durable = Keyword.get(options, :durable_target, false)
+    window = Keyword.get(options, :publish_window, 1)
     consumers = Keyword.get(options, :consumers, 4)
     delay = Keyword.get(options, :slow_ms, 0)
     duration = Keyword.get(options, :duration, 15)
     credit = Keyword.get(options, :credit, 1)
 
+    unless publishers in 1..64, do: raise("--publishers must be in 1..64")
+    unless window in 1..16, do: raise("--publish-window must be in 1..16")
+    if window > 1 and not durable, do: raise("--publish-window > 1 requires --durable-target")
     unless consumers in 1..16, do: raise("--consumers must be in 1..16")
     unless delay in 0..1000, do: raise("--slow-ms must be in 0..1000")
     unless duration in 1..86_400, do: raise("--duration must be in 1..86400 seconds")
@@ -18,7 +24,53 @@ defmodule GravitonMQBench.Fairness do
     if consumers == 1 and delay > 0, do: raise("--slow-ms requires at least two receivers")
     if options[:memory_only], do: raise("fairness uses one local durable queue")
 
-    %{consumers: consumers, slow_ms: delay, credit: credit, measure_ms: duration * 1000}
+    %{
+      ns: [publishers],
+      durable_target: durable,
+      publish_window: window,
+      consumers: consumers,
+      slow_ms: delay,
+      credit: credit,
+      measure_ms: duration * 1000
+    }
+  end
+
+  # Keep the publishers attached through drain. Otherwise removing a lease
+  # during teardown can discard an unretired receipt and hide a missing ACK.
+  def drained?(%{durable_target: true, ns: [n]}, %{
+        "suspended_links" => 0,
+        "queue" => %{
+          "storage" => "ready",
+          "messages" => 0,
+          "inflight" => 0,
+          "publishers" => n,
+          "pending_publications" => 0
+        }
+      }),
+      do: true
+
+  def drained?(%{durable_target: false}, %{
+        "queue" => %{"storage" => "ready", "messages" => 0, "inflight" => 0}
+      }),
+      do: true
+
+  def drained?(_, _), do: false
+
+  # 0.8.0 permits comparisons at window one but lacks these two stage events.
+  def verify_receipts(%{durable_target: false}, _, _, _), do: :ok
+  def verify_receipts(%{publish_window: 1}, "0.8.0", _, _), do: :ok
+
+  def verify_receipts(_, _, expected, metrics) do
+    settled = get_in(metrics, ["publication_settle_us", "count"])
+    retired = get_in(metrics, ["publication_retire_us", "count"])
+
+    if settled == expected and retired == expected do
+      :ok
+    else
+      {:error,
+       "expected #{expected} sender settlements and receipt retirements, " <>
+         "observed #{inspect(settled)} and #{inspect(retired)}"}
+    end
   end
 
   # One observer in the generator receives all {publisher, sequence} pairs
@@ -136,10 +188,16 @@ defmodule GravitonMQBench.Fairness do
     fast_e2e = Enum.reduce(fast, %{}, &Histogram.merge(&1.e2e, &2))
     accepted = Enum.reduce(publishers, %{}, &Histogram.merge(&1.samples, &2))
 
-    if n == 0 or map_size(accepted) == 0, do: raise("no traffic in sample window")
+    rates = Enum.map(publishers, & &1.measured)
+    if n == 0, do: raise("no consumer arrivals in sample window")
+    if Enum.sum(rates) == 0, do: raise("no publisher completions in sample window")
+    if map_size(accepted) == 0, do: raise("no publications started in sample window")
     if Enum.any?(fast, &(&1.in_window == 0)), do: raise("fast receiver made no progress")
 
     %{
+      publisher_jain: jain(rates),
+      publisher_min_rate: Stats.rate(Enum.min(rates), ms),
+      idle_publishers: Enum.count(rates, &(&1 == 0)),
       jain: jain(Enum.map(all, & &1.in_window)),
       fast_jain: jain(Enum.map(fast, & &1.in_window)),
       fast_rate: Stats.rate(Enum.sum_by(fast, & &1.in_window), ms),

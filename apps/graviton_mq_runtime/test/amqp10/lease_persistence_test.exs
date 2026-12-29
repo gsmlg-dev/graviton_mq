@@ -228,14 +228,25 @@ defmodule GravitonMQ.Runtime.AMQP10.LeasePersistenceTest do
     assert {:ok, [_, snapshot]} = Persistence.compaction_events(partial, @address, 8192)
     assert {:ok, ^partial} = Persistence.replay(snapshot, initial)
     term = :erlang.binary_to_term(snapshot.data["bytes"], [:safe])
-    [[^id, record]] = term["publications"]
+    assert term["version"] == 4
+    [[^id, [record]]] = term["publications"]
+
+    # Legacy singleton base remains readable.
+    v3 = %{term | "version" => 3, "publications" => [[id, record]]}
+    legacy = put_in(snapshot.data["bytes"], :erlang.term_to_binary(v3))
+    assert {:ok, ^partial} = Persistence.replay(legacy, initial)
 
     for bad <- [
           Map.put(term, "version", 2),
-          Map.put(term, "publications", [[id, record], [id, record]]),
-          Map.put(term, "publications", [[target(4), record]]),
-          Map.put(term, "publications", [[id, %{record | "digest" => <<0::256>>}]]),
-          Map.put(term, "publications", [[id, %{record | "tag" => :binary.copy("a", 33)}]])
+          Map.put(v3, "publications", [[id, record], [id, record]]),
+          Map.put(term, "publications", [[id, [record]], [id, [record]]]),
+          Map.put(term, "publications", [[id, [record, record]]]),
+          Map.put(term, "publications", [[id, [record, %{record | "tag" => "other"}]]]),
+          Map.put(term, "publications", [[id, []]]),
+          Map.put(term, "publications", [[target(4), [record]]]),
+          Map.put(term, "publications", [[id, [Map.put(record, "created_at_ms", -1)]]]),
+          Map.put(term, "publications", [[id, [%{record | "digest" => <<0::256>>}]]]),
+          Map.put(term, "publications", [[id, [%{record | "tag" => :binary.copy("a", 33)}]]])
         ] do
       changed = put_in(snapshot.data["bytes"], :erlang.term_to_binary(bad))
       assert {:error, :invalid_queue_history} = Persistence.replay(changed, initial)

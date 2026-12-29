@@ -25,8 +25,13 @@ defmodule GravitonMQ.Queue.State do
     claims: %{},
     consumers: %{},
     lease_deadlines: %{},
-    # At most one bounded partial publication or terminal receipt per lease.
+    # Bounded tag table per retained publisher. Counters and age index
+    # are derived from records on recovery, never trusted from a snapshot.
     publications: %{},
+    pending_publications: 0,
+    partial_publications: 0,
+    publication_bytes: 0,
+    publication_times: :gb_sets.empty(),
     message_count: 0,
     bytes: 0,
     event_sequence: 0,

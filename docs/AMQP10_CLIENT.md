@@ -131,7 +131,8 @@ Unsupported negotiation is rejected explicitly. Reconnect is opt-in (below).
 On the original Session, only quiescent Links support suspend and reattach.
 [Receiver Link recovery](#receiver-link-recovery) and
 [sender Link recovery](#sender-link-recovery) can preserve up to 64 unsettled
-tags per Link across Connections. For [client process restart](#client-process-restart),
+tags per Link across Connections. Durable senders are limited to 16.
+For [client process restart](#client-process-restart),
 enable the optional local checkpoint.
 Broker queue persistence is a separate responsibility. General homogeneous arrays and all scalar wire
 families are available; application properties still require simple scalar/null
@@ -293,8 +294,15 @@ settlement mode fails the Link. A persistent client checkpoint is independent
 of broker storage.
 
 A GravitonMQ durable Target requires the broker's `:local_durable` profile
-and grants credit for **one outstanding publication per Link**. This can
-be a partial transfer or an accepted delivery awaiting sender settlement.
+and grants one credit by default. Set the broker's
+`:max_pending_publications_per_link` to **1–16** to allow a batch of
+outstanding publications on the same Link. At most one can have a partial
+transfer in progress. The others can have independent `Accepted` receipts.
+The client admits up to 16 sends on a durable sender, including pending
+operations waiting for credit. Session delivery, byte and operation limits
+can further reduce the window. The broker replenishes credit after the
+previous grant is exhausted and its receipts are retired.
+
 The broker sends an unsettled outcome. The client replies with a settled
 sender Disposition and waits for its write receipt before reporting success.
 On write failure, the operation reports
@@ -302,10 +310,20 @@ On write failure, the operation reports
 and digest for reconciliation.
 A successful write does not prove that the peer received the frame.
 An old receipt can still exist on the broker if the connection fails here.
-Before saving a new digest the client blocks immediate reuse of the last
-settled tag on a durable sender until fresh Link credit arrives or another
-delivery settles. This guard covers the broker's one-slot Link. The
-application owns tag uniqueness across processes and peers.
+Before saving a new digest the client blocks immediate reuse of every
+settled tag in the current grant until the peer issues fresh credit from
+zero with a matching delivery count. This guard retains at most 16 tags
+in memory. The application owns tag uniqueness across reconnects,
+processes and peers.
+
+The complete recovery Attach must fit the negotiated frame and writer
+budgets. With short names and one-byte tags a 512-byte frame can carry
+all 16 entries. Longer tags or names may require a larger frame. A
+receiver can omit the partial position and request replay from byte
+zero. If the full set of tags and terminal outcomes still cannot fit,
+restoration fails. For upgrades a sender can still offer up to 64 tags
+saved by an older client. At most 16 can appear in the durable Target
+reply.
 
 1. On each `send_message/5` supply `delivery_tag: Value.binary(bytes)` with
    at most 32 bytes. Choose a **fresh tag for every logical publication**
@@ -323,6 +341,7 @@ application owns tag uniqueness across processes and peers.
    tag provides no evidence of acceptance or rejection.
 3. For each shared tag call
    `resume_message(client, sid, link, tag, original_encoded_message, options)`.
+   Resume the tags in any order. Each call returns a separate operation.
    The options default to `[]`. The client verifies the full digest, then
    waits for fresh credit and session window. It uses a new delivery ID.
    A null state restarts at byte zero. A `Received` position sends the suffix.
@@ -330,9 +349,11 @@ application owns tag uniqueness across processes and peers.
    carries **no message bytes**. The broker repeats its unsettled `Accepted`
    without enqueuing the message again. Supplying only a suffix, a different
    message or a tag outside the agreed set fails admission. Use fresh
-   delivery tags for new traffic after all required resumes have started.
-   If the original bytes are unavailable, detach and reconcile the outcome
-   at the application level.
+   delivery tags for new traffic once every required resume has begun
+   transmission. A further disconnect retains unconfirmed tags, including
+   resumes still waiting for credit. The application must resume them
+   explicitly again. If the original bytes are unavailable, detach and
+   reconcile the outcome at the application level.
 4. Wait for the new operation's own result. There is no automatic resend or
    second completion of the old operation. For persistent publication
    reports, choose a separate `recovery_id` for each attempt. Only send an
@@ -342,6 +363,9 @@ application owns tag uniqueness across processes and peers.
 The implementation follows [AMQP Transport §2.6.13](https://docs.oasis-open.org/amqp/core/v1.0/os/amqp-core-transport-v1.0-os.html)
 for complete maps. See the [controlled network tests](../apps/graviton_mq_client/test/amqp10_reconnect_test.exs)
 and [independent Proton codec peer](../apps/graviton_mq_client/test/support/amqp_sender_recovery_peer.py).
+The latter verifies a reversed 16-entry recovery with 15 payload-free
+outcomes, one partial Transfer resuming at byte 12 and out-of-order
+Disposition ranges.
 
 ### Replacing a receiver Session
 

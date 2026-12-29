@@ -214,21 +214,48 @@ claim. Other tags on the Link remain eligible.
 
 A [resumable sender](AMQP10_CLIENT.md#sender-link-recovery) requests a
 static Target with link-detach expiry and a 1–300 second timeout. End or
-connection loss can park one interrupted publication per Link. Use a fresh
+connection loss can park the unsettled publications on the Link. Use a fresh
 binary delivery tag of at most 32 bytes for every logical publication
 throughout the recovery interval. The sender owns the original encoding.
 
 | Target | Broker | Settlement | Recovery |
 | --- | --- | --- | --- |
 | Volatile (default) | Memory or local durable | Receiver first | One partial delivery in memory while the Manager survives |
-| Unsettled state (`durable=2`) | Local durable | Receiver second | One partial delivery or one Accepted receipt in the queue WAL |
+| Unsettled state (`durable=2`) | Local durable | Receiver second | Up to 16 entries in the queue WAL, including at most one partial delivery |
 
 For a durable Target, configure persistence and a nonzero
 `max_recoverable_links`. The broker refuses incompatible settlement modes.
 Each Target occupies one of the queue's `max_consumers` lease slots but
 cannot claim messages. Queue status counts these leases in `publishers`,
 separately from `consumers`. The `pending_publications` count includes
-parked partials and outstanding receipts. It exposes no tag or message data.
+parked partials and outstanding receipts. The [queue measurements](TELEMETRY.md)
+also show the split, storage bytes and oldest known age without tag or message data.
+
+`max_pending_publications_per_link` is a top-level AMQP broker option.
+The default is **1**. It accepts integers **1–16** and applies only to
+durable Targets. A grant is a batch. The broker waits until the sender
+uses or returns all its credit and all the batch's receipts retire before
+issuing the next batch. One slow settlement can therefore delay new sends
+on its Link. Other Links and consumers continue independently.
+
+- Each slot reserves the negotiated maximum message size. With a 1 MiB
+  maximum and the default 4 MiB incoming Session budget, at most four slots
+  fit. For 16, set `endpoint_options: [session_options: [max_incoming_bytes:
+  16_777_216]]` or reduce the maximum message size. Allow room for all
+  active Links in the Session, pending operations and outgoing controls.
+  An idle sender can hold credit indefinitely. A blocked Link retries
+  demand at 50 ms intervals. Isolate independent publishers in separate
+  Sessions when their reservation budgets would conflict.
+- The queue's free slots, free bytes and consumer progress can further
+  reduce a grant. A recovered set can be larger than the current grant.
+  The broker can settle it over multiple grants, including after a
+  configuration change. Credit for an agreed recovery is independent of
+  current queue capacity. A resumed body still undergoes normal admission.
+- Recovery requires a complete map fitting the negotiated frame and write
+  budgets. Up to 64 offered tags are compared with the stored set. An
+  optional prefix can fall back to a whole-message replay. If the complete
+  reply with every shared terminal state still cannot fit, Attach fails.
+  Increase the frame budget before retrying within the original deadline.
 
 1. The queue synchronizes the lease before Attach. The lease identity binds
    the local and remote containers, role, Link name, authenticated principal,
@@ -239,7 +266,7 @@ parked partials and outstanding receipts. It exposes no tag or message data.
    the lease count and is separate from the queue's message byte budget.
    An unusable or oversized prefix falls back to a tag alone. The broker
    reconstructs the Received section and offset from verified bytes.
-3. A complete valid message creates one `publication_accepted/v1` event.
+3. A complete valid message creates one `publication_accepted/v2` event.
    It includes the message, tag, digest and receipt. The queue can group
    it with other admissions. The broker sends an unsettled Accepted only
    after sync. The receipt survives consumption, expiry and compaction.
@@ -247,8 +274,10 @@ parked partials and outstanding receipts. It exposes no tag or message data.
    shared partial tag can resume from the advertised position or byte zero.
    A shared Accepted tag uses an empty resumed Transfer and a fresh
    delivery ID, even on a full queue. It never re-enters admission.
-   The sender must settle the Disposition. The queue retires the receipt
-   before granting another credit.
+   The sender settles each outcome, individually or using ranges.
+   A tagged retirement never clears a neighbouring receipt. The queue can
+   synchronize multiple retirements together. In-flight queue replies are
+   bound to the original route token. Stale replies cannot settle a new Link.
 5. A complete sender map omitting the tag gives up recovery for that
    delivery. Abort, closing Detach and lease expiry also remove recovery
    state. None removes a successfully enqueued message. An absent tag
@@ -275,12 +304,13 @@ existing leases still occupy slots until expiry or closure. Setting the cap
 to zero refuses reattachments and leaves expired leases to cleanup.
 
 Keep the same store, queues, stream ID, container ID and stable principal
-representation across restarts. Versions 1 and 2 still load. Snapshot
-format 3 carries pending publications. Target recovery needs a reader
-that understands publisher lease IDs and publication events. The original
-Target deadline remains in force while building a replacement Attach.
-Once the local endpoint emits Attach, the broker activates the lease
-before granting credit. Emission does not guarantee remote receipt.
+representation across restarts. Snapshots 1–3 and v1 publication events
+still load. New snapshots with publication tables use version 4.
+Activation atomically clears the old deadline and keeps exactly the
+shared records. The journal encodes that subset as a 16-bit mask over
+the original tags in ascending binary order. The old deadline remains
+in force through Attach and until the queue confirms activation. Only
+then can the broker grant credit. Emission does not guarantee remote receipt.
 Do not roll old binaries back onto upgraded histories. Keep a pre-upgrade
 backup. See [qualification and migration](qualification/2026-12-26-durable.md).
 
@@ -409,8 +439,9 @@ sending publisher Accepted. The internal queue receipt is
 incarnation/identities and exact retirement/rejection/release/Modified decisions
 are retained. Append ordering alone never establishes successful acceptance.
 
-A queue batches adjacent enqueues, single-credit claims or Retire settlements
-already in its mailbox. A group can mix all three in FIFO order. The limit
+A queue batches adjacent enqueues, single-credit claims, Retire settlements
+and publication receipt removals already in its mailbox. A group can mix
+all four in FIFO order. The limit
 is 16 requests, an 8 MiB budget or available log headroom, whichever comes
 first. Claims also charge their retained reply and crash-release reservation.
 An idle consumer proceeds directly. A self-message bounds the wait without
@@ -428,8 +459,11 @@ While consumers make progress, the Manager defers new publisher credit at
 two ready messages per registered consumer. A durable queue also defers at
 four combined ready messages and outstanding grants per consumer, or when
 outstanding grants cover the free message slots in the current status reply.
-The count spans demand through settlement and releases a slot on abort or
-teardown. Later publishers in a wave see grants made earlier in that wave. The first durable claim request
+The count includes every reserved slot from demand through settlement
+and durable receipt retirement. Later publishers see grants made earlier
+in the same wave. With registered consumers, once progress expires, each
+waiting publisher can exceed the shared budget by one slot. The per-Link
+maximum is independent of that soft queue-wide budget. The first durable claim request
 starts a 500 ms grace period. A successful claim or retirement renews it.
 Empty retries cannot extend it, even if all claim slots are full. A memory
 queue uses 100 ms following retirement.

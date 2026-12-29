@@ -183,6 +183,68 @@ defmodule GravitonMQ.AMQP10.RuntimeBoundariesTest do
   def record_stage(_, measurements, metadata, observer),
     do: send(observer, {:stage, metadata, measurements})
 
+  @tag :proton_interop
+  @tag :tmp_dir
+  test "a timed out reattach leaves the pending Target available under its old deadline", %{
+    tmp_dir: dir
+  } do
+    broker =
+      broker!(
+        max_recoverable_links: 1,
+        endpoint_options: [session_options: [operation_timeout: 1_000]],
+        persistence: [directory: dir, stream_id: "reattach"]
+      )
+
+    {queue, manager} = owners(broker)
+    assert {:ok, %{listeners: [%{port: port}]}} = GravitonMQ.amqp10_status(broker)
+
+    sender = fn phase ->
+      {log, result} =
+        System.cmd(
+          System.fetch_env!("GRAVITON_PROTON_PYTHON"),
+          [
+            "-B",
+            Path.expand("../support/amqp10_durable_target_peer.py", __DIR__),
+            to_string(port),
+            phase
+          ],
+          stderr_to_stdout: true
+        )
+
+      assert result == 0, log
+    end
+
+    observer = self()
+
+    saved = fn ->
+      :sys.replace_state(manager, fn shell ->
+        leases = :ets.lookup_element(shell.table, :state, 2).parked
+        send(observer, {:saved, Enum.map(leases, fn {id, lease} -> {id, lease.expires} end)})
+        shell
+      end)
+
+      assert_receive {:saved, [_] = leases}
+      leases
+    end
+
+    sender.("start")
+    eventually!(fn -> Broker.status(manager).suspended_links == 1 end)
+    assert %{partial_publications: 1} = queue_status(broker)
+    previous = saved.()
+    :ok = :sys.suspend(queue)
+
+    try do
+      sender.("timeout")
+    after
+      resume(queue)
+    end
+
+    eventually!(fn -> Broker.status(manager).suspended_links == 1 end)
+    assert previous == saved.()
+    sender.("publish")
+    eventually!(fn -> match?(%{ready: 1, accepted_publications: 1}, queue_status(broker)) end)
+  end
+
   test "a small configured queue grants publication credit without a one-MiB reservation" do
     instance = broker!(queue_options: [max_bytes: 4096, max_message_bytes: 1024])
     sender = client!(instance)

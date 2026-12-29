@@ -17,10 +17,10 @@ client IDs, topics, reason strings, payloads or raw exception details.
 | `[:health]` | duration | status, mqtt, amqp10 |
 | `[:mqtt, :transition]` | duration, count, connections, sessions, prepared, writes | operation, storage, status |
 | `[:mqtt, :status]` | connections, sessions, retained, pending_deliveries, prepared | empty |
-| `[:amqp10, :status]` | connections, links, suspended_links, deferred_publishers, operations, queue_requests, queue_fences, queues, unavailable, unresponsive, storage_failures, consumers, messages, ready, inflight, bytes | empty |
+| `[:amqp10, :status]` | connections, links, suspended_links, deferred_publishers, operations, queue_requests, queue_fences, queues, unavailable, unresponsive, storage_failures, consumers, publishers, pending_publications, accepted_publications, partial_publications, publication_bytes, oldest_publication_ms, messages, ready, inflight, bytes | empty |
 | `[:amqp10, :transition]` | duration, count | operation, phase |
 | `[:amqp10, :stage]` | duration, count | operation |
-| `[:amqp10, :queue]` | duration, messages, ready, inflight, bytes | status |
+| `[:amqp10, :queue]` | duration, messages, ready, inflight, bytes, pending_publications | status |
 | `[:mqtt, :auth]` and `[:amqp10, :auth]` | duration | kind, status |
 | `[:mqtt, :client]` and `[:amqp10, :client]` | count | event |
 | `[:wal, :append]`, `[:wal, :sync]`, `[:wal, :compact]` | duration, bytes, records, requests | mode, status |
@@ -57,6 +57,17 @@ that answered contribute consumers, messages, ready, inflight and bytes.
 Links waiting since a pressure-based deferral, including retries. A Link
 blocked only by hard queue capacity may never enter that count.
 
+`publishers` counts durable Target leases. `pending_publications` counts
+records, including parked ones. It is the sum of `accepted_publications`
+and `partial_publications`. `publication_bytes` covers retained tag, digest
+and prefix bytes, excluding object overhead and enqueued messages.
+`oldest_publication_ms` is the maximum age since each current admission
+or partial checkpoint, using Unix wall time and flooring at zero.
+Pre-0.9 records have no timestamp. They contribute to counts and bytes
+but are excluded from age. Zero can mean no known timestamp. Aggregates
+sum responsive queues and take the maximum age. Per-transition queue
+samples include the pending count, which can repeat across a shared commit.
+
 AMQP endpoint timing measures the protocol transition before effects. Queue
 timing includes persistence. Authentication and authorization observations
 measure completed callbacks or policy checks. A task killed by a timeout may
@@ -68,7 +79,7 @@ WAL mode is `:events` or `:opaque`. The status categories are `:ok`, `:error`
 and `:unknown_outcome`. Use sync request counts to observe sharing at a single
 WAL owner. One snapshot may represent multiple MQTT decisions even when the
 WAL sees one request. A durable AMQP queue can issue one WAL request for
-up to 16 enqueues, single-credit claims and Retire settlements in FIFO order.
+up to 16 enqueues, single-credit claims, Retire settlements and publication receipt removals in FIFO order.
 One group can include different operations.
 Compare `records` with `requests` on an append and
 correlate with queue results. An append alone is insufficient to count
@@ -90,8 +101,15 @@ metadata is the operation. Count is one except for a group.
 | `:group_commit` | First staged enqueue to commit result before releasing replies, with the number of enqueues in the group |
 | `:claim_group_commit` | First staged single-credit claim to commit result, with claim count |
 | `:retire_group_commit` | First staged Retire settlement to commit result, with settlement count |
+| `:publication_checkpoint` | First fragment checkpoint request through queue reply |
+| `:publication_resume`, `:publication_activate` | Durable Target lookup and activation, each timed from queue submission to reply |
+| `:publication_settle` | Broker settlement command to its completion, including the sender Disposition on success |
+| `:publication_retire` | Tagged cleanup after sender settlement or abort, through queue reply |
+| `:publication_group_commit` | First staged publication retirement to commit result, with record count |
 | `:mixed_group_commit` | First staged command to commit result for a group of different kinds, with total record count |
 
+`:enqueue` includes durable Target publication requests. The queue, stage
+and WAL timings overlap. A stage sample alone does not prove success.
 Publisher wait and probe are mutually exclusive. A publisher that never
 deferred, or lost its Link before credit was selected, produces neither.
 Inspect the two with `deferred_publishers` to include waiting Links.

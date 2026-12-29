@@ -54,7 +54,7 @@ def expect(sock, code, channel=None):
     data.rewind()
     assert data.next() == Data.DESCRIBED
     pdu = data.get_object()
-    assert pdu.descriptor == code, (code, pdu)
+    assert pdu.descriptor in (code if isinstance(code, tuple) else (code,)), (code, pdu)
     return remote, pdu.value, frame[consumed:]
 
 

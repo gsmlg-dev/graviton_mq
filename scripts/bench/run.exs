@@ -93,6 +93,9 @@ defmodule GravitonMQBench.Run do
           payload_bytes: :integer,
           data_dir: :string,
           memory_only: :boolean,
+          publishers: :integer,
+          durable_target: :boolean,
+          publish_window: :integer,
           consumers: :integer,
           slow_ms: :integer,
           credit: :integer,
@@ -108,9 +111,18 @@ defmodule GravitonMQBench.Run do
     profile =
       Map.get(@profiles, name) || raise("--profile must be full, smoke, fanin or fairness")
 
-    if name != "fairness" and
-         Keyword.take(options, [:consumers, :slow_ms, :credit, :duration]) != [],
-       do: raise("--consumers, --slow-ms, --credit and --duration require --profile fairness")
+    fairness_options = [
+      :publishers,
+      :durable_target,
+      :publish_window,
+      :consumers,
+      :slow_ms,
+      :credit,
+      :duration
+    ]
+
+    if name != "fairness" and Keyword.take(options, fairness_options) != [],
+      do: raise("publisher and receiver options require --profile fairness")
 
     profile =
       if name == "fairness", do: Map.merge(profile, Fairness.options(options)), else: profile
@@ -179,7 +191,10 @@ defmodule GravitonMQBench.Run do
   end
 
   defp base(config, scenario, n, status, reason) do
-    %{
+    flags =
+      Map.take(Map.get(scenario, :fairness, %{}), [:durable_target, :publish_window, :credit])
+
+    Map.merge(flags, %{
       id: scenario.id,
       n: n,
       payload_bytes: config.payload_bytes,
@@ -190,7 +205,7 @@ defmodule GravitonMQBench.Run do
       accept_latency_us: nil,
       e2e_latency_us: nil,
       duplicates: nil
-    }
+    })
   end
 
   defp start_broker(scenario, directory, address) do
@@ -198,6 +213,13 @@ defmodule GravitonMQBench.Run do
       Enum.flat_map(@broker_apps, fn app ->
         ["-pa", app |> :code.lib_dir() |> List.to_string() |> Path.join("ebin")]
       end)
+
+    flags =
+      case scenario do
+        %{fairness: %{durable_target: true, publish_window: n}} -> ["fairness", to_string(n)]
+        %{fairness: _} -> ["fairness"]
+        _ -> []
+      end
 
     port =
       Port.open({:spawn_executable, System.find_executable("elixir")}, [
@@ -213,7 +235,7 @@ defmodule GravitonMQBench.Run do
               scenario.storage,
               directory,
               address
-            ] ++ if(Map.has_key?(scenario, :fairness), do: ["fairness"], else: [])
+            ] ++ flags
       ])
 
     {:os_pid, wrapper} = Port.info(port, :os_pid)
@@ -345,7 +367,7 @@ defmodule GravitonMQBench.Run do
     with {:ok, consumed} <- await_consumed(broker, subscriber),
          accounting = Stats.accounting(counts, consumed.seen),
          :ok <- verify_accounting(broker, counts, consumed, accounting),
-         :ok <- await_drained(broker, scenario, now_ms() + @drain_ms) do
+         {:ok, _} <- await_drained(broker, scenario, now_ms() + @drain_ms) do
       {:ok, consumed,
        %{
          delivered: accounting.delivered,
@@ -361,12 +383,19 @@ defmodule GravitonMQBench.Run do
     # The slow receiver can still have an entire window of work at cutoff.
     deadline = now_ms() + @drain_ms + opts.slow_ms * opts.credit
 
-    with :ok <- await_drained(broker, scenario, deadline),
+    with {:ok, status} <- await_drained(broker, scenario, deadline),
          drained_at = now_us(),
          _ = Enum.each(subscribers, &send(&1, {:finish, :drained})),
          {:ok, {ledger, rows}} <- await_consumed(broker, collector),
          :ok <- Fairness.verify(counts, ledger),
-         {:ok, metrics} <- broker_status(broker, "METRICS") do
+         {:ok, metrics} <-
+           await_metrics(
+             broker,
+             opts,
+             status["runtime_version"],
+             Enum.sum(Map.values(counts)),
+             now_ms() + 5_000
+           ) do
       arrivals = Enum.sum_by(rows, & &1.in_window)
 
       consumed = %{
@@ -385,8 +414,28 @@ defmodule GravitonMQBench.Run do
          delivered: Enum.sum_by(rows, & &1.total),
          duplicates: 0,
          broker: metrics,
-         credit: opts.credit
+         runtime_version: status["runtime_version"],
+         drained_queue: status["queue"]
        })}
+    end
+  end
+
+  # The queue can report zero receipts just before the broker processes
+  # the last retirement reply. Wait for that observation independently.
+  defp await_metrics(broker, opts, version, count, deadline) do
+    with {:ok, metrics} <- broker_status(broker, "METRICS") do
+      case Fairness.verify_receipts(opts, version, count, metrics) do
+        :ok ->
+          {:ok, metrics}
+
+        error ->
+          if now_ms() >= deadline do
+            error
+          else
+            Process.sleep(50)
+            await_metrics(broker, opts, version, count, deadline)
+          end
+      end
     end
   end
 
@@ -497,7 +546,7 @@ defmodule GravitonMQBench.Run do
       {:ok, status} ->
         cond do
           drained?(scenario, status) ->
-            :ok
+            {:ok, status}
 
           now_ms() >= deadline ->
             {:error, "not drained: #{inspect(status)}"}
@@ -516,6 +565,8 @@ defmodule GravitonMQBench.Run do
     do:
       status["storage"] == "ready" and status["pending_deliveries"] == 0 and
         status["prepared"] == 0
+
+  defp drained?(%{fairness: opts}, status), do: Fairness.drained?(opts, status)
 
   defp drained?(%{protocol: :amqp}, status),
     do: match?(%{"messages" => 0, "inflight" => 0}, status["queue"])
@@ -548,7 +599,7 @@ defmodule GravitonMQBench.Run do
     end
   end
 
-  # Publisher: one connection, a window of one outstanding publication.
+  # Each publisher owns one connection. MQTT waits for every result.
   defp publisher(parent, %{protocol: :mqtt} = scenario, broker, address, index, bytes) do
     {:ok, client} =
       MQTT.start_link(
@@ -586,22 +637,56 @@ defmodule GravitonMQBench.Run do
     client = amqp_connect(broker, "#{address}-publisher-#{index}", [])
     name = "publisher-#{index}"
 
+    durable_target = get_in(scenario, [:fairness, :durable_target])
+    target = if durable_target, do: [resume_timeout: 120, durable_terminus: true], else: []
+
     {:ok, sender} =
-      operation(client, AMQP.attach(client, 1, name, :sender, address: Value.string(address)))
+      operation(
+        client,
+        AMQP.attach(client, 1, name, :sender, [address: Value.string(address)] ++ target)
+      )
 
     header = if scenario.durable, do: [{:header, Value.list([Value.boolean(true)])}], else: []
 
-    publish = fn payload, _sequence ->
+    publish = fn payload, sequence ->
       {:ok, raw} = Message.encode_sections(header ++ [{:data, Value.binary(payload)}])
-      {:ok, %Outcome.Accepted{}} = operation(client, AMQP.send_message(client, 1, sender, raw))
+
+      if durable_target do
+        AMQP.send_message(client, 1, sender, raw,
+          delivery_tag: Value.binary(<<index::16, sequence::32>>)
+        )
+      else
+        {:ok, %Outcome.Accepted{}} = operation(client, AMQP.send_message(client, 1, sender, raw))
+      end
     end
 
-    run_publisher(parent, index, bytes, true, publish, Map.has_key?(scenario, :fairness))
+    mode =
+      cond do
+        durable_target -> {:durable, client, scenario.fairness.publish_window}
+        Map.has_key?(scenario, :fairness) -> :fairness
+        true -> :ordinary
+      end
+
+    run_publisher(parent, index, bytes, true, publish, mode)
+
+    if durable_target do
+      receive do
+        :stop ->
+          :ok
+
+        {:graviton_mq, ^client, {:operation, _, result}} ->
+          raise("unexpected sender result after last acceptance: #{inspect(result)}")
+
+        {:graviton_mq, ^client, {:disconnected, reason}} ->
+          raise("publisher disconnected before drain: #{inspect(reason)}")
+      end
+    end
+
     {:ok, :closed} = operation(client, AMQP.close(client))
     stop_client(client)
   end
 
-  defp run_publisher(parent, index, bytes, record_accept?, publish, histogram? \\ false) do
+  defp run_publisher(parent, index, bytes, record_accept?, publish, mode \\ :ordinary) do
     send(parent, {:ready, self()})
 
     receive do
@@ -617,10 +702,14 @@ defmodule GravitonMQBench.Run do
           measured: 0,
           offered: 0,
           accept_tail_us: 0,
-          samples: if(histogram?, do: %{}, else: [])
+          samples: if(mode == :ordinary, do: [], else: %{})
         }
 
-        result = publish_loop(state)
+        result =
+          case mode do
+            {:durable, client, window} -> publish_pending(state, client, window, %{})
+            _ -> publish_loop(state)
+          end
 
         send(
           parent,
@@ -638,26 +727,64 @@ defmodule GravitonMQBench.Run do
     if started >= state.window_end do
       state
     else
-      sequence = state.count + 1
-      payload = <<state.index::16, sequence::32, started::signed-64, state.padding::binary>>
-      state.publish.(payload, sequence)
-      finished = now_us()
-      offered? = started >= state.window_start
-      measured? = Stats.in_window?(finished, state.window_start, state.window_end)
-
-      publish_loop(%{
-        state
-        | count: sequence,
-          accept_tail_us: max(0, finished - state.window_end),
-          offered: state.offered + if(offered?, do: 1, else: 0),
-          measured: state.measured + if(measured?, do: 1, else: 0),
-          samples:
-            if(offered? and state.record_accept?,
-              do: sample(state.samples, finished - started),
-              else: state.samples
-            )
-      })
+      {state, _} = submit(state, started)
+      publish_loop(accepted(state, started, now_us()))
     end
+  end
+
+  # Fill the client window and then replenish one slot per observed outcome.
+  # Results may arrive in any order. Keep independent timestamps through drain.
+  defp publish_pending(state, client, window, pending) do
+    started = now_us()
+
+    cond do
+      started < state.window_end and map_size(pending) < window ->
+        {state, {:ok, ref}} = submit(state, started)
+        publish_pending(state, client, window, Map.put(pending, ref, started))
+
+      map_size(pending) == 0 ->
+        state
+
+      true ->
+        receive do
+          {:graviton_mq, ^client, {:operation, ref, {:ok, %Outcome.Accepted{}}}} ->
+            finished = now_us()
+            {sent, pending} = Map.pop!(pending, ref)
+            publish_pending(accepted(state, sent, finished), client, window, pending)
+
+          {:graviton_mq, ^client, {:operation, _, result}} ->
+            raise("publication failed: #{inspect(result)}")
+
+          {:graviton_mq, ^client, {:disconnected, reason}} ->
+            raise("publisher disconnected: #{inspect(reason)}")
+        after
+          @operation_ms -> raise("sender operation timed out")
+        end
+    end
+  end
+
+  defp submit(state, started) do
+    sequence = state.count + 1
+    if sequence > 0xFFFFFFFF, do: raise("publisher sequence exhausted")
+    payload = <<state.index::16, sequence::32, started::signed-64, state.padding::binary>>
+    result = state.publish.(payload, sequence)
+    offered = state.offered + if(started >= state.window_start, do: 1, else: 0)
+    {%{state | count: sequence, offered: offered}, result}
+  end
+
+  defp accepted(state, started, finished) do
+    measured? = Stats.in_window?(finished, state.window_start, state.window_end)
+
+    %{
+      state
+      | accept_tail_us: max(0, finished - state.window_end),
+        measured: state.measured + if(measured?, do: 1, else: 0),
+        samples:
+          if(started >= state.window_start and state.record_accept?,
+            do: sample(state.samples, finished - started),
+            else: state.samples
+          )
+    }
   end
 
   defp sample(samples, n) when is_map(samples), do: Histogram.add(samples, n)

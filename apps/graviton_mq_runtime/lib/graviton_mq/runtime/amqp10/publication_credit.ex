@@ -43,6 +43,19 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCredit do
 
   def priority(_), do: {1, 0, 0}
 
+  # Count every reserved delivery against the same consumer-progress
+  # budget used for one-credit Links. After the progress grace expires
+  # allow one slot per waiting Link beyond the budget, never a whole new
+  # window per Link. This also bounds simultaneous publisher startup.
+  def window(_state, _route, _status, 1), do: 1
+  def window(_state, _route, %{consumers: 0}, ceiling), do: ceiling
+
+  def window(state, route, status, ceiling) do
+    reserved = Map.get(state.publications, route.queue, 0)
+    room = min(@publication_window * status.consumers - status.ready, status.free_messages)
+    max(1, min(ceiling, room - reserved))
+  end
+
   def decide(state, route, status, now) do
     queue = route.queue
     durable = state.config.profile == :local_durable

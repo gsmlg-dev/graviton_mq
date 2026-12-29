@@ -9,7 +9,7 @@ true = protocol in ["mqtt", "amqp"] and storage in ["memory", "durable"]
 
 observations =
   case options do
-    ["fairness"] ->
+    ["fairness" | _] ->
       Code.require_file("observation.exs", __DIR__)
       GravitonMQBench.Observation.start()
 
@@ -35,6 +35,24 @@ mqtt =
       else: []
     )
 
+# Keep the one-slot setup usable with a compiled 0.8.0 broker. The default
+# 4 MiB session reservation can otherwise cap a 16-slot run at four messages.
+target_options =
+  case options do
+    ["fairness", slots] ->
+      n = String.to_integer(slots)
+      true = n in 1..16
+
+      [
+        max_recoverable_links: 64,
+        endpoint_options: [session_options: [max_incoming_bytes: 16_777_216]]
+      ] ++
+        if(n == 1, do: [], else: [max_pending_publications_per_link: n])
+
+    _ ->
+      []
+  end
+
 amqp10 =
   [
     container_id: "s5a-bench",
@@ -45,6 +63,7 @@ amqp10 =
     max_auth_jobs: 128,
     queue_options: [max_messages: 1_000_000, max_bytes: 1_073_741_824]
   ] ++
+    target_options ++
     if(storage == "durable",
       do: [persistence: [directory: Path.join(directory, "amqp"), stream_id: "s5a-bench-amqp"]],
       else: []
@@ -65,11 +84,31 @@ status = fn ->
 
     queue =
       case Map.fetch!(status.queues, address) do
-        %{} = queue -> Map.take(queue, [:messages, :ready, :inflight])
-        state -> %{state: state}
+        %{} = queue ->
+          Map.take(queue, [
+            :storage,
+            :messages,
+            :ready,
+            :inflight,
+            :publishers,
+            :pending_publications,
+            :accepted_publications,
+            :partial_publications,
+            :publication_bytes,
+            :oldest_publication_ms
+          ])
+
+        state ->
+          %{state: state}
       end
 
-    %{profile: status.profile, connections: status.connections, queue: queue}
+    %{
+      profile: status.profile,
+      connections: status.connections,
+      queue: queue,
+      runtime_version: to_string(Application.spec(:graviton_mq_runtime, :vsn)),
+      suspended_links: status.suspended_links
+    }
   end
 end
 

@@ -18,7 +18,13 @@ defmodule GravitonMQ.Queue.Command do
              binary() | nil}
           | {:publish, term(), binary(), generation(), binary(), binary(),
              GravitonMQ.Core.Message.t()}
+          | {:checkpoint_publication, term(), binary(), generation(), binary(), binary() | nil,
+             binary() | nil, non_neg_integer()}
+          | {:publish, term(), binary(), generation(), binary(), binary(),
+             GravitonMQ.Core.Message.t(), non_neg_integer()}
           | {:forget_publication, term(), binary(), generation()}
+          | {:forget_publication, term(), binary(), generation(), binary()}
+          | {:activate_publisher, term(), binary(), generation(), non_neg_integer(), [binary()]}
           | {:expire, term(), integer()}
           | {:register_consumer, term(), binary(), generation()}
           | {:lease_deadline, term(), binary(), generation(), non_neg_integer() | nil}

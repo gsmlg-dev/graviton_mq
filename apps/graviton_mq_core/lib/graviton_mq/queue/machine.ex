@@ -26,7 +26,7 @@ defmodule GravitonMQ.Queue.Machine do
   """
 
   alias GravitonMQ.Core.{Delivery, DeliveryRef, Message, MessageId, NodeId, Outcome}
-  alias GravitonMQ.Queue.{DataBudget, Event, EventId, State}
+  alias GravitonMQ.Queue.{DataBudget, Event, EventId, Publications, State}
 
   @max_counter 18_446_744_073_709_551_615
   @max_identity_bytes 1024
@@ -98,18 +98,31 @@ defmodule GravitonMQ.Queue.Machine do
     end
   end
 
+  # v1 commands exist for replay of an un-timestamped single publisher
+  # slot. They must never replace a different tag or a v2 publication.
+  def apply(%State{} = state, {:publish, op, id, generation, tag, digest, message}),
+    do: __MODULE__.apply(state, {:publish, op, id, generation, tag, digest, message, nil})
+
+  def apply(%State{} = state, {:checkpoint_publication, op, id, generation, tag, prefix, digest}),
+    do:
+      __MODULE__.apply(
+        state,
+        {:checkpoint_publication, op, id, generation, tag, prefix, digest, nil}
+      )
+
   # One journal event covers both admission and its receipt. A crash cannot
   # expose an enqueued message without the corresponding publication outcome.
-  def apply(%State{} = state, {:publish, op, id, generation, tag, digest, message}) do
+  def apply(%State{} = state, {:publish, op, id, generation, tag, digest, message, at}) do
     with :ok <- publisher(state, id, generation),
-         :ok <- pending_publication(state, id, tag),
+         :ok <- publication_time(state, id, tag, at),
+         :ok <- Publications.admit(state, id, tag, false),
          true <- is_binary(digest) and byte_size(digest) == 32,
          {next, [{:event, enqueue} | effects]} <- __MODULE__.apply(state, {:enqueue, op, message}) do
-      receipt = %{"tag" => tag, "digest" => digest, "status" => "accepted"}
+      receipt = timestamp(%{"tag" => tag, "digest" => digest, "status" => "accepted"}, at)
       data = owner_data(id, generation) |> Map.merge(receipt) |> Map.put("message", enqueue.data)
-      event = %{enqueue | type: "publication_accepted/v1", data: data}
-      next = %{next | publications: Map.put(next.publications, id, receipt)}
-      {next, [{:event, event} | effects]}
+      type = if at, do: "publication_accepted/v2", else: "publication_accepted/v1"
+      event = %{enqueue | type: type, data: data}
+      {Publications.put(next, id, receipt), [{:event, event} | effects]}
     else
       false -> failure(state, op, :invalid_digest)
       {:error, reason} -> failure(state, op, reason)
@@ -117,21 +130,29 @@ defmodule GravitonMQ.Queue.Machine do
     end
   end
 
-  def apply(%State{} = state, {:checkpoint_publication, op, id, generation, tag, prefix, digest}) do
+  def apply(
+        %State{} = state,
+        {:checkpoint_publication, op, id, generation, tag, prefix, digest, at}
+      ) do
     with :ok <- publisher(state, id, generation),
-         :ok <- pending_publication(state, id, tag),
+         :ok <- publication_time(state, id, tag, at),
+         :ok <- Publications.admit(state, id, tag, true),
          true <-
            (is_nil(prefix) and is_nil(digest)) or
              (is_binary(prefix) and byte_size(prefix) in 1..65_536 and
                 byte_size(prefix) <= state.limits.max_message_bytes and
                 is_binary(digest) and byte_size(digest) == 32),
          :ok <- counters(state, 1, 0) do
-      record = %{"tag" => tag, "prefix" => prefix, "digest" => digest, "status" => "partial"}
-      data = Map.merge(owner_data(id, generation), record)
-      {state, event} = event(state, "publication_checkpoint/v1", data)
+      record =
+        timestamp(
+          %{"tag" => tag, "prefix" => prefix, "digest" => digest, "status" => "partial"},
+          at
+        )
 
-      {%{state | publications: Map.put(state.publications, id, record)},
-       [event, success(op, :updated)]}
+      data = Map.merge(owner_data(id, generation), record)
+      type = if at, do: "publication_checkpoint/v2", else: "publication_checkpoint/v1"
+      {state, event} = event(state, type, data)
+      {Publications.put(state, id, record), [event, success(op, :updated)]}
     else
       false -> failure(state, op, :invalid_checkpoint)
       {:error, reason} -> failure(state, op, reason)
@@ -140,14 +161,51 @@ defmodule GravitonMQ.Queue.Machine do
 
   def apply(%State{} = state, {:forget_publication, op, id, generation}) do
     with :ok <- publisher(state, id, generation),
-         true <- Map.has_key?(state.publications, id),
+         [{tag, record}] <- Map.to_list(Map.get(state.publications, id, %{})),
+         false <- Map.has_key?(record, "created_at_ms"),
          :ok <- counters(state, 1, 0) do
       {state, event} = event(state, "publication_forgotten/v1", owner_data(id, generation))
+      {Publications.forget(state, id, tag), [event, success(op, :updated)]}
+    else
+      [] -> {state, [success(op, :updated)]}
+      {:error, reason} -> failure(state, op, reason)
+      _ -> failure(state, op, :invalid_publications)
+    end
+  end
 
-      {%{state | publications: Map.delete(state.publications, id)},
-       [event, success(op, :updated)]}
+  def apply(%State{} = state, {:forget_publication, op, id, generation, tag})
+      when is_binary(tag) and byte_size(tag) <= 32 do
+    with :ok <- publisher(state, id, generation),
+         true <- Map.has_key?(Map.get(state.publications, id, %{}), tag),
+         :ok <- counters(state, 1, 0) do
+      data = Map.put(owner_data(id, generation), "tag", tag)
+      {state, event} = event(state, "publication_forgotten/v2", data)
+      {Publications.forget(state, id, tag), [event, success(op, :updated)]}
     else
       false -> {state, [success(op, :updated)]}
+      {:error, reason} -> failure(state, op, reason)
+    end
+  end
+
+  # Reattach commits both the new active lease and exactly the receipts
+  # shared with its peer. Recovery cannot see a half-applied reconciliation.
+  def apply(%State{} = state, {:activate_publisher, op, id, generation, deadline, tags}) do
+    with :ok <- owner(state, id, generation),
+         true <-
+           state.profile == :local_durable and uint?(deadline) and
+             state.lease_deadlines[id] == deadline,
+         {:ok, active} <- Publications.retain(state, id, tags),
+         :ok <- counters(state, 1, 0) do
+      mask = Publications.retained_mask(state, id, tags)
+
+      data =
+        Map.merge(owner_data(id, generation), %{"expires_at_ms" => deadline, "keep_mask" => mask})
+
+      active = %{active | lease_deadlines: Map.put(active.lease_deadlines, id, nil)}
+      {active, event} = event(active, "publisher_activated/v1", data)
+      {active, [event, success(op, :updated)]}
+    else
+      false -> failure(state, op, :expired)
       {:error, reason} -> failure(state, op, reason)
     end
   end
@@ -653,15 +711,25 @@ defmodule GravitonMQ.Queue.Machine do
     end
   end
 
-  defp pending_publication(state, id, tag) when is_binary(tag) and byte_size(tag) <= 32 do
+  defp publication_time(state, id, tag, nil) do
     case Map.get(state.publications, id) do
-      nil -> :ok
-      %{"status" => "partial", "tag" => ^tag} -> :ok
-      _ -> {:error, :unresolved_publication}
+      nil ->
+        :ok
+
+      %{^tag => record} = records
+      when map_size(records) == 1 and not is_map_key(record, "created_at_ms") ->
+        :ok
+
+      _ ->
+        {:error, :unresolved_publication}
     end
   end
 
-  defp pending_publication(_, _, _), do: {:error, :invalid_tag}
+  defp publication_time(_, _, _, at),
+    do: if(uint?(at), do: :ok, else: {:error, :invalid_timestamp})
+
+  defp timestamp(record, nil), do: record
+  defp timestamp(record, at), do: Map.put(record, "created_at_ms", at)
 
   defp end_lease(state, consumer_id, owned, cause) do
     old_generation = Map.get(state.consumers, consumer_id)
@@ -673,10 +741,9 @@ defmodule GravitonMQ.Queue.Machine do
       end)
 
     state = %{
-      state
+      Publications.clear(state, consumer_id)
       | messages: messages,
-        lease_deadlines: Map.delete(state.lease_deadlines, consumer_id),
-        publications: Map.delete(state.publications, consumer_id)
+        lease_deadlines: Map.delete(state.lease_deadlines, consumer_id)
     }
 
     {state, effects} =

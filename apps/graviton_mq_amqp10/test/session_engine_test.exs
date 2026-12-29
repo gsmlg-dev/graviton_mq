@@ -2742,6 +2742,33 @@ defmodule GravitonMQ.AMQP10.SessionEngineTest do
       assert {:complete, :settle, {:unknown, :invalid_disposition}} in events
     end
 
+    test "a disposition spanning an early or conflicting confirmation cannot retire any receipt" do
+      {_, _, broker, receiver} = publisher_pair(nil, nil, 2)
+
+      {broker, events} =
+        SessionEngine.step(broker, {:peer, transfer(0, 0, "a", false), "A"}, ctx())
+
+      [{:delivery, ^receiver, a, _, _}] = deliveries(events)
+
+      {broker, events} =
+        SessionEngine.step(broker, {:peer, transfer(0, 1, "b", false), "B"}, ctx())
+
+      [{:delivery, ^receiver, b, _, _}] = deliveries(events)
+      accepted = %Outcome.Accepted{}
+      {broker, _} = SessionEngine.step(broker, {:command, :one, {:settle, a, accepted}}, ctx())
+      range = %{disposition(0, accepted, true) | role: Value.boolean(false), last: Value.uint(1)}
+
+      {conflict, _} =
+        SessionEngine.step(broker, {:command, :two, {:settle, b, %Outcome.Released{}}}, ctx())
+
+      for state <- [broker, conflict] do
+        {closed, events} = SessionEngine.step(state, {:peer, range, <<>>}, ctx())
+        assert closed.phase == :closed
+        assert {:complete, :one, {:unknown, :invalid_disposition}} in events
+        refute {:complete, :one, {:ok, accepted}} in events
+      end
+    end
+
     test "a shared terminal tag resumes by id alone with no replay or implicit send" do
       [tag, missing] = Enum.map(~w(shared missing), &Value.binary/1)
       {client, sender, broker, receiver} = publisher_pair([missing, tag], [{tag, :accepted}])
@@ -2816,7 +2843,9 @@ defmodule GravitonMQ.AMQP10.SessionEngineTest do
 
       abort = %{resume | aborted: Value.boolean(true)}
       {broker, events} = SessionEngine.step(broker, {:peer, abort, <<>>}, ctx())
-      assert {:link_event, {:resume_aborted, receiver, tag}} in events
+
+      assert [{:publication_aborted, ^receiver, ^tag}] =
+               for({:link_event, event} <- events, do: event)
 
       {broker, _} =
         SessionEngine.step(broker, {:command, :again, {:demand, receiver, 1, 1_048_576}}, ctx())
@@ -2825,6 +2854,242 @@ defmodule GravitonMQ.AMQP10.SessionEngineTest do
         SessionEngine.step(broker, {:peer, %{fresh | delivery_id: Value.uint(1)}, "body"}, ctx())
 
       assert [{:delivery, ^receiver, _, "body", _}] = deliveries(events)
+    end
+
+    test "a batch resumes out of order with independent terminal and partial states" do
+      [a, b, c, missing] = Enum.map(~w(one prefix three missing), &Value.binary/1)
+      prefix = <<0, 83, 117, 160, 3, 65>>
+      records = [{c, :accepted}, {b, prefix}, {a, :accepted}]
+      {client, sender, broker, receiver} = publisher_pair([a, b, missing, c], records, 16)
+      assert client.links_by_identity[sender].resume_tags == [a, b, c]
+      assert broker.links_by_identity[receiver].resume_tags == [c, b, a]
+      assert broker.incoming_reserved_slots == 3
+      {:ok, position} = GravitonMQ.AMQP10.Codec.Message.received_position(prefix)
+      accepted = %Outcome.Accepted{}
+
+      {client, broker} =
+        for {tag, body, state, chunk} <- [
+              {a, "old", accepted, <<>>},
+              {c, "other", accepted, <<>>},
+              {b, prefix <> "BC", position, "BC"}
+            ],
+            reduce: {client, broker} do
+          {client, broker} ->
+            send = {:send, sender, body, [delivery_tag: tag]}
+            {client, events} = SessionEngine.step(client, {:command, tag, send}, ctx())
+            [{_, pdu, ^chunk}] = data_emits(events)
+            assert pdu.state == state
+            assert pdu.resume == Value.boolean(true)
+            {broker, received} = SessionEngine.step(broker, {:peer, wire_pdu(pdu), chunk}, ctx())
+
+            assert [{:delivery, ^receiver, token, raw, %{delivery_tag: ^tag, resumed: true}}] =
+                     deliveries(received)
+
+            assert raw == if(tag == b, do: body, else: <<>>)
+
+            {broker, settled} =
+              SessionEngine.step(broker, {:command, tag, {:settle, token, accepted}}, ctx())
+
+            {acknowledge_all(client, events),
+             acknowledge_all(acknowledge_all(broker, received), settled)}
+        end
+
+      assert broker.incoming_reserved_slots == 3
+      assert broker.links_by_identity[receiver].resume_prefix == nil
+      assert broker.links_by_identity[receiver].resume_positions == %{}
+      assert client.links_by_identity[sender].resume_positions == %{}
+      range = %{disposition(0, accepted, true) | role: Value.boolean(false), last: Value.uint(1)}
+      {broker, done} = SessionEngine.step(broker, {:peer, wire_pdu(range), <<>>}, ctx())
+      assert {:complete, a, {:ok, accepted}} in done
+      assert {:complete, c, {:ok, accepted}} in done
+      refute complete?(done, b)
+      assert broker.incoming_reserved_slots == 1
+      assert broker.links_by_identity[receiver].tag_to_delivery == %{b => 2}
+      {broker, duplicate} = SessionEngine.step(broker, {:peer, range, <<>>}, ctx())
+      refute complete?(duplicate, a)
+      assert broker.incoming_reserved_slots == 1
+    end
+
+    test "16 durable receipts resume with one credit, even after a larger old sender offer" do
+      # Old senders could persist untransmitted operations in a complete map.
+      offered = for i <- 1..64, do: Value.binary(<<i>>)
+      shared = Enum.take_every(offered, 4)
+      records = Enum.map(shared, &{&1, :accepted})
+      {client, sender, broker, receiver} = publisher_pair(offered, records, 16, max_pending: 1)
+      assert client.links_by_identity[sender].resume_tags == shared
+      assert broker.incoming_reserved_slots == 1
+
+      broker =
+        shared
+        |> Enum.with_index()
+        |> Enum.reduce(broker, fn {tag, id}, broker ->
+          pdu = %{transfer(0, id, tag.value, false) | resume: Value.boolean(true)}
+          {broker, events} = SessionEngine.step(broker, {:peer, wire_pdu(pdu), <<>>}, ctx())
+          [{:delivery, ^receiver, token, <<>>, %{delivery_tag: ^tag}}] = deliveries(events)
+          broker = acknowledge_all(broker, events)
+          accepted = %Outcome.Accepted{}
+          settle = {:command, tag, {:settle, token, accepted}}
+          {broker, events} = SessionEngine.step(broker, settle, ctx())
+          broker = acknowledge_all(broker, events)
+          confirm = %{disposition(id, accepted, true) | role: Value.boolean(false)}
+          {broker, done} = SessionEngine.step(broker, {:peer, confirm, <<>>}, ctx())
+          assert {:complete, tag, {:ok, accepted}} in done
+          assert broker.incoming_reserved_slots == 0
+          demand = {:command, :more, {:demand, receiver, 16, 16 * 1_048_576}}
+          {broker, events} = SessionEngine.step(broker, demand, ctx())
+          assert {:complete, :more, {:ok, 1}} in events
+          acknowledge_all(broker, events)
+        end)
+
+      assert broker.links_by_identity[receiver].resume_tags == []
+    end
+
+    test "credit is bounded by the batch size, available bytes and Session delivery slots" do
+      for {options, expected} <- [
+            {[], 4},
+            {[max_message_bytes: 512], 16},
+            {[max_incoming_deliveries: 2], 2},
+            {[max_control_queue: 3], 3}
+          ] do
+        {client, sender, broker, receiver} = publisher_pair(nil, nil, 64, options)
+        assert client.links_by_identity[sender].credit == expected
+        assert broker.links_by_identity[receiver].credit == expected
+        assert broker.incoming_reserved_slots == expected
+        assert broker.incoming_reserved_bytes == expected * broker.options.max_message_bytes
+      end
+    end
+
+    test "the entire batch of sender tags stays fenced through out of order settlement" do
+      {client, sender, _, _} = publisher_pair(nil, nil, 3)
+      tags = Enum.map(~w(a b c), &Value.binary/1)
+      send = fn tag -> {:command, tag, {:send, sender, "body", [delivery_tag: tag]}} end
+
+      client =
+        Enum.reduce(tags, client, fn tag, client ->
+          {client, events} = SessionEngine.step(client, send.(tag), ctx())
+          assert [{_, %Transfer{delivery_tag: ^tag}, _}] = data_emits(events)
+          acknowledge_all(client, events)
+        end)
+
+      client =
+        Enum.reduce([2, 0, 1], client, fn id, client ->
+          reply = disposition(id, %Outcome.Accepted{}, false)
+          {client, events} = SessionEngine.step(client, {:peer, reply, <<>>}, ctx())
+          acknowledge_all(client, events)
+        end)
+
+      assert client.outgoing_by_id == %{}
+      {client, _} = SessionEngine.step(client, {:peer, peer_flow(0, 3, 100), <<>>}, ctx())
+
+      for tag <- tags do
+        assert {^client, [{:complete, ^tag, {:error, :send_not_admitted}}]} =
+                 SessionEngine.step(client, send.(tag), ctx())
+      end
+
+      fresh = %{peer_flow(0, 3, 100) | delivery_count: Value.uint(3)}
+      {client, _} = SessionEngine.step(client, {:peer, fresh, <<>>}, ctx())
+      assert client.links_by_identity[sender].settled_tags == []
+    end
+
+    test "a partial credit drain preserves every tag awaiting recovery and reports the exact delta once" do
+      [a, b, c] = tags = Enum.map(~w(a b c), &Value.binary/1)
+      records = [{a, :accepted}, {b, :accepted}, c]
+      {_, _, broker, receiver} = publisher_pair(tags, records, 3)
+      drain = %{peer_flow(0, 0, 100) | drain: Value.boolean(true), delivery_count: Value.uint(2)}
+      {broker, events} = SessionEngine.step(broker, {:peer, drain, <<>>}, ctx())
+      assert {:link_event, {:publication_drained, receiver, 2}} in events
+      assert broker.incoming_reserved_slots == 1
+      assert broker.links_by_identity[receiver].resume_tags == tags
+      assert broker.links_by_identity[receiver].credit == 1
+
+      {broker, events} = SessionEngine.step(broker, {:peer, drain, <<>>}, ctx())
+      assert events == []
+
+      fresh = transfer(0, 0, "new", false)
+      {_, events} = SessionEngine.step(broker, {:peer, fresh, "body"}, ctx())
+      assert {:link_event, {:refused, receiver, :unsupported_transfer}} in events
+
+      {broker, _} =
+        SessionEngine.step(broker, {:peer, %{drain | delivery_count: Value.uint(3)}, <<>>}, ctx())
+
+      assert broker.incoming_reserved_slots == 0
+
+      {broker, events} =
+        SessionEngine.step(broker, {:command, :again, {:demand, receiver, 8, 8_388_608}}, ctx())
+
+      assert {:complete, :again, {:ok, 3}} in events
+      assert broker.links_by_identity[receiver].resume_tags == tags
+    end
+
+    test "an aborted publication consumes one credit and fences only that tag" do
+      {_, _, broker, receiver} = publisher_pair(nil, nil, 2)
+      first = transfer(0, 0, "first", true)
+      abort = %Transfer{handle: Value.uint(0), aborted: Value.boolean(true)}
+      {broker, _} = SessionEngine.step(broker, {:peer, first, "bytes"}, ctx())
+      {broker, events} = SessionEngine.step(broker, {:peer, abort, <<>>}, ctx())
+
+      assert [{:publication_aborted, receiver, first.delivery_tag}] ==
+               for({:link_event, event} <- events, do: event)
+
+      assert broker.incoming_reserved_slots == 1
+
+      {closed, _} =
+        SessionEngine.step(broker, {:peer, transfer(0, 1, "first", false), "new"}, ctx())
+
+      assert closed.phase == :closed
+
+      {_, events} =
+        SessionEngine.step(broker, {:peer, transfer(0, 1, "other", false), "new"}, ctx())
+
+      assert [{:delivery, ^receiver, _, "new", _}] = deliveries(events)
+    end
+
+    test "an oversized mixed Attach can drop only the prefix position" do
+      tags = for i <- 1..16, do: Value.binary(<<i::192>>)
+      [partial | complete] = tags
+      {client, sender, broker, receiver, token} = publisher_request(tags)
+      records = Enum.map(complete, &{&1, :accepted})
+
+      admit = fn item, context ->
+        command = {:accept_link, receiver, token, [item | records]}
+        {_, events} = SessionEngine.step(broker, {:command, :admit, command}, context)
+        [{_, reply, <<>>}] = emits(events)
+        reply
+      end
+
+      prefix = <<0, 83, 117, 160, 3, 65>>
+      plain = admit.(partial, ctx())
+      refute admit.({partial, prefix}, ctx()) == plain
+      {:ok, bytes} = Performative.encode(plain)
+      context = ctx(max_control_frame_bytes: byte_size(bytes) + 8)
+      assert admit.({partial, prefix}, context) == plain
+
+      {client, _} = SessionEngine.step(client, {:peer, wire_pdu(plain), <<>>}, ctx())
+      link = client.links_by_identity[sender]
+      assert link.resume_tags == tags
+      assert link.resume_positions == Map.new(complete, &{&1, %Outcome.Accepted{}})
+    end
+
+    test "a malformed or oversized recovery cannot drop terminal outcomes" do
+      tags = for i <- 1..17, do: Value.binary(<<i::256>>)
+      [a, b | _] = tags
+      {_, _, broker, receiver, token} = publisher_request(tags)
+      records = Enum.map(tags, &{&1, :accepted})
+
+      for {invalid, limit} <- [
+            {[a, b], 1024},
+            {[a, {b, "prefix"}], 1024},
+            {[{a, :accepted}, {a, :accepted}], 1024},
+            {[{a, :accepted}, a], 1024},
+            {[{a, :accepted}, Map.put(a, :extra, :same_wire_tag)], 1024},
+            {records, 1024},
+            {tl(records), 512}
+          ] do
+        accept = {:command, :admit, {:accept_link, receiver, token, invalid}}
+
+        assert {^broker, [{:complete, :admit, {:error, :link_not_admitted}}]} =
+                 SessionEngine.step(broker, accept, ctx(max_frame_size: limit))
+      end
     end
 
     test "one partial checkpoint replaces two events, including when no prefix fits" do
@@ -2845,9 +3110,9 @@ defmodule GravitonMQ.AMQP10.SessionEngineTest do
     end
   end
 
-  defp publisher_pair(ours, theirs) do
+  defp publisher_request(ours, options \\ []) do
     {client, _} = active()
-    {broker, _} = active(peer_attach_policy: :defer)
+    {broker, _} = active([peer_attach_policy: :defer] ++ options)
     sender = identity("publisher", :sender)
 
     opts = [
@@ -2867,6 +3132,12 @@ defmodule GravitonMQ.AMQP10.SessionEngineTest do
     {broker, [{:link_event, {:attach_requested, receiver, token, _}} | _]} =
       SessionEngine.step(broker, {:peer, wire_pdu(request), <<>>}, ctx())
 
+    {client, sender, broker, receiver, token}
+  end
+
+  defp publisher_pair(ours, theirs, slots \\ 1, options \\ []) do
+    {client, sender, broker, receiver, token} = publisher_request(ours, options)
+
     accept =
       if is_nil(theirs),
         do: {:accept_link, receiver, token},
@@ -2880,10 +3151,17 @@ defmodule GravitonMQ.AMQP10.SessionEngineTest do
     broker = acknowledge_all(broker, events)
 
     {broker, events} =
-      SessionEngine.step(broker, {:command, :demand, {:demand, receiver, 2, 2_097_152}}, ctx())
+      SessionEngine.step(
+        broker,
+        {:command, :demand, {:demand, receiver, slots, slots * 1_048_576}},
+        ctx()
+      )
 
-    assert {:complete, :demand, {:ok, 1}} in events
-    {client, effects} = SessionEngine.step(client, {:peer, peer_flow(0, 1, 100), <<>>}, ctx())
+    assert {:complete, :demand, {:ok, granted}} = List.keyfind(events, :complete, 0)
+
+    {client, effects} =
+      SessionEngine.step(client, {:peer, peer_flow(0, granted, 100), <<>>}, ctx())
+
     assert data_emits(effects) == []
     {client, sender, acknowledge_all(broker, events), receiver}
   end

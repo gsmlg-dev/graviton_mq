@@ -4,7 +4,7 @@ import socket
 import sys
 
 from proton import Described, symbol, ubyte, uint, ulong, ushort
-from amqp10_resume_peer import (ATTACH, DISPOSITION, END, FLOW, HEADER, OPEN,
+from amqp10_resume_peer import (ATTACH, DETACH, DISPOSITION, END, FLOW, HEADER, OPEN,
                                 begin_session, expect, read, send)
 from amqp10_target_peer import transfer
 
@@ -26,6 +26,10 @@ def check(sock, phase):
     send(sock, 0, ATTACH, ["send-orders", handle, False, ubyte(0), ubyte(1),
                             source, target, unsettled, False, uint(0)])
     _, attach, _ = expect(sock, ATTACH, remote)
+    if phase == "timeout":
+        _, detach, _ = expect(sock, DETACH, remote)
+        assert attach[6] is None and detach[1] and detach[2], (attach, detach)
+        return
     assert attach[2] is True and attach[4] == 1 and attach[6].value[:4] == target.value, attach
     if phase == "cleared":
         assert attach[7] == {}, attach

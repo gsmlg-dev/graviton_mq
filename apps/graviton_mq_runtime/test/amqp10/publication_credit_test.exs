@@ -123,6 +123,23 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCreditTest do
     end
   end
 
+  test "multi-credit windows share pressure and the idle fallback adds only one slot" do
+    queue = %{@queue | consumers: 4}
+    assert 12 == PublicationCredit.window(@busy, @due, queue, 16)
+    assert 8 == PublicationCredit.window(@busy, @due, %{queue | ready: 4}, 16)
+    assert 2 == PublicationCredit.window(@busy, @due, %{queue | free_messages: 6}, 16)
+    assert 16 == PublicationCredit.window(@busy, @due, %{queue | consumers: 0}, 16)
+
+    state =
+      Enum.reduce(1..64, put_in(@busy.publications.q, 0), fn _, state ->
+        assert :grant = PublicationCredit.decide(state, @due, queue, 501)
+        slots = PublicationCredit.window(state, @due, queue, 16)
+        update_in(state.publications.q, &(&1 + slots))
+      end)
+
+    assert state.publications.q == 16 + 63
+  end
+
   test "equal deadlines preserve first deferral order before newcomers" do
     a = %{credit_due: -1, credit_order: -2}
     b = %{credit_due: -1, credit_order: -1}

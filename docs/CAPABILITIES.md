@@ -1,5 +1,17 @@
 # Capability and qualification matrix
 
+## [0.9.0 GitHub source release](releases/0.9.0.md)
+
+These rows supersede the corresponding earlier limits.
+
+| Area | Available | Boundary |
+| --- | --- | --- |
+| [AMQP broker](AMQP10_BROKER.md#recovering-a-publication) | Per-tag receipts, atomic reattachment and grouped retirement. Three SIGKILLs with external Proton ledger reconciliation | 1–16 outstanding on a durable Target, default 1. One partial, complete maps only |
+| [AMQP client](AMQP10_CLIENT.md#sender-link-recovery) | Explicit multi-tag resume after process loss, reverse order and disjoint settlement ranges against Proton | Original encoded bytes and unique tags belong to the application. No inference for missing tags |
+| [Persistence](qualification/2026-12-29-phase9.md) | Replay singleton v3 snapshots and v1 events, write v4 publication tables, reopen and selectively retire | No downgrade in place. Process kills do not test physical power loss |
+| [Observability](TELEMETRY.md) | Receipt counts, bytes, oldest known age, settlement and cleanup durations, [window benchmark](../scripts/bench/README.md) | Unknown ages excluded. Per-Link windows do not cap total queue backlog |
+| [AMQP WSS](../scripts/qualification/amqp_wss.md) | Linux default sampler check with locked external Gaoxy host and independent Proton peer | Requires visible cgroup memory controller. No HTTP dependency in the umbrella |
+
 ## [0.8.0 GitHub source release](releases/0.8.0.md)
 
 These entries supersede the corresponding limits below.

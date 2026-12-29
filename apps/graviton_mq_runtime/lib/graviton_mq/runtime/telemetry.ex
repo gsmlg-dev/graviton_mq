@@ -73,6 +73,12 @@ defmodule GravitonMQ.Runtime.Telemetry do
              :retire_group_commit,
              :mixed_group_commit,
              :publisher_wait,
+             :publication_settle,
+             :publication_checkpoint,
+             :publication_retire,
+             :publication_group_commit,
+             :publication_resume,
+             :publication_activate,
              :publisher_probe
            ] do
     :telemetry.execute(
@@ -95,6 +101,12 @@ defmodule GravitonMQ.Runtime.Telemetry do
       unavailable: 0,
       unresponsive: 0,
       storage_failures: 0,
+      publishers: 0,
+      pending_publications: 0,
+      accepted_publications: 0,
+      partial_publications: 0,
+      publication_bytes: 0,
+      oldest_publication_ms: 0,
       consumers: 0,
       messages: 0,
       ready: 0,
@@ -116,6 +128,12 @@ defmodule GravitonMQ.Runtime.Telemetry do
           %{
             acc
             | storage_failures: acc.storage_failures + if(q.storage == :failed, do: 1, else: 0),
+              publishers: acc.publishers + q.publishers,
+              pending_publications: acc.pending_publications + q.pending_publications,
+              accepted_publications: acc.accepted_publications + q.accepted_publications,
+              partial_publications: acc.partial_publications + q.partial_publications,
+              publication_bytes: acc.publication_bytes + q.publication_bytes,
+              oldest_publication_ms: max(acc.oldest_publication_ms, q.oldest_publication_ms),
               consumers: acc.consumers + q.consumers,
               messages: acc.messages + q.messages,
               ready: acc.ready + q.ready,
@@ -132,6 +150,7 @@ defmodule GravitonMQ.Runtime.Telemetry do
       [:graviton_mq, :amqp10, :queue],
       %{
         duration: System.monotonic_time() - started,
+        pending_publications: machine.pending_publications,
         messages: machine.message_count,
         ready: machine.ready_count,
         inflight: map_size(machine.claims),
