@@ -9,7 +9,11 @@ cJSON development headers. The local durability profile requires Linux.
 builds Mosquitto with TLS and its built-in WebSocket implementation,
 and installs hash-pinned Paho 2.1.0 and Qpid Proton
 0.40.0 in a separate virtual environment. Proton must have TLS support.
-Its CFFI build prerequisites are installed before its source build.
+Artemis comes from Maven Central with the Apache archive as a fallback
+if the initial connection fails. Both sources use the same pinned SHA-512.
+A checksum mismatch fails the run before extraction. Cached files are
+verified again on every use.
+Proton's CFFI build prerequisites are installed before its source build.
 
 ```bash
 python scripts/interop/prepare.py --directory /tmp/graviton-peers

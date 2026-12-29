@@ -1,11 +1,43 @@
 """python3 scripts/interop/run_test.py"""
+import hashlib
+import io
+import json
 from pathlib import Path
 import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
 
+import prepare
 import run
+
+
+class PeerArchiveTest(unittest.TestCase):
+    def test_artemis_fallback_keeps_the_same_pin_and_cache(self):
+        peer = json.loads((prepare.HERE / "peers.json").read_text())["artemis"]
+        body = b"test fixture"
+        peer["sha512"] = hashlib.sha512(body).hexdigest()
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                prepare.urllib.request, "urlopen", side_effect=[
+                    prepare.urllib.error.URLError("unreachable"), io.BytesIO(body)]) as fetch:
+            path = prepare.download(peer, Path(directory))
+            self.assertEqual([peer["url"], peer["fallback_url"]],
+                             [call.args[0] for call in fetch.call_args_list])
+            self.assertEqual(path.read_bytes(), body)
+            self.assertEqual(prepare.download(peer, Path(directory)), path)
+            path.write_bytes(b"changed")
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                prepare.download(peer, Path(directory))
+            self.assertEqual(fetch.call_count, 2)
+
+    def test_wrong_bytes_never_enter_the_cache_or_trigger_another_source(self):
+        peer = json.loads((prepare.HERE / "peers.json").read_text())["artemis"]
+        with tempfile.TemporaryDirectory() as directory, patch.object(
+                prepare.urllib.request, "urlopen", return_value=io.BytesIO(b"wrong")) as fetch:
+            with self.assertRaisesRegex(ValueError, "checksum"):
+                prepare.download(peer, Path(directory))
+            self.assertEqual(fetch.call_count, 1)
+            self.assertEqual(list(Path(directory).iterdir()), [])
 
 
 class DiagnosticsTest(unittest.TestCase):

@@ -6,7 +6,8 @@
   },
   "artemis": {
     "version": "2.41.0",
-    "url": "https://archive.apache.org/dist/activemq/activemq-artemis/2.41.0/apache-artemis-2.41.0-bin.tar.gz",
-    "sha512": "f48fcf1a6530adbdedad5aa1e22cba22e90bc1ddbaf9f9a52879e32069a3251e4b9248d38d592c4df3c7350805379d9236835f505e55ed8fb30fc18574ab65e4"
+    "url": "https://repo.maven.apache.org/maven2/org/apache/activemq/apache-artemis/2.41.0/apache-artemis-2.41.0-bin.tar.gz",
+    "sha512": "f48fcf1a6530adbdedad5aa1e22cba22e90bc1ddbaf9f9a52879e32069a3251e4b9248d38d592c4df3c7350805379d9236835f505e55ed8fb30fc18574ab65e4",
+    "fallback_url": "https://archive.apache.org/dist/activemq/activemq-artemis/2.41.0/apache-artemis-2.41.0-bin.tar.gz"
   }
 }

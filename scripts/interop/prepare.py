@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import subprocess
 import tarfile
+import urllib.error
 import urllib.request
 import venv
 
@@ -19,26 +20,44 @@ def checked(command, **options):
 def download(peer, directory):
     path = directory / peer["url"].rsplit("/", 1)[1]
     algorithm = "sha512" if "sha512" in peer else "sha256"
-    if not path.exists():
-        temporary = path.with_suffix(".download")
+    if path.exists():
+        verify(path, algorithm, peer[algorithm])
+        return path
+
+    urls = [peer["url"]]
+    if "fallback_url" in peer:
+        urls.append(peer["fallback_url"])
+    temporary = path.with_suffix(".download")
+    for index, url in enumerate(urls):
         try:
-            with urllib.request.urlopen(peer["url"], timeout=60) as response, temporary.open("wb") as output:
+            try:
+                response = urllib.request.urlopen(url, timeout=60)
+            except (urllib.error.URLError, TimeoutError, ConnectionError):
+                if index + 1 == len(urls):
+                    raise
+                print(f"Peer connection failed for {path.name}, trying pinned fallback", flush=True)
+                continue
+            with response, temporary.open("wb") as output:
                 copied = 0
                 while chunk := response.read(1_048_576):
                     copied += len(chunk)
                     if copied > 268_435_456:
                         raise ValueError("peer archive exceeds download limit")
                     output.write(chunk)
+            verify(temporary, algorithm, peer[algorithm])
             temporary.rename(path)
+            return path
         finally:
             temporary.unlink(missing_ok=True)
+
+
+def verify(path, algorithm, expected):
     digest = hashlib.new(algorithm)
     with path.open("rb") as source:
         while chunk := source.read(1_048_576):
             digest.update(chunk)
-    if digest.hexdigest() != peer[algorithm]:
+    if digest.hexdigest() != expected:
         raise ValueError(f"peer checksum mismatch: {path}")
-    return path
 
 
 def extract(archive, directory):
