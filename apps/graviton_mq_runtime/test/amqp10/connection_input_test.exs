@@ -56,7 +56,7 @@ defmodule GravitonMQ.Runtime.AMQP10.ConnectionInputTest do
     :ok = :gen_tcp.send(peer, heartbeat() <> wire(peer_begin(), 7))
     assert_receive {:amqp10_endpoint_event, ^connection, {:event, {:session_opened, _}}}, 1_000
 
-    monitor = Process.monitor(connection)
+    monitor = monitor!(connection)
     :gen_tcp.close(peer)
 
     assert_receive {:amqp10_endpoint_event, ^connection, {:event, {:disconnected, :closed}}},
@@ -78,7 +78,7 @@ defmodule GravitonMQ.Runtime.AMQP10.ConnectionInputTest do
     assert %{messages: 0, bytes: 0} = Connection.capacity(connection, 10, {"x", :sender})
     assert data(connection).endpoint.phase == :active
 
-    monitor = Process.monitor(connection)
+    monitor = monitor!(connection)
     send(connection, {:tcp_error, socket, :econnreset})
 
     assert_receive {:amqp10_endpoint_event, ^connection, {:event, {:disconnected, :econnreset}}},
@@ -107,7 +107,7 @@ defmodule GravitonMQ.Runtime.AMQP10.ConnectionInputTest do
     assert {:ok, [active: :once]} = SSL.getopts(data(connection).socket, [:active])
     assert idle_messages(connection, 200) == []
 
-    monitor = Process.monitor(connection)
+    monitor = monitor!(connection)
     :ssl.close(peer)
     assert_receive {:amqp10_endpoint_event, ^connection, {:event, {:disconnected, _}}}, 1_000
     assert_receive {:DOWN, ^monitor, :process, ^connection, :normal}, 1_000
@@ -293,6 +293,8 @@ defmodule GravitonMQ.Runtime.AMQP10.ConnectionInputTest do
     end
   end
 
+  # The socket can deliver a close before a monitor signal from this test.
+  # Synchronize on the connection before triggering shutdown.
   defp monitor!(pid) do
     monitor = Process.monitor(pid)
     _ = :sys.get_state(pid)
