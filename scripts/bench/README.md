@@ -185,6 +185,29 @@ is recorded as `publish_timeout_ms`. It does not change the measurement
 window, the Target recovery timeout or the separate queue drain check.
 A timeout or a disconnect still fails the run.
 
+### Diagnosing a failed fairness run
+
+The first failure remains in `reason`. A run that fails before cleanup
+also records `failure.category`. For an unsuccessful durable publication
+the category identifies `released`, `rejected`, `modified`, `unknown`
+or `publication_error`. When the operation is still tracked, `elapsed_us`
+measures the time since submission, including time waiting for credit.
+Other failures are classified as `worker` or `benchmark`.
+
+After broker startup the driver requests `failure.metrics` and then
+`failure.status` before stopping the workers. Each request gets its own
+1.5-second reply budget. Separate response prefixes prevent a late
+ordinary status reply from replacing a diagnostic. Inspect `queue_fences`,
+`queue_requests` and the queue state alongside the WAL and queue timings.
+On 0.12.0, `queue_deadline_us` counts classified request deadlines.
+`publication_recalled_us` counts publications withdrawn at their own
+deadline, and `publication_abandoned_us` counts those withdrawn on a
+queue fence. These are aggregate distributions across all Links.
+The snapshots can differ in time. A blocked operation may still be
+absent from the timing histograms. A missing probe reports an error or
+`probe: not_ready` and leaves the original failure and exit code intact.
+Successful runs send no diagnostic requests.
+
 ## Reading the results
 
 - [Accounting v2](../../docs/TELEMETRY.md#benchmark-accounting) applies.

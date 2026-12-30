@@ -252,6 +252,9 @@ defmodule GravitonMQ.AMQP10SASLTest do
           broker = plain_broker!(auth_options: [mode: mode, secret: secret])
           socket = connect!(broker)
           assert %Outcome{} = negotiate!(socket, plain_init("graviton-user", password))
+          # Each callback notifies this same test process. Consume its notice
+          # here so it cannot satisfy the later mid-authentication check.
+          assert_receive {:authenticating, _task, %{mechanism: :plain}}, 1_000
           assert {:error, :closed} = :gen_tcp.recv(socket, 0, 1_000)
           assert {:ok, status} = GravitonMQ.amqp10_status(broker)
           refute inspect(status) =~ password
@@ -277,7 +280,12 @@ defmodule GravitonMQ.AMQP10SASLTest do
         assert {:ok, @sasl} = :gen_tcp.recv(socket, 8, 1_000)
         assert %Mechanisms{} = read_sasl!(socket)
         :ok = :gen_tcp.send(socket, sasl_frame(plain_init("graviton-user", password)))
-        assert_receive {:authenticating, _task, _credentials}, 1_000
+        assert_receive {:authenticating, _task, %{mechanism: :plain}}, 1_000
+        # The Connection reports activity to the Manager independently of
+        # the callback's notice. Inspect the live state after both arrive.
+        eventually!(fn ->
+          match?({:ok, %{authenticating: 1}}, GravitonMQ.amqp10_status(broker))
+        end)
 
         [{_, connection, _, _}] =
           DynamicSupervisor.which_children(child(amqp_supervisor(broker), :connections))

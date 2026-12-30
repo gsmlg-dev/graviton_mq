@@ -464,6 +464,9 @@ defmodule GravitonMQBench.FairnessTest do
           pump: 12,
           pump_status: 8,
           queue_status: 64,
+          queue_deadline: 1,
+          publication_recalled: 1,
+          publication_abandoned: 1,
           publisher_grant: 8,
           publisher_retry: 1,
           publisher_wait: 1,
@@ -484,7 +487,9 @@ defmodule GravitonMQBench.FairnessTest do
     assert result.pending_publications.p99 == 14
     assert result.publication_group_size.p99 == 12
 
-    for op <- ~w(settle retire group_commit checkpoint resume activate),
+    assert result["queue_deadline_us"].p99 == 56
+
+    for op <- ~w(settle retire group_commit checkpoint resume activate recalled abandoned),
         do: assert(result["publication_#{op}_us"].p99 == 56)
 
     assert result.mixed_group_size.p99 == 6

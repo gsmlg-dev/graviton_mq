@@ -50,6 +50,11 @@ defmodule GravitonMQBench.Run do
   @connect_all_ms 120_000
   @consume_idle_ms 60_000
   @drain_ms 60_000
+  @diagnostic_ms 1_500
+
+  defmodule PublicationFailure do
+    defexception [:message, :category, :elapsed_us]
+  end
 
   def main(arguments) do
     config = options(arguments)
@@ -197,16 +202,65 @@ defmodule GravitonMQBench.Run do
         error -> {Process.get(:bench_broker), {:error, Exception.message(error)}}
       end
 
+    result =
+      case outcome do
+        {:ok, measured} ->
+          Map.merge(base(config, scenario, n, "passed", nil), measured)
+
+        {:error, error} ->
+          {reason, details} =
+            case error do
+              {reason, %{} = details} -> {reason, details}
+              reason -> {reason, %{category: :benchmark}}
+            end
+
+          failed = base(config, scenario, n, "failed", reason)
+
+          if Map.has_key?(scenario, :fairness),
+            do: Map.put(failed, :failure, diagnose(broker, details)),
+            else: failed
+      end
+
     stop_workers()
     stopped = stop_broker(broker)
     File.rm_rf!(directory)
     flush_mailbox()
 
-    case {outcome, stopped} do
-      {{:ok, measured}, :ok} -> Map.merge(base(config, scenario, n, "passed", nil), measured)
-      {{:ok, _measured}, {:error, reason}} -> base(config, scenario, n, "failed", reason)
-      {{:error, reason}, _} -> base(config, scenario, n, "failed", reason)
+    case {result.status, stopped} do
+      {"passed", {:error, reason}} -> base(config, scenario, n, "failed", reason)
+      _ -> result
     end
+  end
+
+  defp diagnose(%{amqp_port: port} = broker, details) when port > 0 do
+    metrics = diagnostic(broker.port, "DIAG_METRICS")
+    status = diagnostic(broker.port, "DIAG_STATUS")
+    Map.merge(details, %{metrics: metrics, status: status})
+  end
+
+  defp diagnose(_broker, details), do: Map.put(details, :probe, :not_ready)
+
+  # Only one request per diagnostic kind and broker VM. Ordinary STATUS
+  # replies (including late ones) and later worker failures stay in the mailbox.
+  defp diagnostic(port, command) do
+    prefix = command <> " "
+    size = byte_size(prefix)
+
+    if Port.command(port, command <> "\n", [:nosuspend]) do
+      receive do
+        {^port, {:data, {:eol, <<^prefix::binary-size(size), body::binary>>}}} ->
+          :json.decode(body)
+
+        {^port, {:exit_status, _}} ->
+          %{error: :closed}
+      after
+        @diagnostic_ms -> %{error: :timeout}
+      end
+    else
+      %{error: :busy}
+    end
+  catch
+    _, _ -> %{error: :unavailable}
   end
 
   defp base(config, scenario, n, status, reason) do
@@ -479,9 +533,18 @@ defmodule GravitonMQBench.Run do
           fun.()
         rescue
           error ->
-            send(parent, {:failed, self(), role, Exception.format(:error, error, __STACKTRACE__)})
+            details =
+              case error do
+                %PublicationFailure{} -> Map.take(error, [:category, :elapsed_us])
+                _ -> %{category: :worker}
+              end
+
+            reason = Exception.format(:error, error, __STACKTRACE__)
+            send(parent, {:failed, {"#{inspect(role)} failed: #{reason}", details}})
         catch
-          kind, reason -> send(parent, {:failed, self(), role, inspect({kind, reason})})
+          kind, reason ->
+            message = "#{inspect(role)} failed: #{inspect({kind, reason})}"
+            send(parent, {:failed, {message, %{category: :worker}}})
         end
       end)
 
@@ -498,8 +561,8 @@ defmodule GravitonMQBench.Run do
       {:ready, pid} ->
         await_ready_workers(broker, List.delete(pending, pid), deadline)
 
-      {:failed, _pid, role, reason} ->
-        {:error, "#{inspect(role)} failed: #{reason}"}
+      {:failed, failure} ->
+        {:error, failure}
 
       {:DOWN, _, :process, _, reason} when reason != :normal ->
         {:error, "worker exited: #{inspect(reason)}"}
@@ -525,8 +588,8 @@ defmodule GravitonMQBench.Run do
         {:published, pid, result} ->
           collect_published(broker, Map.put(pending, pid, result), deadline)
 
-        {:failed, _pid, role, reason} ->
-          {:error, "#{inspect(role)} failed: #{reason}"}
+        {:failed, failure} ->
+          {:error, failure}
 
         {:DOWN, _, :process, _, reason} when reason != :normal ->
           {:error, "worker exited: #{inspect(reason)}"}
@@ -550,8 +613,8 @@ defmodule GravitonMQBench.Run do
       {:consumed, ^subscriber, consumed} ->
         {:ok, consumed}
 
-      {:failed, _pid, role, reason} ->
-        {:error, "#{inspect(role)} failed: #{reason}"}
+      {:failed, failure} ->
+        {:error, failure}
 
       {:DOWN, _, :process, _, reason} when reason != :normal ->
         {:error, "worker exited: #{inspect(reason)}"}
@@ -610,8 +673,8 @@ defmodule GravitonMQBench.Run do
 
   defp await_status(port, deadline) do
     receive do
-      {:failed, _pid, role, reason} ->
-        {:error, "#{inspect(role)} failed: #{reason}"}
+      {:failed, failure} ->
+        {:error, failure}
 
       {:DOWN, _, :process, _, reason} when reason != :normal ->
         {:error, "worker exited: #{inspect(reason)}"}
@@ -820,8 +883,22 @@ defmodule GravitonMQBench.Run do
             state = %{state | timing: timing}
             publish_pending(Fairness.accepted(state, sent, finished), client, opts, pending)
 
-          {:graviton_mq, ^client, {:operation, _, result}} ->
-            raise("publication failed: #{inspect(result)}")
+          {:graviton_mq, ^client, {:operation, ref, result}} ->
+            category =
+              case result do
+                {:ok, %Outcome.Released{}} -> :released
+                {:ok, %Outcome.Rejected{}} -> :rejected
+                {:ok, %Outcome.Modified{}} -> :modified
+                {:unknown, _} -> :unknown
+                _ -> :publication_error
+              end
+
+            started = Map.get(pending, ref)
+
+            raise PublicationFailure,
+              message: "publication failed: #{inspect(result)}",
+              category: category,
+              elapsed_us: started && now_us() - started
 
           {:graviton_mq, ^client, {:disconnected, reason}} ->
             raise("publisher disconnected: #{inspect(reason)}")

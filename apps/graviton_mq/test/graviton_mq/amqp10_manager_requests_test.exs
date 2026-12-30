@@ -79,8 +79,18 @@ defmodule GravitonMQ.AMQP10.ManagerRequestsTest do
     eventually!(fn -> Queue.status(real).messages == 1 end)
   end
 
+  def record_fence(_event, measurements, %{operation: stage}, {manager, test})
+      when self() == manager and stage in [:publication_abandoned, :publication_recalled],
+      do: send(test, {stage, measurements})
+
+  def record_fence(_, _, _, _), do: :ok
+
   test "B4/D10: a fence Releases an enqueue it abandons before it detaches the publisher" do
     %{manager: manager, stand_in: stand_in, port: port} = stand_in!()
+    id = make_ref()
+    event = [:graviton_mq, :amqp10, :stage]
+    :ok = :telemetry.attach(id, event, &__MODULE__.record_fence/4, {manager, self()})
+    on_exit(fn -> :telemetry.detach(id) end)
     real = StandInQueue.queue(stand_in)
     publish!(port, "orders", "held-settle")
     {consumer, _link, delivery} = consume!(port, "orders")
@@ -104,6 +114,8 @@ defmodule GravitonMQ.AMQP10.ManagerRequestsTest do
       end
 
     assert {:operation, {:ok, %Outcome.Released{}}} = first
+    assert_receive {:publication_abandoned, %{count: 1}}
+    refute_received {:publication_recalled, _}
     assert_receive {:graviton_mq, ^publisher, {:session, 0, {:detached, ^sender, _}}}, 2_000
     assert %{queue_fences: 1, queues: %{"orders" => :unavailable}} = Broker.status(manager)
     :ok = StandInQueue.release(stand_in)

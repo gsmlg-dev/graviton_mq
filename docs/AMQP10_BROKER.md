@@ -394,9 +394,13 @@ At admission the queue checks that the lease owner is still alive. This
 rejects a stale settlement even if it arrived before the owner's DOWN
 notification. Writes admitted before the owner died can still commit.
 Status reports `:unavailable` until probe and restoration complete.
-Fencing also abandons the queue's pending requests. Abandoned `enqueue` entries are settled first: a
-definitively not-executed publication receives its `Released` disposition
-**before** the publisher Link's Detach. Late replies from a fenced queue are
+Fencing also abandons the queue's pending requests. The Manager issues
+`Released` for unexecuted `enqueue` and durable `publish` requests
+**before** initiating the publisher Link's Detach. The same outcome can
+follow a request's own deadline without a fence. The
+[stage events](TELEMETRY.md#durable-queue-and-storage-timing)
+distinguish the two paths. A disconnected sender may miss the disposition.
+Late replies from a fenced queue are
 ignored. A late `register` reply for a route that is gone issues a
 `disconnect`, so no lease is orphaned. If the Manager dies, a request the
 queue has not taken never executes, and the killed anchor returns every

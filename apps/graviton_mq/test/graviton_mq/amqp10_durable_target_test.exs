@@ -7,6 +7,63 @@ defmodule GravitonMQ.AMQP10.DurableTargetTest do
   alias GravitonMQ.AMQP10Client, as: Client
   alias GravitonMQ.AMQP10.{Outcome, Value}
   alias GravitonMQ.AMQP10.Codec.Message
+  alias GravitonMQ.Runtime.AMQP10.{Broker, Queue}
+
+  def record_deadline(_event, measurements, %{operation: stage}, {manager, test})
+      when self() == manager and
+             stage in [:queue_deadline, :publication_recalled, :publication_abandoned],
+      do: send(test, {stage, measurements})
+
+  def record_deadline(_, _, _, _), do: :ok
+
+  test "an unexecuted durable publication is Released at its deadline without a receipt", %{
+    tmp_dir: dir
+  } do
+    {broker, port} = start_broker(dir, 2)
+    sender = client(dir, port)
+    assert {:ok, 1} = op(sender, Client.open_session(sender, 1))
+    link = sender_link(sender, "stalled")
+    wait_for(fn -> capacity(sender, link) == 1 end)
+
+    supervisor =
+      broker
+      |> child(GravitonMQ.Runtime.Supervisor)
+      |> child(GravitonMQ.Runtime.AMQP10.Supervisor)
+
+    queue = child(supervisor, {Queue, "orders"})
+    manager = child(supervisor, Broker)
+    id = make_ref()
+    event = [:graviton_mq, :amqp10, :stage]
+    :ok = :telemetry.attach(id, event, &__MODULE__.record_deadline/4, {manager, self()})
+    on_exit(fn -> :telemetry.detach(id) end)
+    assert {:ok, raw} = Message.encode_sections([{:data, Value.binary("recalled")}])
+    :sys.suspend(queue)
+
+    try do
+      assert {:ok, ref} =
+               Client.send_message(sender, 1, link, raw, delivery_tag: Value.binary(<<1>>))
+
+      assert_receive {:graviton_mq, ^sender, {:operation, ^ref, {:ok, %Outcome.Released{}}}},
+                     7_000
+
+      assert_receive {:queue_deadline, %{count: 1}}
+      assert_receive {:publication_recalled, %{count: 1, duration: duration}}
+      assert System.convert_time_unit(duration, :native, :millisecond) >= 4_999
+      refute_received {:publication_abandoned, _}
+    after
+      :sys.resume(queue)
+    end
+
+    await_publications(broker, "orders", 0, 1)
+    assert {:ok, %{queue_fences: 0}} = GravitonMQ.amqp10_status(broker)
+    publish_one(sender, link, raw, 2)
+    await_publications(broker, "orders", 1, 1)
+  end
+
+  defp child(supervisor, id) do
+    {^id, pid, _, _} = List.keyfind(Supervisor.which_children(supervisor), id, 0)
+    pid
+  end
 
   test "a client killed during enqueue recovers its outcome explicitly on a new broker", %{
     tmp_dir: dir

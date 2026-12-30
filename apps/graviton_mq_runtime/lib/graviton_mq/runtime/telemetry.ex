@@ -85,6 +85,9 @@ defmodule GravitonMQ.Runtime.Telemetry do
              :publication_activate,
              :pump,
              :queue_status,
+             :queue_deadline,
+             :publication_recalled,
+             :publication_abandoned,
              :pump_status,
              :publisher_probe
            ] do

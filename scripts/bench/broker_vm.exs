@@ -150,6 +150,35 @@ Stream.repeatedly(fn -> IO.gets("") end)
     IO.puts("STATUS " <> IO.iodata_to_binary(:json.encode(status.())))
     {:cont, state}
 
+  "DIAG_METRICS\n", state when observations != nil ->
+    metrics = GravitonMQBench.Observation.snapshot(observations)
+    IO.puts("DIAG_METRICS " <> IO.iodata_to_binary(:json.encode(metrics)))
+    {:cont, state}
+
+  "DIAG_STATUS\n", state when observations != nil ->
+    counters =
+      case GravitonMQ.amqp10_status(instance) do
+        {:ok, status} ->
+          counts = Map.take(status, [:connections, :links, :queue_requests, :queue_fences])
+
+          queue =
+            case Map.fetch!(status.queues, address) do
+              %{} = q ->
+                Map.take(q, [:storage, :messages, :ready, :inflight, :pending_publications])
+
+              other ->
+                %{state: other}
+            end
+
+          Map.merge(counts, %{queues: map_size(status.queues), queue: queue})
+
+        {:error, reason} ->
+          %{error: reason}
+      end
+
+    IO.puts("DIAG_STATUS " <> IO.iodata_to_binary(:json.encode(counters)))
+    {:cont, state}
+
   line, state when is_binary(line) ->
     {:cont, state}
 

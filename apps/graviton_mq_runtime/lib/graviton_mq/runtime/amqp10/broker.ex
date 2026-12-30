@@ -551,11 +551,23 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
         state
 
       {entry, requests} ->
+        outcome = Queue.classify(table, entry.token)
+        Telemetry.stage(:queue_deadline, entry.started)
+        record_recall(entry, outcome, :publication_recalled)
+
         %{state | requests: requests}
-        |> answered(entry, Queue.classify(table, entry.token))
+        |> answered(entry, outcome)
         |> expire_requests(queue, table, now)
     end
   end
+
+  # Only a request atomically taken back before execution is safe to
+  # classify as unexecuted. Never infer this from a timer or fence alone.
+  defp record_recall(%{kind: kind, started: started}, :not_executed, stage)
+       when kind in [:enqueue, :publish],
+       do: Telemetry.stage(stage, started)
+
+  defp record_recall(_, _, _), do: :ok
 
   defp event(connection, {:event, {:connected, container}}, state) do
     record = Map.fetch!(state.connections, connection)
@@ -2593,7 +2605,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
 
         state =
           Enum.reduce(abandoned, state, fn entry, state ->
-            abandoned(state, entry, Queue.classify(table, entry.token))
+            outcome = Queue.classify(table, entry.token)
+            record_recall(entry, outcome, :publication_abandoned)
+            abandoned(state, entry, outcome)
           end)
 
         state =

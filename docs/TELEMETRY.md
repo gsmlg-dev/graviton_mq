@@ -132,6 +132,9 @@ groups and credit grants.
 | --- | --- |
 | `:pump` | One direct scheduling slice, including ticket collection and submission on the last slice. Count is direct route visits and can be zero |
 | `:queue_status` | Shared internal status submission through receipt and ordering. Count is candidate tickets before stale checks |
+| `:queue_deadline` | Queue request to classification of an expired request by the Manager. A stale timer emits nothing. Includes already known and uncertain results |
+| `:publication_recalled` | Enqueue or durable publication to retrieval of its unexecuted request at its own deadline |
+| `:publication_abandoned` | Enqueue or durable publication to retrieval of its unexecuted request during queue fencing. The request need not have reached its own deadline |
 | `:pump_status` | One slice dispatching a shared reply. Count is tickets inspected, including stale entries |
 | `:publisher_wait` | First soft deferral to normal decision to issue publisher demand |
 | `:publisher_probe` | First soft deferral to timed probe decision under pressure |
