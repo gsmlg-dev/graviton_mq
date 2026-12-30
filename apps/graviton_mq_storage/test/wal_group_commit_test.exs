@@ -3,10 +3,11 @@ defmodule GravitonMQ.Storage.WALGroupCommitTest do
   @moduletag :tmp_dir
   @moduletag :capture_log
 
-  alias GravitonMQ.Core.CommitRef
+  alias GravitonMQ.Core.{CommitRef, NodeId}
+  alias GravitonMQ.Queue.{Event, EventId}
   alias GravitonMQ.Storage.WAL
 
-  setup %{tmp_dir: path} do
+  setup %{tmp_dir: path} = context do
     Process.flag(:trap_exit, true)
     parent = self()
     control = :ets.new(:group_control, [:public])
@@ -33,7 +34,7 @@ defmodule GravitonMQ.Storage.WALGroupCommitTest do
     opts = [
       path: path,
       stream_id: "group",
-      mode: :opaque,
+      mode: Map.get(context, :mode, :opaque),
       fault_injector: fault,
       on_event: fn event, measurements, metadata ->
         send(parent, {event, measurements, metadata})
@@ -91,6 +92,43 @@ defmodule GravitonMQ.Storage.WALGroupCommitTest do
              end)
 
     :ok = WAL.close(reopened)
+  end
+
+  @tag mode: :events
+  test "shared stats have one confirmed usage and duration, never an uncertain one",
+       %{wal: wal, control: control} do
+    event = %Event{
+      id: EventId.new("id"),
+      node_id: NodeId.new("group"),
+      sequence: 1,
+      type: "queued",
+      data: %{}
+    }
+
+    sent = System.monotonic_time()
+    first = {:commit, :events, [event], sent, :stats}
+    middle = {:commit, :events, [%{event | sequence: 2}], sent}
+    last = {:commit, :events, [%{event | sequence: 3}], sent, :stats}
+    :ets.insert(control, {:directory_sync, :hold})
+    [one, two, three] = burst(wal, [first, middle, last])
+    assert_receive {:barrier, ^wal}, 2_000
+    for id <- [one, two, three], do: assert(:timeout = :gen_server.wait_response(id, 0))
+    send(wal, :release)
+
+    assert {:reply, {:ok, %CommitRef{position: 1}, stats}} = reply(one)
+    assert {:reply, {:ok, %CommitRef{position: 2}}} = reply(two)
+    assert {:reply, {:ok, %CommitRef{position: 3}, ^stats}} = reply(three)
+    assert_receive {:sync, %{requests: 3, duration: elapsed}, %{status: :ok}}
+    assert stats.sync_us == System.convert_time_unit(elapsed, :native, :microsecond)
+    assert WAL.usage(wal) == {:ok, Map.delete(stats, :sync_us)}
+
+    :ets.insert(control, {:directory_sync, {:unknown, :lost}})
+
+    for id <- burst(wal, [first, middle, last]) do
+      assert {:reply, {:error, {:unknown_outcome, :directory_sync, :lost}}} = reply(id)
+    end
+
+    assert {:error, {:poisoned, _}} = WAL.commit_with_stats(wal, [event])
   end
 
   test "a public commit reports mailbox wait and all three sync barriers", %{wal: wal} do

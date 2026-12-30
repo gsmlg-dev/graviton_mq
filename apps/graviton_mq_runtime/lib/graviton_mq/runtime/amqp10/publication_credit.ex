@@ -167,21 +167,31 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCredit do
   def priority(%{credit_order: order}) when is_integer(order), do: {0, order}
   def priority(_), do: {1, 0}
 
-  # An uncontended Link can fill the whole window. Competing Links share
-  # the low-water mark in bounded rounds. Count even temporarily busy Links
-  # so a fast sender cannot reclaim their entire share on every pump.
-  def window(_state, _route, _status, 1), do: 1
+  # Once a lone Link is feeding active consumers, replenish in smaller
+  # rounds to avoid filling the entire pressure window in a single burst.
+  # Leave small grants alone. Competing Links share the low-water mark in
+  # bounded rounds. Count even temporarily busy Links so a fast sender
+  # cannot reclaim their entire share on every pump.
+  def window(_state, _route, _status, 1, _now), do: 1
 
-  def window(state, route, status, ceiling) do
+  def window(state, route, status, ceiling, now) do
     links = Map.fetch!(state.publishing_links, route.queue)
     reserved = Map.get(state.publications, route.queue, 0)
     consumers = status.consumers
 
     quantum =
       cond do
-        links == 1 -> ceiling
-        consumers == 0 -> max(1, div(ceiling, links))
-        true -> max(1, div(@ready_per_consumer * consumers, links))
+        links == 1 and consumers > 0 and now < Map.get(state.retire_progress, route.queue, now) ->
+          max(4, @ready_per_consumer * consumers - status.ready)
+
+        links == 1 ->
+          ceiling
+
+        consumers == 0 ->
+          max(1, div(ceiling, links))
+
+        true ->
+          max(1, div(@ready_per_consumer * consumers, links))
       end
 
     room =

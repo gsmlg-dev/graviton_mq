@@ -31,7 +31,9 @@ the disk model and relevant filesystem options with the run. Inspect
 `soak/samples.jsonl`, `soak/summary.json` and `peers/evidence.json` for
 progress and results. Keep `soak/stores` and raw logs local.
 The stop and reopen are orderly. Power interruption, remote peer persistence
-and performance under saturation need separate tests.
+and performance under saturation need separate tests. Use the
+[receipt ledger](receipt_ledger.md) for a separate pre-drain fault trial.
+It requires independent publisher and recovery evidence.
 
 ## Interpreting failures
 

@@ -325,8 +325,10 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
         )
       )
 
-    assert {:ok, %{durable: %CommitRef{position: 1025}}} =
-             Persistence.commit(%{owner: owner, durable: :none}, events)
+    assert {:ok, %{durable: %CommitRef{position: 1025}} = saved} =
+             Persistence.commit(%{owner: owner, durable: :none, stats: %{bytes: 0}}, events)
+
+    refute Map.has_key?(saved, :stats)
 
     assert {:ok, 1025} = WAL.fold(owner, :origin, 0, fn _, _, count -> {:cont, count + 1} end)
   end
@@ -957,6 +959,188 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     {queue, exchange, control, config}
   end
 
+  def collect_adaptive(
+        _,
+        %{duration: duration, count: count},
+        %{operation: :adaptive_group},
+        observer
+      ),
+      do: send(observer, {:adaptive_group, self(), count, duration})
+
+  def collect_adaptive(_, _, _, _), do: :ok
+
+  test "slow syncs adapt only under load, cap each group and keep FIFO barriers", context do
+    id = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        id,
+        [:graviton_mq, :amqp10, :stage],
+        &__MODULE__.collect_adaptive/4,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(id) end)
+
+    delay = fn
+      :wal_sync, _ -> Process.sleep(6)
+      _, _ -> :ok
+    end
+
+    config =
+      config(context)
+      |> put_in([:queue_options, :max_messages], 32)
+      |> put_in([:queue_options, :max_bytes], 65_536)
+
+    queue = open!(put_in(config.persistence.fault_injector, delay))
+    assert {:ok, _} = Queue.register(queue, "first", self())
+    for n <- 1..3, do: assert({:ok, _} = enqueue(queue, <<n>>, true))
+    refute_received {:adaptive_group, ^queue, _, _}
+
+    assert {:ok, _} = Queue.register(queue, "second", self())
+    exchange = :ets.new(:exchange, [:public])
+    # Preload the whole burst to avoid any assumption about timer resolution.
+    commands = Enum.map(4..21, &command(<<&1>>)) ++ [:status, command(<<22>>)]
+    {batch, [status, last]} = burst(queue, exchange, commands) |> Enum.split(18)
+
+    receipts =
+      for item <- batch do
+        assert {:known, {:ok, {:accepted_durable, ref}}} = response(exchange, item)
+        ref
+      end
+
+    assert Enum.map(Enum.chunk_by(receipts, & &1), &length/1) == [16, 2]
+    boundary = List.last(receipts)
+    assert {:known, %{ready: 21, durable_through: ^boundary}} = response(exchange, status)
+    assert {:known, {:ok, {:accepted_durable, final}}} = response(exchange, last)
+    assert final.position == boundary.position + 1
+
+    for size <- [16, 2, 1] do
+      assert_receive {:adaptive_group, ^queue, ^size, duration} when duration >= 0
+    end
+
+    # No later caller is needed for the timer to commit a single event.
+    assert {:ok, _} = enqueue(queue, <<23>>, true)
+    assert_receive {:adaptive_group, ^queue, 1, _}
+    :ok = GenServer.stop(queue)
+    restored = open!(config)
+    assert %{ready: 23, consumers: 0} = Queue.status(restored)
+    assert {:ok, lease} = Queue.register(restored, "reader", self())
+    assert {:ok, entries} = Queue.claim(restored, "reader", lease, 23, 65_536)
+
+    assert Enum.map(entries, fn {_, msg, _} -> msg.encoded_content end) ==
+             for(n <- 1..23, do: <<n>>)
+  end
+
+  test "an uncertain adaptive commit freezes writes and releases no successful observer",
+       context do
+    armed = :atomics.new(1, [])
+
+    fault = fn
+      :wal_sync, _ -> Process.sleep(6)
+      :directory_sync, _ -> if :atomics.get(armed, 1) == 1, do: {:unknown, :lost}, else: :ok
+      _, _ -> :ok
+    end
+
+    config = config(context)
+    queue = open!(put_in(config.persistence.fault_injector, fault))
+    for reader <- ["one", "two"], do: assert({:ok, _} = Queue.register(queue, reader, self()))
+    assert {:ok, _} = enqueue(queue, "a", true)
+    assert {:ok, {:accepted_durable, ref}} = enqueue(queue, "b", true)
+    :atomics.put(armed, 1, 1)
+    exchange = :ets.new(:exchange, [:public])
+
+    [c, health, d, status] =
+      burst(queue, exchange, [command("c"), :health, command("d"), :observe])
+
+    assert {:known, {:error, :unknown_outcome}} = response(exchange, c)
+    assert {:known, {:error, :unknown_outcome}} = response(exchange, d)
+    assert {:known, %{storage: :failed}} = response(exchange, health)
+
+    assert {:known, %{storage: :failed, ready: 2, durable_through: ^ref}} =
+             response(exchange, status)
+
+    assert {:error, :persistence_failed} = enqueue(queue, "e", true)
+    :ok = GenServer.stop(queue)
+    assert %{ready: 4, storage: :ready} = Queue.status(open!(config))
+  end
+
+  test "operational reads wait for the whole batch and tolerate an abandoned observer", context do
+    {queue, exchange, control, _config} = pause_directory_sync(context)
+    abandoned = :ets.new(:abandoned, [:public])
+
+    :ok = :sys.suspend(queue)
+
+    [a, health, status, {late, _}, b] =
+      try do
+        [
+          Queue.send_request(queue, exchange, command("a")),
+          Queue.send_request(queue, exchange, :health),
+          Queue.send_request(queue, exchange, :observe),
+          Queue.send_request(queue, abandoned, :observe),
+          Queue.send_request(queue, exchange, command("b"))
+        ]
+      after
+        :ok = :sys.resume(queue)
+      end
+
+    assert_receive {:barrier, wal}, 5_000
+
+    try do
+      for {request, token} <- [a, b, health, status] do
+        assert :timeout = :gen_server.wait_response(request, 0)
+        assert [] == :ets.lookup(exchange, token)
+      end
+
+      assert :timeout = :gen_server.receive_response(late, 0)
+      :ets.delete(abandoned)
+    after
+      :ets.delete(control, :armed)
+      send(wal, :release)
+    end
+
+    assert {:known, {:ok, {:accepted_durable, ref}}} = response(exchange, a)
+    assert {:known, {:ok, {:accepted_durable, ^ref}}} = response(exchange, b)
+    assert {:known, %{ready: 2, durable_through: ^ref}} = response(exchange, status)
+    assert response(exchange, health) == {:known, %{storage: :ready}}
+    assert Queue.request(queue, :health) == %{storage: :ready}
+  end
+
+  test "an observing status still waits for expiry after the shared barrier", context do
+    {queue, exchange, control, _config} = pause_directory_sync(context)
+    expired = put_elem(command("expired"), 3, %Message.Index{expires_at: 0})
+    [enqueue, status] = burst(queue, exchange, [expired, :observe])
+    assert_receive {:barrier, wal}, 5_000
+    send(wal, :release)
+    assert_receive {:barrier, ^wal}, 5_000
+
+    first =
+      try do
+        assert :timeout = :gen_server.wait_response(elem(status, 0), 0)
+        assert {:known, {:ok, {:accepted_durable, first}}} = response(exchange, enqueue)
+        first
+      after
+        :ets.delete(control, :armed)
+        send(wal, :release)
+      end
+
+    assert {:known, %{messages: 0, durable_through: last}} = response(exchange, status)
+    assert last.position == first.position + 1
+  end
+
+  test "exhausting the observer budget forces a barrier and releases every caller", context do
+    queue = open!(config(context))
+    exchange = :ets.new(:exchange, [:set, :public])
+    commands = [command("a")] ++ List.duplicate(:health, 16) ++ [:observe, command("b")]
+    [a | rest] = burst(queue, exchange, commands)
+    {health, [status, b]} = Enum.split(rest, 16)
+    assert {:known, {:ok, {:accepted_durable, first}}} = response(exchange, a)
+    assert {:known, %{ready: 1, durable_through: ^first}} = response(exchange, status)
+    assert {:known, {:ok, {:accepted_durable, last}}} = response(exchange, b)
+    assert last.position == first.position + 1
+    for request <- health, do: assert(response(exchange, request) == {:known, %{storage: :ready}})
+  end
+
   test "consecutive enqueues share a barrier before any receipt, watch or following read",
        context do
     {queue, exchange, control, config} = pause_directory_sync(context)
@@ -1051,10 +1235,16 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     exchange = :ets.new(:exchange, [:set, :public])
     :ets.insert(control, {:fail, true})
 
-    for item <- burst(queue, exchange, [command("a"), command("b")]) do
+    [a, health, status, b] =
+      burst(queue, exchange, [command("a"), :health, :observe, command("b")])
+
+    for item <- [a, b] do
       assert {:known, {:error, :unknown_outcome}} = response(exchange, item)
     end
 
+    assert {:known, %{ready: 1, storage: :failed}} = response(exchange, status)
+    assert response(exchange, health) == {:known, %{storage: :failed}}
+    assert Queue.request(queue, :health) == %{storage: :failed}
     assert %{ready: 1, storage: :failed} = Queue.status(queue)
     :ok = GenServer.stop(queue)
     restored = open!(config)

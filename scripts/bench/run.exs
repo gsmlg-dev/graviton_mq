@@ -97,6 +97,7 @@ defmodule GravitonMQBench.Run do
           durable_target: :boolean,
           publish_window: :integer,
           publish_timeout: :integer,
+          sync_delay_ms: :integer,
           consumers: :integer,
           slow_ms: :integer,
           credit: :integer,
@@ -117,6 +118,7 @@ defmodule GravitonMQBench.Run do
       :durable_target,
       :publish_window,
       :publish_timeout,
+      :sync_delay_ms,
       :consumers,
       :slow_ms,
       :credit,
@@ -213,6 +215,7 @@ defmodule GravitonMQBench.Run do
         :durable_target,
         :publish_window,
         :publish_timeout_ms,
+        :sync_delay_ms,
         :credit
       ])
 
@@ -238,9 +241,14 @@ defmodule GravitonMQBench.Run do
 
     flags =
       case scenario do
-        %{fairness: %{durable_target: true, publish_window: n}} -> ["fairness", to_string(n)]
-        %{fairness: _} -> ["fairness"]
-        _ -> []
+        %{fairness: %{durable_target: true, publish_window: n, sync_delay_ms: delay}} ->
+          ["fairness", to_string(n), to_string(delay)]
+
+        %{fairness: _} ->
+          ["fairness"]
+
+        _ ->
+          []
       end
 
     port =

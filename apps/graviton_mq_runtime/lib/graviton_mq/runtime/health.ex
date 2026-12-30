@@ -2,7 +2,7 @@ defmodule GravitonMQ.Runtime.Health do
   @moduledoc false
   alias GravitonMQ.Runtime.{AMQP10, MQTT}
 
-  # Each status call can block on a supervisor, owner, queue or listener.
+  # Each probe can block on a supervisor, owner, queue or listener.
   # Keep the caller's budget independent of the individual OTP timeouts.
   def check(instance, timeout) when is_integer(timeout) and timeout in 1..60_000 do
     started = System.monotonic_time()
@@ -40,7 +40,7 @@ defmodule GravitonMQ.Runtime.Health do
   end
 
   defp probe(protocol, instance) do
-    case protocol.status(instance) do
+    case protocol.health(instance) do
       {:ok, %{storage: :ready}} -> :ready
       {:ok, %{storage: :failed}} -> :storage_error
       {:ok, %{queues: queues}} -> queues |> Map.values() |> queue_health()

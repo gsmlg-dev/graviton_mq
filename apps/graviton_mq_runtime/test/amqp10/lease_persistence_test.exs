@@ -139,6 +139,35 @@ defmodule GravitonMQ.Runtime.AMQP10.LeasePersistenceTest do
     end
   end
 
+  test "post-sync usage stays exact across appends, new generations and reopen", %{config: config} do
+    config = %{config | max_log_bytes: 8192}
+    {p, initial} = open(config)
+
+    {p, machine, bases} =
+      Enum.reduce(1..24, {p, initial, MapSet.new()}, fn n, {p, machine, bases} ->
+        churn = [{:register_consumer, :op, "transient", n}, {:disconnect, :op, "transient", n}]
+        {next, events} = apply_all(machine, if(n == 1, do: [enqueue(n) | churn], else: churn))
+        assert {:ok, p} = Persistence.commit(p, events, machine, next)
+        assert {:ok, usage} = WAL.usage(p.owner)
+        assert Persistence.group_budget(p, next) == usage.limit - usage.bytes
+
+        if Map.has_key?(p, :stats) do
+          assert Map.delete(p.stats, :sync_us) == usage
+          assert p.stats.sync_us >= 0
+        end
+
+        {p, next, MapSet.put(bases, usage.base_bytes)}
+      end)
+
+    assert MapSet.size(bases) > 1
+    Persistence.close(p)
+    {p, restored} = open(config)
+    assert restored.messages == machine.messages
+    assert {:ok, usage} = WAL.usage(p.owner)
+    assert Persistence.group_budget(p, restored) == usage.limit - usage.bytes
+    Persistence.close(p)
+  end
+
   test "an active lease reserves an additional startup record alongside every release",
        %{config: config} do
     id = consumer(1)

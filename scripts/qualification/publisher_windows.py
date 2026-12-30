@@ -1,18 +1,19 @@
-"""Run the same durable AMQP benchmark in three precompiled checkouts."""
+"""Compare two compiled releases on one volume, with and without WAL sync delay."""
 
 import argparse
 import json
 import subprocess
-from itertools import product
 from pathlib import Path
 from statistics import median
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSIONS = ("0.9.0", "0.10.0", "0.11.0")
-PUBLISHERS = (64, 8, 1)
+VERSIONS = ("0.11.0", "0.12.0")
+PUBLISHERS = (64, 1)
 WINDOWS = (16, 1, 4)
+CELL = ("n", "publish_window", "sync_delay_ms", "seconds")
 LATENCIES = ("accept_latency_us", "e2e_latency_us")
 TRANSFER = ("pre_transfer_us", "post_transfer_us")
+SYNC = ("wal_sync_us", "wal_file_sync_us", "checkpoint_sync_us", "directory_sync_us")
 
 
 def require(condition, message):
@@ -20,23 +21,73 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def schedule(counts):
-    # Each version runs first, second and last once per cell.
+def matrix(counts, sync_delay_ms, window=None):
+    require(0 <= sync_delay_ms <= 1000, "sync delay must be in 0..1000 ms")
+    delays = (0, sync_delay_ms) if sync_delay_ms else (0,)
+    windows = (window,) if window else WINDOWS
+    return [(n, k, delay) for delay in delays for n in counts for k in windows
+            if window or (n, k) != (1, 1)]
+
+
+def schedule(cells):
+    # Alternate the leading version across adjacent pairs and across rounds.
     for repeat in range(3):
-        for index, (n, k) in enumerate(product(counts, WINDOWS)):
-            offset = (index + repeat) % 3
-            for version in VERSIONS[offset:] + VERSIONS[:offset]:
-                yield n, k, version, repeat + 1
+        for index, (n, k, delay) in enumerate(cells):
+            versions = VERSIONS if (index + repeat) % 2 == 0 else VERSIONS[::-1]
+            for version in versions:
+                yield n, k, delay, version, repeat + 1
 
 
-def sample(document, n, k, version, repeat, seconds):
+def storage_metrics(broker, total, version, delay):
+    syncs = broker["sync_requests"]["count"]
+    require(syncs > 0 and all(broker[key]["count"] == syncs for key in SYNC),
+            "incomplete WAL sync stages")
+    result = {key: broker[key]["p99"] for key in SYNC}
+    result.update(syncs=syncs, syncs_per_publish=round(syncs / total, 6))
+
+    injected = broker.get("injected_sync_us")
+    if delay:
+        # Allow one timer tick. Every injected sleep is timed inside wal_file_sync.
+        require(injected and injected["count"] == syncs and
+                max(1, (delay - 1) * 1000) <= injected["p50"] <= injected["p99"]
+                <= result["wal_file_sync_us"],
+                "missing or incomplete injected sync delays")
+        result.update(injected_sync_count=injected["count"],
+                      injected_sync_p50_us=injected["p50"], injected_sync_us=injected["p99"])
+    else:
+        require(injected is None, "unexpected sync delay on native storage")
+
+    appends = broker["append_records"]
+    records = appends["total"]
+    require(appends["count"] == broker["wal_append_us"]["count"] > 0 and
+            records >= appends["count"], "incomplete WAL appends")
+    result.update(appends=appends["count"], append_records=records,
+                  wal_append_us=broker["wal_append_us"]["p99"],
+                  records_per_append=round(records / appends["count"], 6))
+    # 0.11.0 does not report calls. Leave unobserved values absent.
+    if version == VERSIONS[-1]:
+        writes = broker["append_write_calls"]
+        require(writes["count"] == appends["count"] and
+                appends["count"] <= writes["total"] <= records,
+                "invalid WAL write counts")
+        require(not delay or writes["total"] == records,
+                "expected per-record writes with fault injection")
+        if not delay and records > appends["count"]:
+            require(writes["total"] < records, "no coalesced writes for small WAL batches")
+        result.update(write_calls=writes["total"],
+                      writes_per_record=round(writes["total"] / records, 6))
+    return result
+
+
+def sample(document, n, k, delay, version, repeat, seconds):
     env = document["environment"]
     require(document["profile"] == "fairness" and document["accounting_version"] == 2,
             "unexpected benchmark profile or accounting")
     require(env["measure_ms"] == seconds * 1000 and env["warmup_ms"] == 1000,
             "wrong measurement window")
     row, = document["results"]
-    expected = dict(runtime_version=version, n=n, publish_window=k, credit=1, payload_bytes=256,
+    expected = dict(runtime_version=version, n=n, publish_window=k, sync_delay_ms=delay,
+                    credit=1, payload_bytes=256,
                     durable_target=True, publish_timeout_ms=180000, status="passed", duplicates=0)
     for key, value in expected.items():
         require(row[key] == value, f"expected {key}={value}, got {row[key]}")
@@ -44,6 +95,7 @@ def sample(document, n, k, version, repeat, seconds):
     senders = row["publishers"]
     receivers = sorted(row["receivers"], key=lambda r: r["index"])
     require(sorted(s["index"] for s in senders) == list(range(n)), "wrong publishers")
+    require([r["index"] for r in receivers] == list(range(4)), "wrong receivers")
     require([r["slow_ms"] for r in receivers] == [200, 0, 0, 0], "wrong receiver delays")
     require(all(r["in_window"] > 0 for r in receivers), "idle receiver")
     total = row["published"]
@@ -64,33 +116,31 @@ def sample(document, n, k, version, repeat, seconds):
     require(starts > 0 and completed > 0, "no measured starts or completions")
     idle = counts.count(0)
     require(idle == row["idle_publishers"], "incorrect idle count")
-    require(version != VERSIONS[-1] or idle == 0, f"{idle} idle publishers in v{version}")
+    require(idle == 0, f"{idle} idle publishers in v{version}")
     jain = completed ** 2 / (n * sum(x ** 2 for x in counts))
     require(abs(jain - row["publisher_jain"]) <= 0.00000051, "incorrect publisher Jain index")
     require(abs(completed / seconds - row["throughput"]) <= 0.050001, "incorrect throughput")
 
     result = {key: row[key] for key in (
-        "runtime_version", "n", "publish_window", "published", "throughput", "consume_rate",
-        "publisher_min_rate", "publisher_jain", "idle_publishers", "fast_jain",
+        "runtime_version", "n", "publish_window", "sync_delay_ms", "published", "throughput",
+        "consume_rate", "publisher_min_rate", "publisher_jain", "idle_publishers", "fast_jain",
         "publisher_max_gap_us", "drain_us", "mean_inflight"
     )}
     result.update(repeat=repeat, seconds=seconds, starts=starts, completions=completed)
     result.update(row["drain"])
-    fields = LATENCIES
-    if version != VERSIONS[0]:
-        fields += TRANSFER
-        result["median_grant"] = broker["publisher_grant_size"]["p50"]
-    for field in fields:
+    result.update(storage_metrics(broker, total, version, delay))
+    result["median_grant"] = broker["publisher_grant_size"]["p50"]
+    for field in LATENCIES + TRANSFER:
         require(row[field]["count"] == starts, f"incomplete {field}")
         result[field] = row[field]["p99"]
     for field in ("publisher_grant_us", "publication_retire_us", "queue_us", "wal_wait_us",
-                  "wal_sync_us", "mixed_group_commit_us"):
+                  "mixed_group_commit_us"):
         if field in broker:
             result[field] = broker[field]["p99"]
-    for field in ("group_size", "mixed_group_size", "publication_group_size"):
+    for field in ("group_size", "mixed_group_size", "publication_group_size", "adaptive_group_size"):
         if field in broker:
             result[field] = broker[field]["p50"]
-    for op in ("pump", "pump_status", "queue_status"):
+    for op in ("pump", "pump_status", "queue_status", "adaptive_group"):
         field = op + "_us"
         if field in broker:
             result[field] = broker[field]["p99"]
@@ -99,13 +149,12 @@ def sample(document, n, k, version, repeat, seconds):
         result["median_waiters"] = broker["queue_status_waiters"]["p50"]
     result["max_pending"] = broker["pending_publications"]["max"]
     result["max_ready"] = broker["ready_count"]["max"]
-    result["syncs"] = broker["sync_requests"]["count"]
     return result
 
 
 def aggregate(rows):
     require(sorted(r["repeat"] for r in rows) == [1, 2, 3], "incomplete repeats")
-    identity = ("runtime_version", "n", "publish_window", "seconds")
+    identity = ("runtime_version",) + CELL
     require(all(len({r[key] for r in rows}) == 1 for key in identity), "mixed benchmark cells")
     result = {key: rows[0][key] for key in identity}
     for key in rows[0]:
@@ -117,22 +166,21 @@ def aggregate(rows):
 
 
 def comparison(medians):
-    old, previous, current = medians
-    result = {key: current[key] for key in ("n", "publish_window", "seconds")}
-    for base in (old, previous):
-        # Equal durations allow exact comparison before rounding rates to 0.1/s.
-        ratios = {"throughput": round(current["completions"] / base["completions"], 6)}
-        for field in LATENCIES + ("drain_us",) + TRANSFER:
-            if field in base:
-                ratios[field] = round(current[field] / base[field], 6) if base[field] else None
-        result["vs_" + base["runtime_version"]] = ratios
-    if current["n"] == 64:
-        # Observations only. The structural checks in sample() are release gates.
-        result["targets"] = {
-            "jain_ge_0_99": current["min_publisher_jain"] >= 0.99,
-            "throughput_ge_95pct_v09": 100 * current["completions"] >= 95 * old["completions"],
-            "p99s_below_v010": all(current[f] < previous[f] for f in LATENCIES),
-        }
+    previous, current = medians
+    require(tuple(r["runtime_version"] for r in medians) == VERSIONS and
+            all(current[key] == previous[key] for key in CELL), "mismatched comparisons")
+    result = {key: current[key] for key in CELL}
+    # Equal durations allow exact comparison before rounding rates to 0.1/s.
+    ratios = {"throughput": round(current["completions"] / previous["completions"], 6)}
+    for key in LATENCIES + TRANSFER + ("drain_us", "syncs_per_publish", "records_per_append"):
+        ratios[key] = round(current[key] / previous[key], 6) if previous[key] else None
+    result["vs_" + previous["runtime_version"]] = ratios
+    # Observations only. The structural checks in sample() are release gates.
+    result["targets"] = {
+        "jain_ge_0_99": current["min_publisher_jain"] >= 0.99,
+        "throughput_ge_95pct_v011": 100 * current["completions"] >= 95 * previous["completions"],
+        "p99s_below_v011": all(current[f] < previous[f] for f in LATENCIES),
+    }
     return result
 
 
@@ -143,36 +191,40 @@ def emit(kind, record):
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("data", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("v09", type=Path)
-    parser.add_argument("v010", type=Path)
+    parser.add_argument("v011", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("seconds", type=int, nargs="?", default=120)
-    parser.add_argument("publishers", type=int, nargs="?", choices=PUBLISHERS)
+    parser.add_argument("publishers", type=int, nargs="?", choices=[1, 8, 64])
+    parser.add_argument("--window", type=int, choices=WINDOWS)
+    parser.add_argument("--sync-delay-ms", type=int, default=5)
     args = parser.parse_args()
     require(args.out.is_absolute(), "provide a fresh absolute results directory")
     require(1 <= args.seconds <= 86400, "duration must be in 1..86400 seconds")
-    trees = dict(zip(VERSIONS, (args.v09, args.v010, ROOT)))
+    trees = dict(zip(VERSIONS, (args.v011, ROOT)))
     for version, tree in trees.items():
         require((tree / "VERSION").read_text().strip() == version, f"expected v{version} at {tree}")
-    args.out.mkdir()
     counts = [args.publishers] if args.publishers else PUBLISHERS
+    cells = matrix(counts, args.sync_delay_ms, args.window)
+    args.out.mkdir()
     samples, medians, comparisons = [], [], []
-    for n, k, version, repeat in schedule(counts):
-        directory = args.out / f"v{version}-p{n}-w{k}-r{repeat}"
+    for n, k, delay, version, repeat in schedule(cells):
+        directory = args.out / f"v{version}-p{n}-w{k}-d{delay}-r{repeat}"
         print("Measuring", directory.name, flush=True)
         subprocess.run([
             "mix", "run", "--no-compile", "--no-start", ROOT / "scripts/bench/run.exs",
             "--profile", "fairness", "--durable-target", "--publishers", str(n),
             "--publish-window", str(k), "--publish-timeout", "180", "--duration", str(args.seconds),
             "--consumers", "4", "--credit", "1", "--slow-ms", "200",
+            "--sync-delay-ms", str(delay),
             "--data-dir", args.data.resolve(), "--out", directory,
         ], cwd=trees[version], check=True)
         document = json.loads((directory / "results.json").read_text())
-        samples.append(sample(document, n, k, version, repeat, args.seconds))
+        samples.append(sample(document, n, k, delay, version, repeat, args.seconds))
         emit("RESULT", samples[-1])
 
-    for n, k in product(counts, WINDOWS):
-        cell = [s for s in samples if s["n"] == n and s["publish_window"] == k]
+    for n, k, delay in cells:
+        cell = [s for s in samples if (s["n"], s["publish_window"], s["sync_delay_ms"]) ==
+                (n, k, delay)]
         groups = [aggregate([s for s in cell if s["runtime_version"] == v]) for v in VERSIONS]
         for group in groups:
             emit("MEDIAN", group)

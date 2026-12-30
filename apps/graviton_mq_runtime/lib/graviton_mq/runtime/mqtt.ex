@@ -33,11 +33,26 @@ defmodule GravitonMQ.Runtime.MQTT do
   end
 
   def status(instance) do
+    with {:ok, status} <- snapshot(instance, :observe) do
+      # Slow diagnostic handlers must not block MQTT admission or ACKs.
+      :telemetry.execute(
+        [:graviton_mq, :mqtt, :status],
+        Map.take(status, [:connections, :sessions, :retained, :pending_deliveries, :prepared]),
+        %{}
+      )
+
+      {:ok, status}
+    end
+  end
+
+  def health(instance), do: snapshot(instance, :health)
+
+  defp snapshot(instance, request) do
     with {:ok, mqtt} <- mqtt(instance),
          {:ok, broker} <- child(mqtt, Broker),
          {:ok, listeners} <- listeners(mqtt) do
       try do
-        status = GenServer.call(broker, :status)
+        status = GenServer.call(broker, request)
 
         listeners =
           Enum.flat_map(listeners, fn

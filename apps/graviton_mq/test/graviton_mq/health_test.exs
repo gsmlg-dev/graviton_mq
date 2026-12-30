@@ -95,6 +95,53 @@ defmodule GravitonMQ.HealthTest do
     refute_received {_, _}
   end
 
+  @tag :tmp_dir
+  test "a failed queue takes precedence over another queue missing its deadline", %{tmp_dir: dir} do
+    control = :ets.new(:fault, [:public])
+
+    inject = fn
+      :directory_sync, _ -> if :ets.member(control, :armed), do: {:unknown, :eio}, else: :ok
+      _, _ -> :ok
+    end
+
+    amqp =
+      Keyword.merge(@amqp,
+        queues: ["slow", "failed"],
+        persistence: [
+          directory: Path.join(dir, "broker"),
+          stream_id: "health",
+          fault_injector: inject
+        ]
+      )
+
+    instance = broker(mqtt: @mqtt, amqp10: amqp)
+    assert %{status: :ready} = GravitonMQ.health(instance)
+    supervisor = instance |> child(Runtime.Supervisor) |> child(Runtime.AMQP10.Supervisor)
+    slow = child(supervisor, {Runtime.AMQP10.Queue, "slow"})
+    failed = child(supervisor, {Runtime.AMQP10.Queue, "failed"})
+    :ets.insert(control, {:armed, true})
+
+    format = %GravitonMQ.Core.Message.Format{family: "amqp-1.0", identifier: 0}
+    index = %GravitonMQ.Core.Message.Index{}
+
+    assert {:error, :unknown_outcome} =
+             Runtime.AMQP10.Queue.enqueue(failed, "x", format, index, true)
+
+    :sys.suspend(slow)
+
+    try do
+      assert %{status: :degraded, mqtt: :ready, amqp10: :storage_error} =
+               GravitonMQ.health(instance, 2_000)
+    after
+      :sys.resume(slow)
+    end
+
+    assert %{status: :degraded, amqp10: :storage_error} = GravitonMQ.health(instance)
+
+    assert {:ok, %{queues: %{"failed" => %{storage: :failed}, "slow" => %{storage: :ready}}}} =
+             GravitonMQ.amqp10_status(instance)
+  end
+
   test "a stopped configured listener is unavailable" do
     listener = [transport: :tcp, ip: {127, 0, 0, 1}, port: 0]
 

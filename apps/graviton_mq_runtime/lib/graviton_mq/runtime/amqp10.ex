@@ -32,7 +32,10 @@ defmodule GravitonMQ.Runtime.AMQP10 do
     :exit, _ -> {:error, :unavailable}
   end
 
-  def status(instance) do
+  def status(instance), do: snapshot(instance, :status)
+  def health(instance), do: snapshot(instance, :health)
+
+  defp snapshot(instance, kind) do
     started = System.monotonic_time(:millisecond)
 
     with {:ok, runtime} <- child(instance, GravitonMQ.Runtime.Supervisor),
@@ -46,7 +49,7 @@ defmodule GravitonMQ.Runtime.AMQP10 do
             _ -> []
           end)
 
-        {:ok, Map.put(Broker.status(broker, started), :listeners, listeners)}
+        {:ok, Map.put(Broker.status(broker, started, kind), :listeners, listeners)}
       catch
         :exit, {:timeout, _} -> {:error, :timeout}
         :exit, _ -> {:error, :not_running}

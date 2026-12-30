@@ -122,8 +122,10 @@ both generation files. The configured log limit applies to each generation.
 In durable mode the broker groups up to 16 adjacent publication decisions
 in mailbox order. A separate group can hold up to 16 adjacent asynchronous
 subscriber PUBACK and PUBCOMP packets of at most 256 bytes each. PUBREC,
-calls, connection loss, timers and a change of group type flush the current
-group first. A marker at the mailbox tail bounds the wait. The group shares
+ordinary calls, connection loss, timers and a change of group type flush
+the current group first. Up to 16 public health and status queries can
+join the current group and read its post-commit state. See
+[operational query semantics](TELEMETRY.md). A marker at the mailbox tail bounds the wait. The group shares
 one durable snapshot. New sends wait until directory sync completes.
 See the [group commit contract](adr/0008-local-durability-profiles.md#amendment--2026-12-26-group-commit-and-snapshot-admission).
 A failed or uncertain compaction poisons storage like any other

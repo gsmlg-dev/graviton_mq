@@ -24,9 +24,9 @@ client IDs, topics, reason strings, payloads or raw exception details.
 | `[:amqp10, :queue]` | duration, messages, ready, inflight, bytes, pending_publications | status |
 | `[:mqtt, :auth]` and `[:amqp10, :auth]` | duration | kind, status |
 | `[:mqtt, :client]` and `[:amqp10, :client]` | count | event |
-| `[:wal, :append]`, `[:wal, :sync]`, `[:wal, :compact]` | duration, bytes, records, requests | mode, status |
+| `[:wal, :append]`, `[:wal, :sync]`, `[:wal, :compact]` | duration, bytes, records, requests, optional write_calls and sync timings | mode, status |
 
-`GravitonMQ.health(instance, timeout_ms)` probes both local status paths in
+`GravitonMQ.health(instance, timeout_ms)` probes both local protocols in
 parallel. The default shared budget is 1,000 ms. Callers may choose 1–60,000
 ms. An owner or listener failure can end the probe earlier. The emitted
 metadata is exactly the returned map. `status` is `:disabled` when neither
@@ -38,7 +38,20 @@ returns before the budget. Expiry stops only probe tasks. This samples
 local owners, configured listeners and AMQP queues. Remote reachability,
 client authentication and a future disk write require separate checks.
 The budget excludes the caller's synchronous health telemetry handlers.
-Probes can emit the status event for each enabled protocol.
+Starting with 0.12.0, health emits only the health event. It checks
+listeners, owner availability, queue fences and storage failures. It skips
+session and route aggregates and does not run an AMQP expiry sweep.
+An idle AMQP queue reads its private failure flag in mailbox order.
+A blocked owner can still time out. No previous reading substitutes for it.
+
+Request full status explicitly for counts. Both protocol status events run
+in the requesting process. A slow handler adds to the call latency without
+holding up the broker owner. Avoid recursive calls from handlers.
+Each MQTT owner or AMQP queue can retain up to 16 operational queries
+(health and status together) alongside one staged group. A further query
+forces a barrier. Results reflect committed state and may include writes
+admitted while the query was outstanding. An AMQP status also accounts
+for due expiry. Internal scheduling reads retain their FIFO boundary.
 
 Direct `status/1` and `amqp10_status/1` owner or listener calls return
 `{:error, :timeout}` on a call timeout, distinct from a missing instance
@@ -103,6 +116,12 @@ correlate with queue results. An append alone is insufficient to count
 successfully synchronized publications. A large AMQP recovery can append multiple chunks before
 one final sync. No event replaces an acknowledgement or a durable CommitRef.
 
+On a successful append, `write_calls` counts Erlang `:file.pwrite/3`
+submissions for frames in that request. The count excludes checkpoint
+and compaction writes. It cannot establish the number of kernel calls
+or device operations. Omission denotes an unobserved value. Compare the
+sum of calls with the sum of records over the same successful appends.
+
 ## Durable queue and storage timing
 
 The AMQP stage event measures elapsed time at the owner boundary. Its only
@@ -121,6 +140,7 @@ groups and credit grants.
 | `:publisher_retry` | Demand command through retryable capacity refusal, excluding the subsequent delay |
 | `:transfer` | Send command to its resolution, potentially including remote settlement |
 | `:claim`, `:enqueue`, `:settle` | Queue request to the Manager receiving an on-time reply, including queue wait and storage work |
+| `:adaptive_group` | First staged command to start of commit for each group selected by the slow-sync policy. Count is staged records. Includes groups cut short by another barrier or a full batch |
 | `:group_commit` | First staged enqueue to commit result before releasing replies, with the number of enqueues in the group |
 | `:claim_group_commit` | First staged single-credit claim to commit result, with claim count |
 | `:retire_group_commit` | First staged Retire settlement to commit result, with settlement count |
@@ -136,7 +156,9 @@ and WAL timings overlap. A stage sample alone does not prove success.
 Publisher wait and probe are mutually exclusive. A publisher that never
 deferred, or lost its Link before credit was selected, produces neither.
 Inspect the two with `deferred_publishers` to include waiting Links.
-Mixed groups emit only the mixed timing. The other group timings count
+The adaptive interval overlaps the corresponding group timing. It includes
+preparation and mailbox time even if a timer never fires. Mixed groups
+emit only the mixed timing among the commit operations. The other group timings count
 homogeneous groups. A serial claim or retirement that bypasses staging
 has no group sample.
 Grouped counts include attempted transitions. Check queue and WAL status

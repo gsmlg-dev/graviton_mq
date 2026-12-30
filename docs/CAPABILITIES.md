@@ -1,5 +1,14 @@
 # Capability and qualification matrix
 
+## [0.12.0 GitHub source release](releases/0.12.0.md)
+
+| Area | Available | Boundary |
+| --- | --- | --- |
+| [Storage](adr/0008-local-durability-profiles.md) | Contiguous WAL appends share bounded writes. Successful syncs supply exact log usage | Fault injection keeps per-record writes. Recovery can expose a valid prefix of an uncertain group |
+| [AMQP scheduling](AMQP10_BROKER.md#publisher-scheduling) | One short coalescing timer under sustained slow syncs and backlog. Smaller lone publisher grants during consumer progress | 16 events and 8 MiB per group. Default credit one. Granted credit remains valid |
+| [Health](TELEMETRY.md) | Fresh lightweight probes, shared post-commit observations, caller-side status handlers | A stuck owner still times out. Request full status explicitly for totals |
+| [Qualification](qualification/2026-12-30-phase12.md) | Native and delayed WAL comparisons, nine upgrade baselines, receipt reconciliation | Process loss and device power loss require separate evidence |
+
 ## [0.11.0 GitHub source release](releases/0.11.0.md)
 
 | Area | Available | Boundary |

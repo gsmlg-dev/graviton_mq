@@ -36,6 +36,52 @@ defmodule GravitonMQ.TelemetryTest do
     assert is_integer(duration) and duration >= 0 and map_size(measurements) == 1
   end
 
+  def hold_status(_event, _measurements, _metadata, observer) do
+    send(observer, {:observing, self()})
+
+    receive do
+      :release -> :ok
+    after
+      5_000 -> :ok
+    end
+  end
+
+  test "a slow status observer cannot stall the MQTT owner or either health probe" do
+    instance =
+      start_supervised!(
+        {GravitonMQ,
+         name: nil,
+         runtime_supervisor_name: nil,
+         mqtt: [auth: :anonymous],
+         amqp10: [auth: :anonymous, container_id: "health", queues: ["a"]]}
+      )
+
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:graviton_mq, :mqtt, :status],
+        &__MODULE__.hold_status/4,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+    task = Task.async(fn -> GravitonMQ.status(instance) end)
+    assert_receive {:observing, pid}, 2_000
+
+    try do
+      assert pid == task.pid
+      assert %{status: :ready, mqtt: :ready, amqp10: :ready} = GravitonMQ.health(instance)
+      refute_received {[:graviton_mq, :amqp10, :status], _, _}
+      refute_received {:observing, _}
+    after
+      send(pid, :release)
+    end
+
+    assert {:ok, %{storage: :ready}} = Task.await(task)
+  end
+
   test "AMQP status preserves partial coverage while omitting addresses and identities" do
     broker =
       start_supervised!(

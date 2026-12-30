@@ -17,6 +17,25 @@ defmodule GravitonMQBench.Observation do
     table
   end
 
+  # No hook on native runs. A positive delay blocks the WAL owner immediately
+  # before each real file sync. Checkpoint and directory sync remain unchanged.
+  def sync_delay_options(_table, 0), do: []
+
+  def sync_delay_options(table, delay) when delay in 1..1000 do
+    [
+      fault_injector: fn
+        :wal_sync, _ ->
+          start = System.monotonic_time()
+          Process.sleep(delay)
+          duration(table, :injected_sync, System.monotonic_time() - start)
+          :ok
+
+        _, _ ->
+          :ok
+      end
+    ]
+  end
+
   def observe([_, :amqp10, :stage], m, %{operation: op}, table)
       when op in [
              :claim,
@@ -25,6 +44,7 @@ defmodule GravitonMQBench.Observation do
              :transfer,
              :enqueue,
              :group_commit,
+             :adaptive_group,
              :claim_group_commit,
              :retire_group_commit,
              :mixed_group_commit,
@@ -46,6 +66,7 @@ defmodule GravitonMQBench.Observation do
 
     case op do
       :group_commit -> record(table, :group_size, m.count)
+      :adaptive_group -> record(table, :adaptive_group_size, m.count)
       :claim_group_commit -> record(table, :claim_group_size, m.count)
       :retire_group_commit -> record(table, :retire_group_size, m.count)
       :mixed_group_commit -> record(table, :mixed_group_size, m.count)
@@ -85,7 +106,10 @@ defmodule GravitonMQBench.Observation do
 
   def observe([_, :wal, :append], m, _, table) do
     duration(table, :wal_append, m.duration)
-    record(table, :append_records, m.records)
+    # Exact bins stay bounded by the 1,024-record append limit. Never
+    # estimate write or record totals by summing rounded histogram bounds.
+    record_bin(table, :append_records, m.records)
+    if Map.has_key?(m, :write_calls), do: record_bin(table, :append_write_calls, m.write_calls)
   end
 
   def observe(_, _, _, _), do: :ok
@@ -93,8 +117,10 @@ defmodule GravitonMQBench.Observation do
   defp duration(table, name, native),
     do: record(table, "#{name}_us", System.convert_time_unit(native, :native, :microsecond))
 
-  defp record(table, name, value) do
-    key = {name, Histogram.upper(value)}
+  defp record(table, name, value), do: record_bin(table, name, Histogram.upper(value))
+
+  defp record_bin(table, name, bin) do
+    key = {name, bin}
     :ets.update_counter(table, key, {2, 1}, {key, 0})
   end
 
@@ -103,6 +129,15 @@ defmodule GravitonMQBench.Observation do
   def snapshot(table) do
     :ets.tab2list(table)
     |> Enum.group_by(fn {{name, _}, _} -> name end, fn {{_, bin}, count} -> {bin, count} end)
-    |> Map.new(fn {name, bins} -> {name, Histogram.summary(Map.new(bins))} end)
+    |> Map.new(fn {name, bins} ->
+      summary = Histogram.summary(Map.new(bins))
+
+      if name in [:append_records, :append_write_calls] do
+        total = Enum.sum_by(bins, fn {value, count} -> value * count end)
+        {name, Map.put(summary, :total, total)}
+      else
+        {name, summary}
+      end
+    end)
   end
 end

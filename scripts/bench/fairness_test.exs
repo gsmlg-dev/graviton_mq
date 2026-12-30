@@ -118,6 +118,43 @@ defmodule GravitonMQBench.FairnessTest do
     end
   end
 
+  test "only a positive durable sync delay installs a hook and only WAL file sync waits" do
+    assert Fairness.options(durable_target: true).sync_delay_ms == 0
+    assert Observation.sync_delay_options(nil, 0) == []
+
+    for opts <- [
+          [sync_delay_ms: 1],
+          [durable_target: true, sync_delay_ms: -1],
+          [durable_target: true, sync_delay_ms: 1001]
+        ] do
+      assert_raise RuntimeError, ~r/--sync-delay-ms/, fn -> Fairness.options(opts) end
+    end
+
+    table = Observation.start()
+    on_exit(fn -> :telemetry.detach(Observation) end)
+    opts = Fairness.options(durable_target: true, sync_delay_ms: 2)
+    [fault_injector: inject] = Observation.sync_delay_options(table, opts.sync_delay_ms)
+
+    for op <- [:append_write, :checkpoint_sync, :checkpoint_write, :directory_sync],
+        do: assert(inject.(op, 0) == :ok)
+
+    assert Observation.snapshot(table) == %{}
+    assert inject.(:wal_sync, 0) == :ok
+    assert %{"injected_sync_us" => %{count: 1, p50: elapsed}} = Observation.snapshot(table)
+    assert elapsed > 0
+  end
+
+  test "append totals use exact records and write calls even above 127" do
+    table = Observation.start()
+    on_exit(fn -> :telemetry.detach(Observation) end)
+    event = [:graviton_mq, :wal, :append]
+    :telemetry.execute(event, %{duration: 0, records: 128, write_calls: 128}, %{status: :ok})
+    :telemetry.execute(event, %{duration: 0, records: 1024, write_calls: 1}, %{status: :ok})
+    metrics = Observation.snapshot(table)
+    assert %{total: 1152, count: 2, p50: 128} = metrics.append_records
+    assert %{total: 129, count: 2, max: 128} = metrics.append_write_calls
+  end
+
   test "receipt drain requires all attached publishers, zero receipts and two complete counts" do
     opts = Fairness.options(publishers: 1, durable_target: true, publish_window: 16)
 
@@ -417,6 +454,7 @@ defmodule GravitonMQBench.FairnessTest do
           claim_group_commit: 4,
           retire_group_commit: 3,
           mixed_group_commit: 6,
+          adaptive_group: 9,
           publication_settle: 1,
           publication_retire: 1,
           publication_group_commit: 12,
@@ -451,6 +489,8 @@ defmodule GravitonMQBench.FairnessTest do
 
     assert result.mixed_group_size.p99 == 6
     assert result["mixed_group_commit_us"].p99 == 56
+    assert result.adaptive_group_size.p99 == 9
+    assert result["adaptive_group_us"].p99 == 56
     assert result["publisher_wait_us"].p99 == 56
     assert result["publisher_probe_us"].p99 == 56
     assert result["publisher_retry_us"].p99 == 56

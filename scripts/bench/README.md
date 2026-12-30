@@ -29,6 +29,7 @@ the same idle volume.
 | `--durable-target` | off | flag | Request a durable Target with receiver-settle-mode second |
 | `--publish-window` | 1 | 1–16 | Pending client sends per Link. Values over one require `--durable-target` |
 | `--publish-timeout` | 60 | 1–3600 | Per-send deadline in seconds, including the wait for credit. Requires `--durable-target` |
+| `--sync-delay-ms` | 0 | 0–1000 | Sleep before each WAL file sync. Requires `--durable-target`. Zero leaves the storage path untouched |
 | `--consumers` | 4 | 1–16 | Competing receivers |
 | `--credit` | 1 | 1–64 | Slots per receiver, replenished in batches of min(16, credit) after local settlement completion |
 | `--slow-ms` | 0 | 0–1000 | Receiver 0 sleeps after each arrival before settling. A positive value requires at least two receivers |
@@ -96,56 +97,85 @@ two latency segments described below.
 
 ### Repeated scheduling comparison
 
-From the 0.11.0 checkout on Linux, compile each checkout separately in
+From the 0.12.0 checkout on Linux, compile each checkout separately in
 the same Mix environment. Put `TMPDIR` on the volume to measure, set
 `OUT` to a new absolute directory outside the checkouts, and run the
 [comparison](../qualification/publisher_windows.sh) on one idle host.
-The example assumes sibling worktrees for the two released tags.
+The example assumes a sibling checkout of 0.11.0.
 
 ```sh
-for tree in ../v0.9.0 ../v0.10.0 .; do
+export ERL_FLAGS="+S 4:4"
+for tree in ../v0.11.0 .; do
   (cd "$tree" && mix deps.get && mix compile --force --warnings-as-errors) || exit 1
 done
 python3 -B scripts/qualification/publisher_windows_test.py
-TMPDIR="$DATA" bash scripts/qualification/publisher_windows.sh ../v0.9.0 ../v0.10.0 "$OUT"
+TMPDIR="$DATA" bash scripts/qualification/publisher_windows.sh ../v0.11.0 "$OUT" 30
 ```
 
-The fourth argument sets measurement seconds (default 120). The optional
-fifth argument selects one publisher count. For example, append `40 64`
-for a shorter 64-publisher comparison. Keep all three versions in the
-same invocation. Each run uses the current driver, a fresh broker and
-data directory, four receivers with one credit each, one receiver delayed
-by 200 ms, one second of warmup and a 180-second send deadline.
+The third argument sets measurement seconds (default 120, CI uses 30).
+The optional fourth argument selects one publisher count (1, 8 or 64).
+Use `--window 1`, `--window 4` or `--window 16` for a single window.
+For example, append `64 --window 1` to the command above for 12 runs.
+Each run uses the current driver, a fresh broker and data directory,
+four receivers with one credit each, one receiver delayed by 200 ms,
+one second of warmup and a 180-second send deadline.
 
-The full matrix measures 1, 8 and 64 publishers at windows 1, 4 and 16,
-three times per version. Each round visits all cells with versions
-interleaved. Each version runs first, second and last once per cell.
-Budget 81 measurement windows plus VM startup, warmup and drain.
-Raw reports go to `$OUT/v<version>-p<count>-w<window>-r<repeat>/results.json`.
+The default matrix measures 64 publishers at windows 1, 4 and 16, and
+one publisher at windows 4 and 16. Each workload runs on the native
+storage path and then with an added 5 ms per WAL file sync. Set
+`--sync-delay-ms` on the comparison to substitute a different delay in
+milliseconds (1–1000) or zero for native runs only. The two versions
+run back to back in each cell. The leading version alternates between
+adjacent cells and between the three rounds. Budget 60 measurement
+windows plus VM startup, warmup and drain for the default matrix.
+
+Positive delays install the existing fault injector in both versions.
+The WAL owner sleeps at `:wal_sync`, then performs the real WAL sync,
+checkpoint write, checkpoint sync, rename and directory sync. The
+hook preserves per-record append calls in both versions, so use native
+runs to assess write coalescing. Compare versions **within each delay**
+to study how scheduling responds to synchronous storage waits. Sleeping
+in the owner cannot reproduce device queueing or prove power-loss safety.
+
+Raw reports go to
+`$OUT/v<version>-p<count>-w<window>-d<delay>-r<repeat>/results.json`.
 Only a completed matrix produces `$OUT/summary.json`. Each log record
 has a prefix followed by one JSON object.
 
 - `CREDIT_RESULT` (`samples`) reports one validated run. `starts` and
   `completions` count in-window events. Latency histograms report p99,
   group sizes and granted slots report p50, and queue depth fields
-  `max_ready` and `max_pending` report maxima. `syncs` counts sync events.
+  `max_ready` and `max_pending` report maxima. `syncs_per_publish` divides
+  the number of WAL sync events by all publications including warmup
+  and drain. `records_per_append` divides total appended records by
+  append operations. On 0.12.0, `writes_per_record` counts calls to
+  `:file.pwrite/3` for appends per record. Checkpoint and compaction
+  writes are excluded. The 0.11.0 broker lacks write call telemetry.
+  `injected_sync_count`, `injected_sync_p50_us` and `injected_sync_us`
+  give the number, median and p99 of elapsed sleeps on delayed runs.
+  Timer resolution and scheduling can affect those durations. The sleeps
+  are included in both `wal_file_sync_us` and `wal_sync_us`.
 - `CREDIT_MEDIAN` (`medians`) reports the median of three run values for
   each metric present in all three runs, plus the lowest sender Jain
   index and highest idle count. A median p99 summarizes three p99s.
-- `CREDIT_COMPARISON` (`comparisons`) divides the current median by each
-  baseline median. Higher throughput and lower latency or drain ratios
-  are better. Throughput ratios use completion counts over equal durations
+- `CREDIT_COMPARISON` (`comparisons`) divides the current median by the
+  corresponding 0.11.0 median. Higher throughput and lower latency or
+  drain ratios are better. Throughput ratios use completions over equal durations
   to avoid rate rounding. A zero denominator yields a null latency ratio.
-  Only 0.10.0 supplies the baseline for pre- and post-Transfer ratios.
 
 A failed send, missing outcome, duplicate, incomplete drain, missing
-receipt or timing sample, or idle receiver fails the comparison. Every
-version needs measured starts and completions. An idle publisher fails
-the current build. Baseline idle counts remain visible even if only one
-repeat shows starvation. For each 64-publisher window, `targets` reports
-whether all current Jain values reached 0.99, whether median throughput
-reached 95% of 0.9.0 and whether both median acceptance and end-to-end
-p99 improved over 0.10.0. These performance targets are observations
+receipt or timing sample, or idle receiver or publisher fails either
+version. Each run needs measured starts and completions. All sync stages
+must have the same sample count. A delayed run must record one injected
+sleep per sync. Its p50 must reach the configured delay within one
+millisecond and its p99 cannot exceed WAL file sync p99. Native runs
+must record no sleeps. With these small records a 0.12.0 run must show
+write coalescing if any multi-record appends occur on the native path
+and exactly one write per record with the fault injector.
+`targets` reports whether
+the minimum publisher Jain index reached 0.99, whether median throughput
+reached 95% of 0.11.0 and whether both median acceptance and end-to-end
+p99 improved over 0.11.0. These performance targets are observations
 sensitive to the host, storage and sample duration. They do not determine
 the exit status.
 
@@ -205,7 +235,9 @@ A timeout or a disconnect still fails the run.
 - Only this profile uses bounded histograms. All distribution statistics
   (including max) are **upper bounds** using nearest ranks. Bins are exact
   through 127 units, then 64 per doubling, with less than 1.563% rounding
-  overhead. Counts, rates, longest gaps and total drain time are direct.
+  overhead. Append record and write-call histograms use exact bins
+  through the 1,024-record limit. Counts, rates, longest gaps and total
+  drain time are direct.
   The original full, smoke and fanin profiles retain exact samples.
 - Fairness reports `drain_us` from window close to the first observed
   empty queue after publishers finish. The `drain` fields `last_accept_us`
@@ -222,7 +254,10 @@ A timeout or a disconnect still fails the run.
   `retire_group_size` measure single-kind consumer batches.
   `mixed_group_size` counts all records in a mixed FIFO batch, with a
   shared `mixed_group_commit_us` timing. Each staged batch belongs to
-  only one of these distributions. `publisher_wait_us` and
+  only one of these distributions. `adaptive_group_size` and
+  `adaptive_group_us` separately track the final number of events
+  and elapsed staging time before flush when adaptive waiting applies.
+  These samples overlap the group counts above. `publisher_wait_us` and
   `publisher_probe_us` measure completed waits for normal and probe
   decisions, respectively. `publisher_grant_us` tracks elapsed time from
   eligibility to successful grant and `publisher_grant_size` reports

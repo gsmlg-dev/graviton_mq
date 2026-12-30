@@ -42,20 +42,24 @@ mqtt =
 
 # Keep the one-slot setup usable with a compiled 0.8.0 broker. The default
 # 4 MiB session reservation can otherwise cap a 16-slot run at four messages.
-target_options =
+{target_options, wal_options} =
   case options do
-    ["fairness", slots] ->
+    ["fairness", slots, delay] ->
       n = String.to_integer(slots)
       true = n in 1..16
 
-      [
-        max_recoverable_links: 64,
-        endpoint_options: [session_options: [max_incoming_bytes: 16_777_216]]
-      ] ++
-        if(n == 1, do: [], else: [max_pending_publications_per_link: n])
+      target =
+        [
+          max_recoverable_links: 64,
+          endpoint_options: [session_options: [max_incoming_bytes: 16_777_216]]
+        ] ++
+          if(n == 1, do: [], else: [max_pending_publications_per_link: n])
+
+      {target,
+       GravitonMQBench.Observation.sync_delay_options(observations, String.to_integer(delay))}
 
     _ ->
-      []
+      {[], []}
   end
 
 amqp10 =
@@ -70,7 +74,10 @@ amqp10 =
   ] ++
     target_options ++
     if(storage == "durable",
-      do: [persistence: [directory: Path.join(directory, "amqp"), stream_id: "s5a-bench-amqp"]],
+      do: [
+        persistence:
+          [directory: Path.join(directory, "amqp"), stream_id: "s5a-bench-amqp"] ++ wal_options
+      ],
       else: []
     )
 

@@ -112,6 +112,7 @@ defmodule GravitonMQBench.Fairness do
     durable = Keyword.get(options, :durable_target, false)
     window = Keyword.get(options, :publish_window, 1)
     timeout = Keyword.get(options, :publish_timeout, 60)
+    sync_delay = Keyword.get(options, :sync_delay_ms, 0)
     consumers = Keyword.get(options, :consumers, 4)
     delay = Keyword.get(options, :slow_ms, 0)
     duration = Keyword.get(options, :duration, 15)
@@ -125,6 +126,11 @@ defmodule GravitonMQBench.Fairness do
     if Keyword.has_key?(options, :publish_timeout) and not durable,
       do: raise("--publish-timeout requires --durable-target")
 
+    unless sync_delay in 0..1000, do: raise("--sync-delay-ms must be in 0..1000")
+
+    if Keyword.has_key?(options, :sync_delay_ms) and not durable,
+      do: raise("--sync-delay-ms requires --durable-target")
+
     unless consumers in 1..16, do: raise("--consumers must be in 1..16")
     unless delay in 0..1000, do: raise("--slow-ms must be in 0..1000")
     unless duration in 1..86_400, do: raise("--duration must be in 1..86400 seconds")
@@ -137,6 +143,7 @@ defmodule GravitonMQBench.Fairness do
       durable_target: durable,
       publish_window: window,
       publish_timeout_ms: timeout * 1000,
+      sync_delay_ms: sync_delay,
       consumers: consumers,
       slow_ms: delay,
       credit: credit,

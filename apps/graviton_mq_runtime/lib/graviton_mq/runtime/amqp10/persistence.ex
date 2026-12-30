@@ -114,7 +114,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
     releases = cleanup_bound(machine)
 
     with true <- releases == 0 or persistence.max_record_bytes >= @release_bound,
-         {:ok, usage} <- WAL.usage(persistence.owner) do
+         {:ok, usage} <- usage(persistence) do
       usage.limit - usage.bytes - releases * @release_bound
     else
       _ -> 0
@@ -138,7 +138,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
   def commit(persistence, [], _durable, _next), do: {:ok, persistence}
 
   def commit(persistence, events, durable, next) do
-    with {:ok, usage} <- WAL.usage(persistence.owner),
+    with {:ok, usage} <- usage(persistence),
          :ok <- recoverable(persistence, usage, events, next),
          {:ok, persistence} <- maybe_compact(persistence, durable, usage) do
       case write(persistence, events) do
@@ -194,14 +194,25 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
     end
   end
 
+  # The queue is the only writer to its private WAL. A successful commit
+  # returns exact usage at its sync boundary, covering both admission and
+  # preflight of the next commit. Any other generation/append path drops it.
+  defp usage(%{stats: stats}), do: {:ok, stats}
+  defp usage(persistence), do: WAL.usage(persistence.owner)
+
   defp write(nil, _events), do: {:ok, nil}
   defp write(persistence, []), do: {:ok, persistence}
 
   defp write(persistence, events) when length(events) <= 1024 do
-    case WAL.commit(persistence.owner, events) do
-      {:ok, %CommitRef{} = durable} -> {:ok, %{persistence | durable: durable}}
-      {:error, :log_limit} -> {:error, :log_limit}
-      {:error, reason} -> {:error, failure(reason)}
+    case WAL.commit_with_stats(persistence.owner, events) do
+      {:ok, %CommitRef{} = durable, stats} ->
+        {:ok, Map.put(%{persistence | durable: durable}, :stats, stats)}
+
+      {:error, :log_limit} ->
+        {:error, :log_limit}
+
+      {:error, reason} ->
+        {:error, failure(reason)}
     end
   catch
     :exit, _ -> {:error, :unknown_outcome}
@@ -213,7 +224,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
         case WAL.sync(persistence.owner, ref) do
           {:ok, %CommitRef{stream_id: stream, position: position} = durable}
           when stream == ref.stream_id and position >= ref.position ->
-            {:ok, %{persistence | durable: durable}}
+            {:ok, Map.delete(%{persistence | durable: durable}, :stats)}
 
           _ ->
             {:error, :unknown_outcome}
@@ -230,7 +241,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
   defp full_log(result), do: result
 
   defp maybe_compact(persistence, durable) do
-    case WAL.usage(persistence.owner) do
+    case usage(persistence) do
       {:ok, usage} -> maybe_compact(persistence, durable, usage)
       {:error, reason} -> {:error, failure(reason)}
     end
@@ -258,8 +269,11 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
         {:ok, persistence}
       else
         case WAL.compact(persistence.owner, events) do
-          {:ok, %CommitRef{} = ref} -> {:ok, %{persistence | durable: ref}}
-          {:error, reason} -> {:error, failure(reason)}
+          {:ok, %CommitRef{} = ref} ->
+            {:ok, Map.delete(%{persistence | durable: ref}, :stats)}
+
+          {:error, reason} ->
+            {:error, failure(reason)}
         end
       end
     else

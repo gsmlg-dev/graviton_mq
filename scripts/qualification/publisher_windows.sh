@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Linux, three separately compiled checkouts. See scripts/bench/README.md.
+# Linux, two separately compiled checkouts. See scripts/bench/README.md.
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)

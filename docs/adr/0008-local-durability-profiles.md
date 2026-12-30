@@ -200,3 +200,30 @@ PUBREC, calls, timers and disconnects remain barriers. A failed or uncertain
 write fences the owner and closes affected connections before more sends.
 Reopening after a lost sync result may reveal a committed group. No
 successful dispatch is inferred from that uncertain result.
+
+## Amendment — 2026-12-30 — Storage latency and observation
+
+An AMQP queue is the sole writer to its WAL. The common commit reply now
+carries exact log use and sync time. Reuse this for group admission and
+recovery headroom checks. The WAL still checks capacity on every append.
+Reopen reads fresh usage. Generation replacement and a multi-batch release
+invalidate the sample until another measured commit. No durable format changes.
+
+Within each append, the WAL gathers up to 64 adjacent frames or 256 KiB
+of iodata per write. A larger frame is written alone. An installed fault
+callback keeps the old per-frame boundaries because it can inspect the
+preceding file contents. A short or failed write still poisons the owner.
+Shared writes confer no atomicity on records beyond the confirmed prefix.
+
+The WAL owner still posts its flush marker immediately. The AMQP queue
+above it may use [one bounded timer](../AMQP10_BROKER.md#local-durable-queues)
+when two recent barriers were expensive and multiple consumers can share
+backlogged work. This trades a small scheduling delay for fewer syncs
+without changing any byte cap, recovery reserve or successful reply boundary.
+
+The exception to the normal call barrier is an operational query.
+Public status and health callers can share a staged group's outcome,
+up to 16 queries per owner per batch. A further query forces a flush.
+The caller may observe a later commit during its request. Scheduling
+reads and protocol operations retain their original ordering. Storage
+failures remain visible even if a query arrived before the failed sync.

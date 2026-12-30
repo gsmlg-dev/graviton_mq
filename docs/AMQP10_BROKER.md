@@ -452,16 +452,28 @@ incarnation/identities and exact retirement/rejection/release/Modified decisions
 are retained. Append ordering alone never establishes successful acceptance.
 
 A queue batches adjacent enqueues, single-credit claims, Retire settlements
-and publication receipt removals already in its mailbox. A group can mix
-all four in FIFO order. The limit
-is 16 requests, an 8 MiB budget or available log headroom, whichever comes
+and publication receipt removals that arrive before the flush. A group can
+mix all four in FIFO order. The limit is 16 requests, an 8 MiB budget
+or available log headroom, whichever comes
 first. Claims also charge their retained reply and crash-release reservation.
-An idle consumer proceeds directly. A self-message bounds the wait without
-a timer. There is at most one flush wakeup per queue. Each group has a
-unique marker. If a barrier already committed the group, its old wakeup
-can arm the current group once without splitting it. A read, multi-claim,
-other settlement, disconnect,
-timer, monitor or due expiry flushes the group first. Large individual events
+Ordinarily an idle consumer proceeds directly and a group posts an
+immediate flush message. The queue adapts when all three conditions hold
+at group admission.
+
+- Two consecutive successful event commits each spent at least 4 ms
+  synchronizing the WAL, checkpoint and directory.
+- The committed queue contains at least two messages, including claims.
+- At least two consumer leases are registered, excluding publishing Targets.
+
+The queue then requests one 1 ms timer for the group. This is a scheduling
+target. Actual wait depends on the mailbox and scheduler. A fast commit or
+a commit without a timing sample resets the streak. A no-op preserves it.
+There is at most one flush wakeup per queue. Each group has a unique marker.
+A stale wakeup re-arms the current group immediately without splitting it
+or starting a second timer. Full batches, internal reads, watch ACKs,
+multi-claims, other settlements, disconnects, maintenance timers, monitors
+and due expiry still cross the barrier first. Public
+[operational queries](TELEMETRY.md) can share the next committed snapshot. Large individual events
 still use the configured record limit.
 
 Enqueues in the same group share the last durable CommitRef. A successful
@@ -505,6 +517,13 @@ Connection budgets even when it bypasses the queue's free-space check.
 
 For a queue with C consumers and P active publishing Links, a single
 durable Link can use its configured window subject to available space.
+When C is positive and a retirement occurred within the last 500 ms, a
+new normal grant for that lone publisher is additionally limited to
+`max(4, 2 * C - ready)`. This leaves small windows unchanged and reduces
+burst size while a backlog drains. All existing capacity limits still
+apply. A claim alone cannot enable this rule. Expiry of the progress
+interval restores the previous ceiling. Recovery of agreed outcomes
+and timed probes keep their own paths.
 When P exceeds one, a grant is capped at `max(1, floor(2 * C / P))`
 while consumers are present. With no consumers the Manager divides the
 remaining per-grant ceiling by P, with a minimum of one if capacity allows.

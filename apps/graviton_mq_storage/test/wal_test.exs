@@ -36,6 +36,81 @@ defmodule GravitonMQ.Storage.WALTest do
     assert :ok = WAL.close(wal)
   end
 
+  test "event commits report bounded writes, total sync time and usage at the durable boundary",
+       %{path: path} do
+    parent = self()
+    observer = fn event, data, meta -> send(parent, {event, data, meta}) end
+    opts = [path: path, stream_id: "queue/orders", on_event: observer]
+    assert {:ok, wal} = WAL.start_link(opts)
+    assert {:ok, before} = WAL.usage(wal)
+    assert {:error, :invalid_event} = WAL.commit_with_stats(wal, [event(1), :bad])
+    assert {:ok, ^before} = WAL.usage(wal)
+
+    assert {:ok, %CommitRef{position: 130} = last, stats} =
+             WAL.commit_with_stats(wal, Enum.map(1..130, &event/1))
+
+    assert_receive {:append, %{records: 130, write_calls: 3, bytes: bytes}, %{status: :ok}}
+    assert_receive {:sync, %{requests: 1, records: 130, duration: duration}, %{status: :ok}}
+    assert stats.sync_us == System.convert_time_unit(duration, :native, :microsecond)
+    assert stats.bytes == before.bytes + bytes
+    assert WAL.usage(wal) == {:ok, Map.delete(stats, :sync_us)}
+    assert {:ok, ^last} = WAL.durable_through(wal)
+
+    assert {:ok, _} = WAL.compact(wal, [event(130)])
+    assert {:ok, base} = WAL.usage(wal)
+
+    assert {:ok, %CommitRef{position: 147}, next} =
+             WAL.commit_with_stats(wal, Enum.map(131..146, &event/1))
+
+    assert_receive {:append, %{records: 16, write_calls: 1}, %{status: :ok}}
+    assert next.base_bytes == base.bytes and next.bytes > next.base_bytes
+    assert WAL.usage(wal) == {:ok, Map.delete(next, :sync_us)}
+    assert :ok = WAL.close(wal)
+
+    assert {:ok, wal} = WAL.start_link(opts)
+
+    assert {:ok, events} =
+             WAL.fold(wal, :origin, [], fn _, item, acc -> {:cont, [item | acc]} end)
+
+    assert events == Enum.map(146..130//-1, &event/1)
+    assert :ok = WAL.close(wal)
+  end
+
+  test "coalesced appends respect the 256 KiB cap and retain independently recoverable frames",
+       %{path: path} do
+    parent = self()
+    observer = fn event, data, meta -> send(parent, {event, data, meta}) end
+    opts = [path: path, stream_id: "opaque", mode: :opaque, on_event: observer]
+    assert {:ok, wal} = WAL.start_link(opts)
+    assert {:error, :stream_mode} = WAL.commit_with_stats(wal, [event(1)])
+    limit = 256 * 1024
+    half = div(limit, 2)
+    sizes = [half, half, half, half + 1, limit + 1, 100, 100]
+    items = for {size, n} <- Enum.with_index(sizes), do: {"t", :binary.copy(<<n>>, size - 27)}
+
+    assert {:ok, %CommitRef{position: 7}} = WAL.append_records(wal, items)
+    assert_receive {:append, %{records: 7, write_calls: 5, bytes: bytes}, %{status: :ok}}
+    assert bytes == Enum.sum(sizes)
+    assert {:ok, :none} = WAL.durable_through(wal)
+    assert :ok = WAL.close(wal)
+
+    # Model a torn last write, which contained two complete frames before truncation.
+    file = Path.join(path, "events.wal")
+    size = File.stat!(file).size
+    File.write!(file, binary_part(File.read!(file), 0, size - 1))
+    assert {:ok, wal} = WAL.start_link(opts)
+    assert {:ok, %CommitRef{position: 6}} = WAL.durable_through(wal)
+    assert File.stat!(file).size == size - 100
+
+    assert {:ok, kept} =
+             WAL.fold_records(wal, :origin, [], fn _, type, data, acc ->
+               {:cont, [{type, data} | acc]}
+             end)
+
+    assert Enum.reverse(kept) == Enum.take(items, 6)
+    assert :ok = WAL.close(wal)
+  end
+
   test "opaque records retain binary content and reject the logical event API", %{path: path} do
     assert {:ok, wal} = WAL.start_link(path: path, stream_id: "mqtt/broker", mode: :opaque)
     assert {:error, :stream_mode} = WAL.append(wal, [event(1)])

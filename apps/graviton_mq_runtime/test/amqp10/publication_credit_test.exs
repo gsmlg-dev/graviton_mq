@@ -126,19 +126,36 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCreditTest do
 
   test "multi-credit windows share pressure and the idle fallback adds only one slot" do
     queue = %{@queue | consumers: 4}
-    assert 12 == PublicationCredit.window(@busy, @due, queue, 16)
-    assert 8 == PublicationCredit.window(@busy, @due, %{queue | ready: 4}, 16)
-    assert 2 == PublicationCredit.window(@busy, @due, %{queue | free_messages: 6}, 16)
-    assert 16 == PublicationCredit.window(@busy, @due, %{queue | consumers: 0}, 16)
+    assert 12 == PublicationCredit.window(@busy, @due, queue, 16, 0)
+    assert 8 == PublicationCredit.window(@busy, @due, %{queue | ready: 4}, 16, 0)
+    assert 2 == PublicationCredit.window(@busy, @due, %{queue | free_messages: 6}, 16, 0)
+    assert 16 == PublicationCredit.window(@busy, @due, %{queue | consumers: 0}, 16, 0)
 
     state =
       Enum.reduce(1..64, put_in(@busy.publications.q, 0), fn _, state ->
         assert :grant = PublicationCredit.decide(state, @due, queue, 501)
-        slots = PublicationCredit.window(state, @due, queue, 16)
+        slots = PublicationCredit.window(state, @due, queue, 16, 0)
         update_in(state.publications.q, &(&1 + slots))
       end)
 
     assert state.publications.q == 16 + 63
+  end
+
+  test "a lone publisher uses shorter rounds only while consumers retire messages" do
+    state = put_in(@busy.publications.q, 0)
+    queue = %{@queue | consumers: 4}
+    claimed = PublicationCredit.progress(state, :q, :claim, -300)
+    assert 16 == PublicationCredit.window(claimed, @due, queue, 16, -200)
+    active = PublicationCredit.progress(claimed, :q, :retire, -200)
+    assert 8 == PublicationCredit.window(active, @due, queue, 16, -199)
+    assert 6 == PublicationCredit.window(active, @due, %{queue | ready: 2}, 16, 0)
+    assert 4 == PublicationCredit.window(active, @due, %{queue | ready: 7}, 16, 299)
+    assert 2 == PublicationCredit.window(active, @due, %{queue | free_messages: 2}, 16, 299)
+    assert 1 == PublicationCredit.window(active, @due, queue, 1, 299)
+    assert 16 == PublicationCredit.window(active, @due, %{queue | consumers: 0}, 16, 299)
+    assert 16 == PublicationCredit.window(active, @due, queue, 16, 300)
+    competing = put_in(active.publishing_links.q, 8)
+    assert 1 == PublicationCredit.window(competing, @due, queue, 16, 299)
   end
 
   test "equal deadlines preserve first deferral order before newcomers" do
@@ -155,12 +172,12 @@ defmodule GravitonMQ.Runtime.AMQP10.PublicationCreditTest do
     for {links, expected} <- [{1, 16}, {2, 4}, {3, 2}, {4, 2}, {8, 1}, {64, 1}] do
       state = %{@busy | publications: %{}, publishing_links: %{q: links}}
       queue = %{@queue | consumers: 4}
-      assert expected == PublicationCredit.window(state, @due, queue, 16)
+      assert expected == PublicationCredit.window(state, @due, queue, 16, 0)
 
       assert max(1, div(16, links)) ==
-               PublicationCredit.window(state, @due, %{queue | consumers: 0}, 16)
+               PublicationCredit.window(state, @due, %{queue | consumers: 0}, 16, 0)
 
-      assert 1 == PublicationCredit.window(state, @due, queue, 1)
+      assert 1 == PublicationCredit.window(state, @due, queue, 1, 0)
     end
   end
 

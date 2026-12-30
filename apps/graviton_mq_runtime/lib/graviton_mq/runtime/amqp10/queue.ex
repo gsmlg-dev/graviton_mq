@@ -37,7 +37,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   alias GravitonMQ.Core.Outcome
 
   @max_generation 18_446_744_073_709_551_615
+  @max_observers 16
   @group_size 16
+  @slow_sync_us 4_000
   @group_bytes 8 * 1024 * 1024
 
   def start_link(argument) do
@@ -89,6 +91,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
           address: address,
           machine: machine,
           group: nil,
+          slow_syncs: 0,
           expiry_timer: nil,
           persistence: persistence,
           storage_failure: nil,
@@ -129,6 +132,13 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   def handle_call({:execute, table, token}, from, state) do
     protect(fn ->
       case take_request(table, token, elem(from, 0)) do
+        {:ok, :health} when is_nil(state.group_marker) ->
+          # The private failure latch is monotonic until restart. Sampling
+          # here remains FIFO without copying any queue contents out of ETS.
+          storage = if :ets.member(state.table, :failed), do: :failed, else: :ready
+          put_result(table, token, %{storage: storage})
+          {:reply, :ok, state}
+
         {:ok, message} ->
           data = :ets.lookup_element(state.table, :state, 2)
           next = dispatch(message, {from, table, token}, data)
@@ -149,7 +159,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
 
   # Stage adjacent one-event commands in mailbox order, including a claim of
   # a just-staged enqueue. Each intermediate state is replayable on its own.
-  # Reads, other commands, timers and monitors still cross the barrier first.
+  # FIFO reads, other commands, timers and monitors cross the barrier first.
   defp group_kind({:publish, _, _, _, {:enqueue, bytes, _, _, _}}) when is_binary(bytes),
     do: :enqueue
 
@@ -158,6 +168,22 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   defp group_kind({:settle, _, _, _, %Outcome.Retire{}}), do: :retire
   defp group_kind({:forget_publication, _, _, _}), do: :publication
   defp group_kind(_), do: nil
+
+  # Operational polls may include later writes from the same group, but
+  # can never observe a staged transition or split a group under normal
+  # polling. Internal :status always observes its strict FIFO boundary.
+  defp dispatch(kind, waiter, %{group: %{observers: observers} = group} = data)
+       when kind in [:health, :observe] and length(observers) < @max_observers do
+    %{data | group: %{group | observers: [{kind, waiter} | observers]}}
+  end
+
+  defp dispatch(:health, waiter, data) do
+    data = flush(data)
+    reply(waiter, health(data))
+    data
+  end
+
+  defp dispatch(:observe, waiter, data), do: dispatch_now(:status, waiter, data)
 
   defp dispatch(request, waiter, %{persistence: p, storage_failure: nil} = data)
        when not is_nil(p) do
@@ -171,7 +197,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
 
       # An idle single consumer needs no speculative copy, WAL size
       # estimate or extra round trip. Publication groups retain telemetry.
-      is_nil(data.group) and kind in [:claim, :retire] and
+      is_nil(data.group) and kind in [:claim, :retire] and not adaptive?(data) and
           Process.info(self(), :message_queue_len) == {:message_queue_len, 0} ->
         dispatch_now(request, waiter, data)
 
@@ -186,6 +212,29 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     {:reply, result, next} = call(request, from, data |> flush() |> expire_due())
     reply(waiter, result)
     next
+  end
+
+  defp health(data), do: %{storage: if(data.storage_failure, do: :failed, else: :ready)}
+
+  defp complete_observers(data, %{observers: []}), do: data
+
+  defp complete_observers(data, %{observers: observers}) do
+    # A full status must still account for expiry at the time of observation.
+    # A health-only probe neither triggers maintenance nor scans publications.
+    {snapshot, data} =
+      if List.keymember?(observers, :observe, 0) do
+        {:reply, status, data} = call(:status, nil, expire_due(data))
+        {status, data}
+      else
+        {nil, data}
+      end
+
+    Enum.each(Enum.reverse(observers), fn
+      {:observe, waiter} -> reply(waiter, snapshot)
+      {:health, waiter} -> reply(waiter, health(data))
+    end)
+
+    data
   end
 
   defp reply({from, table, token}, result) do
@@ -203,7 +252,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
            data.group ||
              %{
                marker: make_ref(),
+               adaptive: adaptive?(data),
                events: [],
+               observers: [],
                waiters: [],
                remaining: min(@group_bytes, Persistence.group_budget(data.persistence, pending))
              },
@@ -213,6 +264,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
         # exactly one sample for its shared barrier.
         kind: if(data.group && data.group.kind != kind, do: :mixed, else: kind),
         marker: group.marker,
+        adaptive: group.adaptive,
+        observers: group.observers,
         machine: next,
         events: [event | group.events],
         waiters: [{waiter, started, result} | group.waiters],
@@ -281,18 +334,39 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     end
   end
 
+  # Spend at most one short timer on the leading edge of a burst.
+  # The queue must have both work and consumers to share the barrier.
+  # A fast sync, compaction-only result or missing sample resets the streak.
+  defp adaptive?(%{slow_syncs: 2} = data) do
+    map_size(data.consumers) - data.publishers >= 2 and data.machine.message_count >= 2
+  end
+
+  defp adaptive?(_), do: false
+
+  defp committed(data, persistence, machine) do
+    slow =
+      case persistence do
+        %{stats: %{sync_us: us}} when us >= @slow_sync_us -> min(data.slow_syncs + 1, 2)
+        _ -> 0
+      end
+
+    %{data | persistence: persistence, machine: machine, slow_syncs: slow}
+  end
+
   defp flush(%{group: nil} = data), do: data
 
   defp flush(%{group: group} = data) do
     events = Enum.reverse(group.events)
+    [{_, first, _} | _] = waiters = Enum.reverse(group.waiters)
+
+    if group.adaptive,
+      do: GravitonMQ.Runtime.Telemetry.stage(:adaptive_group, first, length(events))
 
     next =
       case Persistence.commit(data.persistence, events, data.machine, group.machine) do
-        {:ok, p} -> %{data | persistence: p, machine: group.machine}
+        {:ok, p} -> committed(data, p, group.machine)
         {:error, reason} -> %{data | storage_failure: reason}
       end
-
-    [{_, first, _} | _] = waiters = Enum.reverse(group.waiters)
 
     stage =
       case group.kind do
@@ -317,7 +391,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
       reply(waiter, result)
     end
 
-    notify(%{next | group: nil})
+    complete_observers(notify(%{next | group: nil}), group)
   end
 
   defp message({:enqueue, raw, wire_format, index, durable?}) do
@@ -653,10 +727,19 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
 
   # Keep only opaque markers in the public shell. A read, watch_ack, timer
   # or full batch can commit a group before its wakeup reaches the head.
-  # Leave at most one wakeup in the mailbox, even across many such barriers.
+  # Leave at most one wakeup outstanding, even across many such barriers.
+  # If the old one was delayed, re-arm immediately. Never stack timers.
   defp save(state, data) do
+    if data.storage_failure, do: :ets.insert(state.table, {:failed, true})
     true = :ets.insert(state.table, {:state, arm_expiry(data)})
-    arm_group(%{state | group_marker: data.group && data.group.marker})
+    state = %{state | group_marker: data.group && data.group.marker}
+
+    if is_nil(state.wakeup) and data.group != nil and data.group.adaptive do
+      Process.send_after(self(), {:flush_group, state.group_marker}, 1)
+      %{state | wakeup: state.group_marker}
+    else
+      arm_group(state)
+    end
   end
 
   defp arm_group(%{wakeup: nil, group_marker: marker} = state) when is_reference(marker) do
@@ -973,7 +1056,11 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     # may compact the log to it before appending.
     case Persistence.commit(state.persistence, events, state.machine, machine) do
       {:ok, persistence} ->
-        state = %{state | machine: machine, persistence: persistence}
+        state =
+          if events == [],
+            do: %{state | machine: machine},
+            else: committed(state, persistence, machine)
+
         state = if changed?, do: notify(state), else: state
         {state, result, Enum.reverse(deliveries)}
 

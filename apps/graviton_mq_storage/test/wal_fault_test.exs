@@ -119,6 +119,43 @@ defmodule GravitonMQ.Storage.WALFaultTest do
     assert :ok = WAL.close(recovered)
   end
 
+  test "append hooks see the completed prefix before a later record fails in the same call",
+       %{path: path} do
+    file = Path.join(path, "events.wal")
+    parent = self()
+    observer = fn event, data, meta -> send(parent, {event, data, meta}) end
+
+    fault = fn
+      :append_write, %{offset: offset, bytes: size} ->
+        send(parent, {:prefix, offset, File.stat!(file).size, size})
+        if offset == 12 + byte_size("opaque/test") + 3 * 28, do: {:partial, 7}, else: :ok
+
+      _, _ ->
+        :ok
+    end
+
+    assert {:ok, wal} = open(path, fault_injector: fault, on_event: observer)
+    assert {:ok, _} = WAL.commit_records(wal, [{"t", "a"}, {"t", "b"}])
+    assert_receive {:append, %{write_calls: 2, records: 2}, %{status: :ok}}
+
+    assert {:error, {:io, :append_write, :partial_write} = reason} =
+             WAL.commit_records(wal, [{"t", "c"}, {"t", "d"}, {"t", "e"}])
+
+    assert_receive {:append, %{records: 3}, %{status: :error}}
+
+    for i <- 0..3 do
+      offset = 12 + byte_size("opaque/test") + i * 28
+      assert_receive {:prefix, ^offset, ^offset, 28}
+    end
+
+    refute_receive {:prefix, _, _, _}, 0
+    assert {:error, {:poisoned, ^reason}} = WAL.durable_through(wal)
+    assert :ok = WAL.close(wal)
+    assert {:ok, reopened} = open(path)
+    assert {:ok, ["a", "b", "c"]} = records(reopened)
+    assert :ok = WAL.close(reopened)
+  end
+
   test "a fully written record with failed completion may survive as unknown outcome", %{
     path: path,
     table: table,

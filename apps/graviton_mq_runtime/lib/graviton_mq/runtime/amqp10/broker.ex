@@ -38,22 +38,27 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   # unfenced queue concurrently under one deadline, so a stuck queue is
   # reported as :unresponsive and delays neither the caller nor the Manager.
   # Queue pids never leave this function.
-  def status(owner, started \\ now()) when is_pid(owner) do
+  def status(owner, started \\ now(), kind \\ :status)
+      when is_pid(owner) and kind in [:status, :health] do
     deadline = started + @status_deadline
     # The Manager writes into this exchange, so it must never be deleted
     # before that write: should this caller die, the table passes to the
     # Manager, which deletes it.
     table = :ets.new(__MODULE__, [:set, :public, {:heir, owner, :amqp10_status}])
     token = make_ref()
-    :ok = call_status(owner, table, token)
+    :ok = call_status(owner, table, token, kind)
 
     try do
       [{^token, result}] = :ets.take(table, token)
 
+      # These are observational reads. Internal scheduling :status requests
+      # still require a FIFO barrier at their exact position.
+      observation = if kind == :status, do: :observe, else: :health
+
       requests =
         for {address, {:queue, queue}} <- result.queues,
             into: %{},
-            do: {address, Queue.send_request(queue, table, :status)}
+            do: {address, Queue.send_request(queue, table, observation)}
 
       queues =
         Map.new(result.queues, fn
@@ -65,7 +70,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
         end)
 
       status = %{result | queues: queues}
-      Telemetry.amqp_status(status)
+      if kind == :status, do: Telemetry.amqp_status(status)
       status
     after
       :ets.delete(table)
@@ -76,8 +81,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   # a late status handler finds it intact; the Manager deletes it when the
   # ETS-TRANSFER arrives, after that handler. The exit is kept: a timed-out
   # status is never a result.
-  defp call_status(owner, table, token) do
-    GenServer.call(owner, {:status, table, token}, 5_000)
+  defp call_status(owner, table, token, kind) do
+    GenServer.call(owner, {kind, table, token}, 5_000)
   catch
     :exit, reason ->
       hand_over(table, owner)
@@ -217,31 +222,17 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     {:reply, config, shell}
   end
 
-  def handle_call({:status, table, token}, {caller, _}, shell) do
+  def handle_call({kind, table, token}, {caller, _}, shell) when kind in [:status, :health] do
     protect(fn ->
       if :ets.info(table, :owner) == caller and :ets.info(table, :protection) == :public do
         state = data(shell)
 
-        result = %{
-          profile: state.config.profile,
-          connections: map_size(state.connections),
-          links: :ets.info(state.routes, :size),
-          suspended_links: map_size(state.parked),
-          waiting_publishers: count_routes(state, %{credit_order: :"$1"}, [{:is_integer, :"$1"}]),
-          publication_slots: Enum.sum(Map.values(state.publications)),
-          deferred_publishers:
-            count_routes(state, %{credit_started: :"$1"}, [{:is_integer, :"$1"}]),
-          auth_jobs: map_size(state.jobs),
-          authenticating: MapSet.size(state.authenticating),
-          sasl_failures: state.sasl_failures,
-          operations: map_size(state.operations),
-          queue_requests: QueueRequests.size(state.requests),
-          queue_fences: state.queue_fences,
-          queues:
-            Map.new(state.queues, fn {address, queue} ->
-              {address, if(fenced?(state, queue), do: :unavailable, else: {:queue, queue})}
-            end)
-        }
+        queues =
+          Map.new(state.queues, fn {address, queue} ->
+            {address, if(fenced?(state, queue), do: :unavailable, else: {:queue, queue})}
+          end)
+
+        result = Map.put(status_fields(kind, state), :queues, queues)
 
         # The owning caller deletes its table only after this reply; a caller
         # whose call failed has given it to this process instead (status/1).
@@ -253,6 +244,27 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   end
 
   def handle_call(_, _from, shell), do: {:reply, {:error, :unsupported_command}, shell}
+
+  # Health checks fences and queue storage without scanning all Links.
+  defp status_fields(:health, _state), do: %{}
+
+  defp status_fields(:status, state) do
+    %{
+      profile: state.config.profile,
+      connections: map_size(state.connections),
+      links: :ets.info(state.routes, :size),
+      suspended_links: map_size(state.parked),
+      waiting_publishers: count_routes(state, %{credit_order: :"$1"}, [{:is_integer, :"$1"}]),
+      publication_slots: Enum.sum(Map.values(state.publications)),
+      deferred_publishers: count_routes(state, %{credit_started: :"$1"}, [{:is_integer, :"$1"}]),
+      auth_jobs: map_size(state.jobs),
+      authenticating: MapSet.size(state.authenticating),
+      sasl_failures: state.sasl_failures,
+      operations: map_size(state.operations),
+      queue_requests: QueueRequests.size(state.requests),
+      queue_fences: state.queue_fences
+    }
+  end
 
   @impl true
   def handle_info(message, shell),
@@ -1989,7 +2001,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
         {state, false}
 
       map_size(route.resume_publications) > 0 ->
-        offer(state, key, route, :resume, status)
+        offer(state, key, route, :resume, status, nil)
 
       is_nil(status) ->
         # A direct recovery completed while its slice was queued. The
@@ -2017,7 +2029,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
             {state |> block_publisher(key, route) |> retry_pump(), false}
 
           decision ->
-            offer(state, key, route, decision, status)
+            offer(state, key, route, decision, status, now)
         end
     end
   end
@@ -2031,7 +2043,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     if Map.has_key?(state.publisher_waiters, elem(key, 0)), do: schedule(state), else: state
   end
 
-  defp offer(state, key, route, decision, status) do
+  defp offer(state, key, route, decision, status, now) do
     # Include a previously blocked ticket before testing the shared
     # allowance. Another queue may still own the last free slot.
     route = %{route | credit_blocked: false}
@@ -2054,7 +2066,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
 
       :grant ->
         ceiling = min(limit, min(status.free_messages, div(status.free_bytes, maximum)))
-        slots = PublicationCredit.window(state, route, status, ceiling)
+        slots = PublicationCredit.window(state, route, status, ceiling, now)
         grant(state, key, route, maximum, :publisher_wait, slots)
 
       {:probe, next} ->

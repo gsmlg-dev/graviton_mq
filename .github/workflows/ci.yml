@@ -68,6 +68,7 @@ jobs:
           elixir scripts/interop/soak_diagnostics_test.exs
           python3 -B scripts/interop/run_test.py
           python3 -B scripts/qualification/publisher_windows_test.py
+          python3 -B scripts/qualification/receipt_ledger_test.py
 
       - name: Performance baseline smoke (correctness gate only, no thresholds)
         run: mix run --no-start scripts/bench/run.exs --profile smoke --data-dir "$RUNNER_TEMP/s5a-data" --out "$RUNNER_TEMP/s5a-smoke"
@@ -78,6 +79,8 @@ jobs:
     strategy:
       matrix:
         include:
+          - version: 0.11.0
+            sha: 6f6439462d725c55a95951a903105ce92f78d55e
           - version: 0.10.0
             sha: c9b19dcd7c59afc05ce17b0247b7252bb07e9a49
           - version: 0.9.0
@@ -155,6 +158,10 @@ jobs:
       - name: Four network roles and crash recovery against independent peers
         if: matrix.profile == 'standard'
         run: python scripts/interop/run.py --directory "$RUNNER_TEMP/graviton-peers" --logs "$RUNNER_TEMP/interop-tests" -- mix test
+      - name: Reconcile independent receipts after killing a disposable broker VM
+        if: matrix.profile == 'standard'
+        timeout-minutes: 2
+        run: '"$RUNNER_TEMP/graviton-peers/python/bin/python" -B scripts/qualification/receipt_crash.py "$RUNNER_TEMP/receipt-crash"'
       - name: AMQP WS and WSS with Gaoxy default Linux memory sampling
         if: matrix.profile == 'standard'
         env:
@@ -199,7 +206,7 @@ jobs:
   publisher-comparison:
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      startsWith(github.event.head_commit.message, 'release(source): v0.11.0')
+      startsWith(github.event.head_commit.message, 'release(source): v0.12.0')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     env:
@@ -210,27 +217,20 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: c96a41d3a3de71c5f8962ac621285abd8512f14f
-          path: .credit-090
-          persist-credentials: false
-      - uses: actions/checkout@v7
-        with:
-          ref: c9b19dcd7c59afc05ce17b0247b7252bb07e9a49
-          path: .credit-0100
+          ref: 6f6439462d725c55a95951a903105ce92f78d55e
+          path: .credit-0110
           persist-credentials: false
       - uses: erlef/setup-beam@v1
         with:
           version-file: .tool-versions
           version-type: strict
-      - name: Compile three publisher versions
+      - name: Compile both publisher versions
         run: |
-          for baseline in .credit-090 .credit-0100; do
-            (cd "$baseline" && mix deps.get && mix compile --force --warnings-as-errors)
-          done
+          (cd .credit-0110 && mix deps.get && mix compile --force --warnings-as-errors)
           mix deps.get
           mix compile --force --warnings-as-errors
-      - name: Compare durable publishers on one filesystem
-        run: bash scripts/qualification/publisher_windows.sh .credit-090 .credit-0100 "$RUNNER_TEMP/publisher-windows" 40
+      - name: Compare native sync and delayed sync on one filesystem
+        run: bash scripts/qualification/publisher_windows.sh .credit-0110 "$RUNNER_TEMP/publisher-windows" 30
         env:
           TMPDIR: ${{ runner.temp }}
       - name: Preserve per-publisher results
@@ -250,7 +250,7 @@ jobs:
       needs.interoperability.result == 'success' &&
       (needs.publisher-comparison.result == 'success' ||
        (needs.publisher-comparison.result == 'skipped' &&
-        !startsWith(github.event.head_commit.message, 'release(source): v0.11.0'))) &&
+        !startsWith(github.event.head_commit.message, 'release(source): v0.12.0'))) &&
       github.repository == 'gsmlg-dev/graviton_mq' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       startsWith(github.event.head_commit.message, 'release(source): v')

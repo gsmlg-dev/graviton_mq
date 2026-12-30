@@ -40,6 +40,7 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
         jobs: %{},
         local_auth_tag: make_ref(),
         group: [],
+        observers: [],
         connections: %{},
         next_caller: 1,
         caller_epoch: :crypto.strong_rand_bytes(16),
@@ -66,6 +67,13 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
   end
 
   @impl true
+  # Public polls share the next natural barrier. The ordinary FIFO call
+  # below still drains the batch when the observer budget is exhausted.
+  def handle_call(request, from, %{group: [_ | _], observers: observers} = state)
+      when request in [:health, :observe] and length(observers) < @group_limit do
+    {:noreply, %{state | observers: [{request, from} | observers]}}
+  end
+
   def handle_call(request, from, state),
     do: protect(fn -> call(request, from, flush_group(state)) end)
 
@@ -77,55 +85,10 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
     {:reply, config, state}
   end
 
-  defp call(:status, _from, state) do
-    deliveries =
-      Enum.flat_map(state.machine.sessions, fn {_, session} -> session.deliveries end) ++
-        Enum.flat_map(state.machine.hosts, fn {_, host} -> host.deliveries end)
+  defp call(:health, _from, state), do: {:reply, health(state), state}
 
-    status = %{
-      owner: self(),
-      profile: if(state.persistence, do: :local_durable, else: :memory),
-      storage: if(state.storage_failure, do: :failed, else: :ready),
-      durable_through: if(state.persistence, do: state.persistence.durable, else: :none),
-      connections: map_size(state.connections),
-      sessions: map_size(state.machine.sessions),
-      retained: map_size(state.machine.retained),
-      host_subscriptions: map_size(state.machine.hosts),
-      pending_deliveries: length(deliveries),
-      prepared: map_size(state.machine.operations),
-      shared_groups:
-        state.machine.sessions
-        |> Enum.flat_map(fn {_, session} ->
-          for {filter, %{shared: {_, _}}} <- session.subscriptions, do: filter
-        end)
-        |> Enum.uniq()
-        |> length(),
-      # Transient counters since the owner started (not checkpointed).
-      shared_discarded: state.machine.shared_discarded,
-      shared_qos2_discarded: state.machine.shared_qos2_discarded,
-      topic_aliases: %{
-        inbound:
-          Enum.sum(
-            for {_, %{aliases: aliases}} <- state.machine.connections,
-                do: map_size(aliases.inbound)
-          ),
-        outbound:
-          Enum.sum(
-            for {_, %{aliases: aliases}} <- state.machine.connections,
-                do: map_size(aliases.outbound)
-          )
-      },
-      limits: state.machine.limits
-    }
-
-    :telemetry.execute(
-      [:graviton_mq, :mqtt, :status],
-      Map.take(status, [:connections, :sessions, :retained, :pending_deliveries, :prepared]),
-      %{}
-    )
-
-    {:reply, status, state}
-  end
+  defp call(request, _from, state) when request in [:status, :observe],
+    do: {:reply, status(state), state}
 
   defp call({:host, _command}, _from, %{storage_failure: failure} = state)
        when not is_nil(failure),
@@ -257,6 +220,51 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
 
   defp call({:protocol_error, id, generation, reason}, _from, state),
     do: {:reply, :ok, step(state, {:protocol_error, id, generation, reason, now()})}
+
+  defp health(state), do: %{storage: if(state.storage_failure, do: :failed, else: :ready)}
+
+  defp status(state) do
+    %{
+      owner: self(),
+      profile: if(state.persistence, do: :local_durable, else: :memory),
+      storage: if(state.storage_failure, do: :failed, else: :ready),
+      durable_through: if(state.persistence, do: state.persistence.durable, else: :none),
+      connections: map_size(state.connections),
+      sessions: map_size(state.machine.sessions),
+      retained: map_size(state.machine.retained),
+      host_subscriptions: map_size(state.machine.hosts),
+      pending_deliveries:
+        pending_deliveries(state.machine.sessions) + pending_deliveries(state.machine.hosts),
+      prepared: map_size(state.machine.operations),
+      shared_groups:
+        state.machine.sessions
+        |> Enum.flat_map(fn {_, session} ->
+          for {filter, %{shared: {_, _}}} <- session.subscriptions, do: filter
+        end)
+        |> Enum.uniq()
+        |> length(),
+      # Transient counters since the owner started (not checkpointed).
+      shared_discarded: state.machine.shared_discarded,
+      shared_qos2_discarded: state.machine.shared_qos2_discarded,
+      topic_aliases: %{
+        inbound:
+          Enum.sum(
+            for {_, %{aliases: aliases}} <- state.machine.connections,
+                do: map_size(aliases.inbound)
+          ),
+        outbound:
+          Enum.sum(
+            for {_, %{aliases: aliases}} <- state.machine.connections,
+                do: map_size(aliases.outbound)
+          )
+      },
+      limits: state.machine.limits
+    }
+  end
+
+  defp pending_deliveries(owners) do
+    Enum.reduce(owners, 0, fn {_, owner}, acc -> acc + length(owner.deliveries) end)
+  end
 
   @impl true
   def handle_cast({:ack, id, generation, packet, encoded}, state) do
@@ -478,9 +486,24 @@ defmodule GravitonMQ.Runtime.MQTT.Broker do
         {effects, next}
       end)
 
-    next = commit_and_execute(%{state | group: []}, machine, Enum.concat(chunks))
+    next = commit_and_execute(%{state | group: [], observers: []}, machine, Enum.concat(chunks))
     Telemetry.mqtt(hd(events), next, started, length(events))
-    next
+    complete_observers(next, state.observers)
+  end
+
+  defp complete_observers(state, []), do: state
+
+  defp complete_observers(state, observers) do
+    # Compute the aggregate at most once and only when requested. Both
+    # success and failure are taken from the post-barrier owner state.
+    snapshot = if List.keymember?(observers, :observe, 0), do: status(state)
+
+    Enum.each(Enum.reverse(observers), fn
+      {:observe, from} -> GenServer.reply(from, snapshot)
+      {:health, from} -> GenServer.reply(from, health(state))
+    end)
+
+    state
   end
 
   # Keep anonymous network dispatch in the same durable batch as the

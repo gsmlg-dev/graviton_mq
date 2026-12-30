@@ -69,10 +69,12 @@ defmodule GravitonMQ do
   @type protocol_health :: :ready | :disabled | :unavailable | :storage_error | :timeout
 
   @doc """
-  Checks both local broker status paths concurrently with a shared millisecond
+  Probes both local brokers concurrently with a shared millisecond
   budget (1 to 60,000). Returns only bounded categories. At least one protocol
   must be enabled and all enabled protocols ready for overall `:ready`.
-  This does not test remote connectivity or attempt a write.
+  The probes skip full status aggregation and do not emit status events.
+  A blocked broker can still time out. This does not test remote connectivity
+  or attempt a write.
   """
   @spec health(Supervisor.supervisor(), 1..60_000) :: %{
           status: :ready | :degraded | :disabled,
