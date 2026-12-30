@@ -48,7 +48,10 @@ class DiagnosticsTest(unittest.TestCase):
         peers = {"command_exit_code": 0, "peer_clock": clock.summary()}
         events = [{"at_unix_us": clock.wall_us + 50, "kind": "heartbeat_lag"},
                   {"at_unix_us": clock.wall_us + 500, "kind": "amqp_status",
-                   "status": "ready", "duration_us": 300}]
+                   "status": "ready", "duration_us": 300, "query_us": 290, "wal_syncs": 0,
+                   "queries": 1, "started": 1, "completed": 1, "unresponsive": 0,
+                   "source": "foreground", "manager_us": 50, "submission_us": 20,
+                   "collection_us": 220, "queue_wait_us": 80, "barrier_us": 120}]
         for mode in ("events", "opaque"):
             events.append({"at_unix_us": clock.wall_us + 2000, "kind": "wal_sync",
                            "mode": mode, "status": "ok", "file_us": 300,
@@ -56,6 +59,10 @@ class DiagnosticsTest(unittest.TestCase):
         summary = {"status": "PASS", "duration_ms": 5000,
                    "timeline": {"elapsed_us": 5_000_000, "start_unix_us": clock.wall_us,
                                 "heartbeat_count": 30, "status_count": 5, "status_ready": 5,
+                                "status_query_count": 5, "status_periodic_count": 0,
+                                "status_manager_max_us": 50, "status_submission_max_us": 20,
+                                "status_collection_max_us": 220, "status_queue_wait_max_us": 80,
+                                "status_barrier_max_us": 120,
                                 "status_over_750ms": 0, "status_unresponsive": 0,
                                 "status_unavailable": 0, "status_timeout": 0, "status_error": 0,
                                 "status_storage_error": 0, "status_max_us": 300, "events": events}}
@@ -81,6 +88,18 @@ class DiagnosticsTest(unittest.TestCase):
         check_timeline.check(summary, peers, False)
         with self.assertRaises(ValueError):
             check_timeline.check(summary, peers, True)
+
+    def test_status_timeline_requires_complete_phases_and_one_ready_queue(self):
+        summary, peers = self.evidence()
+        timeline = summary["timeline"]
+        sample = timeline["events"][1]
+        for key in ("status_query_count", "status_manager_max_us", "status_barrier_max_us"):
+            with patch.dict(timeline, {key: 0}), self.assertRaises(ValueError):
+                check_timeline.check(summary, peers, True)
+        for key in ("queries", "started", "completed", "unresponsive", "wal_syncs", "query_us",
+                    "manager_us", "submission_us", "collection_us", "queue_wait_us", "barrier_us"):
+            with patch.dict(sample, {key: False}), self.assertRaises(ValueError):
+                check_timeline.check(summary, peers, True)
 
     def test_separate_volume_low_points_and_missing_data(self):
         volumes = {}

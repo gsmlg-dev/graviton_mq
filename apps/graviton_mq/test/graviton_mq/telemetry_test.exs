@@ -11,6 +11,7 @@ defmodule GravitonMQ.TelemetryTest do
     names = [
       [:graviton_mq, :health],
       [:graviton_mq, :amqp10, :status],
+      [:graviton_mq, :amqp10, :status_query],
       [:graviton_mq, :mqtt, :transition],
       [:graviton_mq, :mqtt, :auth],
       [:graviton_mq, :mqtt, :status],
@@ -31,6 +32,7 @@ defmodule GravitonMQ.TelemetryTest do
       )
 
     report = GravitonMQ.health(b)
+    refute_received {[:graviton_mq, :amqp10, :status_query], _, _}
     assert report == %{status: :ready, mqtt: :disabled, amqp10: :ready}
     assert_receive {[:graviton_mq, :health], %{duration: duration} = measurements, ^report}
     assert is_integer(duration) and duration >= 0 and map_size(measurements) == 1
@@ -94,6 +96,17 @@ defmodule GravitonMQ.TelemetryTest do
     assert {:ok, status} = GravitonMQ.amqp10_status(broker)
     assert_receive {[:graviton_mq, :amqp10, :status], %{queues: 2, messages: 0}, meta}
     assert meta == %{}
+    assert_receive {[:graviton_mq, :amqp10, :status_query], query, metadata}
+    assert metadata == %{}
+    assert %{queries: 2, started: 2, completed: 2, unresponsive: 0} = query
+    assert map_size(query) == 10
+    assert Enum.all?(query, fn {_, value} -> is_integer(value) and value >= 0 end)
+
+    assert query.duration ==
+             query.manager_duration + query.submission_duration + query.collection_duration
+
+    assert query.queue_wait_duration <= query.duration
+    assert query.barrier_duration <= query.duration
 
     queue = %{
       status.queues["one"]

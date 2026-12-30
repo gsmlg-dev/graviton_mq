@@ -1,7 +1,8 @@
 # Diagnosing AMQP fairness failures
 
 Run the [fairness driver](README.md) from the current tree against both
-compiled versions. The driver supplies these probes on 0.12.0 as well.
+compiled versions. The driver records the public call and WAL completions
+on both 0.13.0 and 0.14.0. Detailed query phases require a 0.14.0 broker.
 Use the same host, volume, scheduler settings and sampling interval for
 both sides of a comparison.
 
@@ -56,11 +57,41 @@ extend deadlines or change the driver's drain checks.
 | Measurement | Meaning |
 | --- | --- |
 | `status_count`, `status_max_us` | Completed AMQP status reads and longest elapsed time, including discovery and reply processing |
+| `status_periodic_count` | Completed background reads included in `status_count`. A zero poll interval must produce zero such reads |
+| `status_query_count` | Reads with a matching runtime `status_query` event. Discovery may fail before a query begins |
 | `status_ready`, `status_storage_error` | Queue status reported storage ready or failed |
 | `status_unresponsive`, `status_unavailable` | No usable queue reply under the shared 750 ms budget, or a fenced queue |
 | `status_timeout`, `status_error` | Status call timeout, or another unsuccessful response |
 | `status_over_750ms` | Wall duration measured with the monotonic clock exceeded 750,000 µs, including late ready replies. This count can overlap any status outcome |
 | `heartbeat_count`, `heartbeat_max_lag_us` | Wakeups and maximum excess delay over 100 ms in a separate process in each VM |
+
+Every retained `amqp_status` sample identifies the `source` as `foreground`
+or `periodic`. Its `wal_syncs` is the number of AMQP WAL sync completions
+observed between the two samples bracketing this call. MQTT syncs are
+excluded. A long outstanding sync may still be absent. Compare against
+later WAL events before drawing conclusions.
+
+For calls that reach the runtime probe, `query_us` covers the query up to
+the runtime measurement. Look at these fields on the **same sample**.
+The corresponding `status_<phase>_max_us` values are per-run maxima
+and may come from different calls.
+
+| Phase | Meaning |
+| --- | --- |
+| `manager_us` | Public discovery and Manager response |
+| `submission_us` | Submission of unfenced queue requests |
+| `collection_us` | Gathering replies under the common deadline |
+| `queue_wait_us` | Longest observed interval from submission to queue handling |
+| `barrier_us` | Longest observed queue handling interval through the reply boundary, including any deferred commit |
+
+Use `queries`, `started`, `completed` and `unresponsive` to interpret
+partial observations. If a queue has no entry stamp, its wait runs
+through the end of collection. If it entered but its result is missing,
+its barrier runs through that same endpoint. These spans are observations
+up to the cutoff. Queue activity overlaps submission and collection, so
+summing all five times double-counts work. The queue
+barrier also includes scheduling and other processing. It cannot isolate
+device time. A call without a matching probe has no phase fields.
 
 Each event uses `at_unix_us` for its observed completion and
 `duration_us` for elapsed time. For heartbeats the duration is excess

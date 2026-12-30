@@ -79,6 +79,8 @@ jobs:
     strategy:
       matrix:
         include:
+          - version: 0.13.0
+            sha: 0fc63724333dc024e1380f5f3e8f2ce1dd229b78
           - version: 0.12.0
             sha: d0dd9c5ae66d96f551eaabce021028199ec8b86f
           - version: 0.11.0
@@ -215,13 +217,13 @@ jobs:
   publisher-comparison:
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      startsWith(github.event.head_commit.message, 'release(source): v0.13.0')
+      startsWith(github.event.head_commit.message, 'release(source): v0.14.0')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        control: [release, no_wait, no_credit_limit, no_coalescing]
+        control: [release, strict_barriers, no_followup, no_poll]
     env:
       CONTROL: ${{ matrix.control }}
       ERL_FLAGS: "+S 4:4"
@@ -231,7 +233,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: ${{ matrix.control == 'release' && 'd0dd9c5ae66d96f551eaabce021028199ec8b86f' || github.sha }}
+          ref: ${{ matrix.control == 'release' && '0fc63724333dc024e1380f5f3e8f2ce1dd229b78' || github.sha }}
           path: .credit-baseline
           persist-credentials: false
       - uses: erlef/setup-beam@v1
@@ -268,7 +270,7 @@ jobs:
       needs.interoperability.result == 'success' &&
       (needs.publisher-comparison.result == 'success' ||
        (needs.publisher-comparison.result == 'skipped' &&
-        !startsWith(github.event.head_commit.message, 'release(source): v0.13.0'))) &&
+        !startsWith(github.event.head_commit.message, 'release(source): v0.14.0'))) &&
       github.repository == 'gsmlg-dev/graviton_mq' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       startsWith(github.event.head_commit.message, 'release(source): v')

@@ -9,6 +9,24 @@ defmodule GravitonMQ.AMQP10.AvailabilityTest do
   # A pending queue request is classified at its 5 s deadline.
   @moduletag timeout: 30_000
 
+  def capture_query(_, measurements, _, caller) do
+    if self() == caller, do: send(caller, {:query, measurements})
+  end
+
+  defp observe_queries do
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:graviton_mq, :amqp10, :status_query],
+        &__MODULE__.capture_query/4,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
   test "a suspended queue delays only its own Links and is fenced at the request deadline" do
     broker = broker!()
     supervisor = amqp_supervisor(broker)
@@ -62,7 +80,11 @@ defmodule GravitonMQ.AMQP10.AvailabilityTest do
 
       # The Manager answers status at once; the stalled queue is reported as
       # :unresponsive (not fenced yet) within the 1 s status deadline (Q6).
+      observe_queries()
       status = within!(1_000, fn -> GravitonMQ.amqp10_status(broker) end)
+      assert_received {:query, %{queries: 2, started: 1, completed: 1, unresponsive: 1} = sample}
+      assert sample.queue_wait_duration >= sample.collection_duration
+      assert sample.duration >= sample.queue_wait_duration
       assert {:ok, %{queues: %{"orders" => :unresponsive, "other" => %{}}} = status_map} = status
       assert status_map.queue_requests >= 1
       assert status_map.queue_fences == 0
@@ -277,7 +299,11 @@ defmodule GravitonMQ.AMQP10.AvailabilityTest do
 
     try do
       # The 5 s Manager call times out; that is an exit, never a result.
+      observe_queries()
       assert {:timeout, _} = catch_exit(Broker.status(manager))
+      assert_received {:query, %{queries: 0, started: 0, completed: 0} = sample}
+      assert sample.duration == sample.manager_duration
+      assert sample.collection_duration == 0
     after
       :sys.resume(manager)
     end

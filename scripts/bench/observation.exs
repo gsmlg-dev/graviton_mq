@@ -7,6 +7,7 @@ defmodule GravitonMQBench.Observation do
   alias GravitonMQBench.{Histogram, Timeline}
 
   @events [
+    [:graviton_mq, :amqp10, :status_query],
     [:graviton_mq, :amqp10, :stage],
     [:graviton_mq, :amqp10, :queue],
     [:graviton_mq, :wal, :sync],
@@ -57,10 +58,8 @@ defmodule GravitonMQBench.Observation do
     end
   end
 
-  def status(timeline, address, call) do
-    started = System.monotonic_time(:microsecond)
-    result = call.()
-    elapsed = System.monotonic_time(:microsecond) - started
+  def status(timeline, address, call, source \\ :foreground) do
+    {elapsed, result, phases} = Timeline.measure_status(timeline, call)
 
     outcome =
       case result do
@@ -80,7 +79,7 @@ defmodule GravitonMQBench.Observation do
           :error
       end
 
-    Timeline.status(timeline, elapsed, outcome)
+    Timeline.status(timeline, elapsed, outcome, phases, source)
     result
   end
 

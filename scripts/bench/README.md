@@ -97,19 +97,19 @@ two latency segments described below.
 
 ### Repeated scheduling comparison
 
-From the 0.13.0 checkout on Linux, compile each checkout separately in
+From the 0.14.0 checkout on Linux, compile each checkout separately in
 the same Mix environment. Put `TMPDIR` on the volume to measure, set
 `OUT` to a new absolute directory outside the checkouts, and run the
 [comparison](../qualification/publisher_windows.sh) on one idle host.
-The example assumes a sibling checkout of 0.12.0.
+The example assumes a sibling checkout of 0.13.0.
 
 ```sh
 export ERL_FLAGS="+S 4:4"
-for tree in ../v0.12.0 .; do
+for tree in ../v0.13.0 .; do
   (cd "$tree" && mix deps.get && mix compile --force --warnings-as-errors) || exit 1
 done
 python3 -B scripts/qualification/publisher_windows_test.py
-TMPDIR="$DATA" bash scripts/qualification/publisher_windows.sh ../v0.12.0 "$OUT" 30
+TMPDIR="$DATA" bash scripts/qualification/publisher_windows.sh ../v0.13.0 "$OUT" 30
 ```
 
 The third argument sets measurement seconds (default 120, CI uses 30).
@@ -156,6 +156,14 @@ with the following prefixes contain one JSON object each.
   give the number, median and p99 of elapsed sleeps on delayed runs.
   Timer resolution and scheduling can affect those durations. The sleeps
   are included in both `wal_file_sync_us` and `wal_sync_us`.
+  Both versions report status counts, outcomes, periodic probe counts and
+  heartbeat lag. The candidate also reports query counts and per-phase
+  maxima. Missing baseline phase timings are blank in the CSV.
+- `CREDIT_STATUS_EVENT` includes the cell and repeat for each retained
+  non-ready or slow AMQP status probe. See the [timeline guide](diagnostics.md)
+  for phase overlap and sampling bounds. Count misses from `status_misses`
+  across runs. The bounded timeline may omit events and a ready reply can
+  exceed 750 ms.
 - `CREDIT_MEDIAN` (`medians`) reports each metric present in every repeat,
   its median across runs, the lowest sender Jain index and highest idle
   count. `worst` names the repeat responsible for each extreme. Report
@@ -191,19 +199,21 @@ is recorded as `publish_timeout_ms`. It does not change the measurement
 window, the Target recovery timeout or the separate queue drain check.
 A timeout or a disconnect still fails the run.
 
-### Isolating one scheduling or storage change
+### Isolating scheduling and polling costs
 
 For each control, prepare a fresh, disposable copy of the candidate at
 the **same commit** before compiling. Keep the normal candidate build.
 Set `CONTROL` to a row below, `COPY` to the new checkout and `OUT` to a
-fresh absolute path. The preparation script verifies the compiled source
-inputs and changes one expression in the copy. It refuses stacked changes.
+fresh absolute path. The preparation script checks that the compiler
+inputs match the candidate, then applies only the selected change. The
+runner checks the inputs again and verifies that Mix resolves distinct
+compiled Queue modules before launching the first comparison.
 
-| CONTROL | Changed behavior in the copy | Workload |
-| --- | --- | --- |
-| `no_wait` | Immediately post the flush message when the adaptive policy fires. Keep eligibility and its counter | +5 ms, 1 and 64 publishers |
-| `no_credit_limit` | Omit the lone Link quantum during consumer progress. Retain all hard limits and queue pressure accounting | +5 ms, 1 publisher |
-| `no_coalescing` | Write each append frame separately, keeping synchronization and compaction intact | Native, 1 and 64 publishers |
+| CONTROL | Changed behavior in the copy |
+| --- | --- |
+| `strict_barriers` | Flush the current group before Manager scheduling hints and watch acknowledgements. Operational status reads still share a committed boundary |
+| `no_followup` | Disable the optional consumer claim behind its outstanding retirement. Keep adaptive batching, ordinary claim rotation and publisher credit unchanged |
+| `no_poll` | Compile identical sources and set `GRAVITON_BENCH_STATUS_MS=0` only when running the control. Retain foreground status, drain checks and heartbeats |
 
 ```sh
 python3 -B scripts/qualification/ablation.py "$CONTROL" "$COPY"
@@ -211,8 +221,17 @@ python3 -B scripts/qualification/ablation.py "$CONTROL" "$COPY"
 TMPDIR="$DATA" bash scripts/qualification/publisher_windows.sh "$COPY" "$OUT" 30 --control "$CONTROL"
 ```
 
-All three use window 16 and five alternating pairs per cell. For a short
-wiring check use `--repeats 1`. The release and three ablation jobs can
+Each control runs five alternating pairs on native storage at 1×4, 1×16
+and 64×4 (publishers × window), plus 64×16 with a 5 ms sync delay. That
+makes 40 measurements per control. Pass `--sync-delay-ms 0` to select
+only native workloads, or append `--repeats 1` for a short wiring check.
+The runner pins the poll interval to 1,000 ms everywhere except the
+`no_poll` control. It verifies the reported interval and foreground
+reads in both builds. It requires at least one periodic probe on runs of
+three seconds or more with polling enabled, and zero in `no_poll`.
+A `no_followup` run with a grouped or deferred follow-up claim fails.
+
+The release and three ablation jobs can
 run on different hosts. Compare within each job only. Check file,
 checkpoint, directory, whole sync and injected delay distributions.
 `claim_in_group_count` and `claim_deferred_count` track successful

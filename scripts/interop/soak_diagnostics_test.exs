@@ -157,6 +157,26 @@ defmodule GravitonMQ.Interop.SoakDiagnosticsTest do
           timed_status(t, fn ->
             send(self(), :called)
             Process.sleep(760)
+
+            Timeline.observe(
+              [:graviton_mq, :amqp10, :status_query],
+              %{
+                duration: System.convert_time_unit(760_000, :microsecond, :native),
+                manager_duration: 0,
+                submission_duration: 0,
+                collection_duration: System.convert_time_unit(760_000, :microsecond, :native),
+                queue_wait_duration: System.convert_time_unit(25_000, :microsecond, :native),
+                barrier_duration: System.convert_time_unit(735_000, :microsecond, :native),
+                queries: 1,
+                unresponsive: 1,
+                started: 1,
+                completed: 0,
+                detail: @address
+              },
+              %{address: @address},
+              t
+            )
+
             queues(%{@address => :unresponsive})
           end)
         end
@@ -179,7 +199,13 @@ defmodule GravitonMQ.Interop.SoakDiagnosticsTest do
       report = Timeline.snapshot(t)
       assert report.status_unresponsive == 1 and report.status_over_750ms == 1
       assert report.status_max_us == elapsed
-      assert %{at_unix_us: poll_at} = Enum.find(report.events, &(&1.kind == :amqp_status))
+      assert report.status_query_count == 1
+      assert report.status_queue_wait_max_us == 25_000
+      assert report.status_barrier_max_us == 735_000
+      assert report.status_collection_max_us == 760_000
+
+      assert %{at_unix_us: poll_at, wal_syncs: 0, completed: 0, started: 1, unresponsive: 1} =
+               Enum.find(report.events, &(&1.kind == :amqp_status))
 
       assert %{at_unix_us: sync_at, file_us: 775_000} =
                Enum.find(report.events, &(&1.kind == :wal_sync))

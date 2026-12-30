@@ -4,7 +4,7 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
   @moduletag :capture_log
 
   alias GravitonMQ.Core.{CommitRef, Message, Outcome}
-  alias GravitonMQ.Runtime.AMQP10.{Config, Queue}
+  alias GravitonMQ.Runtime.AMQP10.{Config, Queue, StatusQuery}
 
   setup do
     Process.flag(:trap_exit, true)
@@ -1235,6 +1235,44 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     assert %{storage: :ready, ready: 3, inflight: 0} = Queue.status(open!(config))
   end
 
+  test "timed observations distinguish mailbox wait from a blocked directory sync", context do
+    {queue, exchange, control, _} = pause_directory_sync(context)
+    :ok = :sys.suspend(queue)
+    token = StatusQuery.token()
+    sent = System.monotonic_time()
+
+    {write, observed} =
+      try do
+        write = Queue.send_request(queue, exchange, command("a"))
+        observed = Queue.send_request(queue, exchange, :observe, token)
+        assert [] == :ets.lookup(exchange, {:entered, token})
+        {write, observed}
+      after
+        :ok = :sys.resume(queue)
+      end
+
+    assert_receive {:barrier, wal}, 5_000
+
+    try do
+      entered = :ets.lookup_element(exchange, {:entered, token}, 2)
+      assert entered >= sent
+      assert [] == :ets.lookup(exchange, {:completed, token})
+      assert [] == :ets.lookup(exchange, token)
+      assert :timeout = :gen_server.wait_response(elem(observed, 0), 0)
+    after
+      :ets.delete(control, :armed)
+      send(wal, :release)
+    end
+
+    assert {:known, {:ok, {:accepted_durable, ref}}} = response(exchange, write)
+    assert {:known, %{ready: 1, durable_through: ^ref}} = response(exchange, observed)
+
+    assert :ets.lookup_element(exchange, {:completed, token}, 2) >=
+             :ets.lookup_element(exchange, {:entered, token}, 2)
+
+    assert %{ready: 1} = Queue.request(queue, :pump_status)
+  end
+
   test "operational reads wait for the whole batch and tolerate an abandoned observer", context do
     {queue, exchange, control, _config} = pause_directory_sync(context)
     abandoned = :ets.new(:abandoned, [:public])
@@ -1247,7 +1285,7 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
           Queue.send_request(queue, exchange, command("a")),
           Queue.send_request(queue, exchange, :health),
           Queue.send_request(queue, exchange, :observe),
-          Queue.send_request(queue, abandoned, :observe),
+          Queue.send_request(queue, abandoned, :observe, StatusQuery.token()),
           Queue.send_request(queue, exchange, command("b"))
         ]
       after

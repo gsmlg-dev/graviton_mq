@@ -40,6 +40,46 @@ defmodule GravitonMQ.Runtime.AMQP10.BrokerPumpTest do
     refute_received {:pump_status, _, _}
   end
 
+  test "a blocked ticket retries only under soft pressure and keeps its original order" do
+    config = %{
+      max_pump_actions: 1,
+      profile: :local_durable,
+      publication_budgets: %{message_bytes: 1024}
+    }
+
+    queue = self()
+    key = {self(), 1, {"publisher", :receiver}}
+    ticket = {key, make_ref(), 77, {:publisher, {0, 77}}}
+    deadline = System.monotonic_time(:millisecond) + 5_000
+
+    for {space, bytes, closing, retry?} <- [
+          {1, 1024, nil, true},
+          {0, 1024, nil, false},
+          {1, 1023, nil, false},
+          {1, 1024, :closing, false}
+        ] do
+      {:ok, shell, _} = Broker.init(fn -> {config, self()} end)
+      state = data(shell)
+      status = %{ready: 2, consumers: 1, free_messages: space, free_bytes: bytes}
+      batch = %{token: make_ref(), keys: [ticket], status: status, again: nil}
+      row = {key, :unread, {queue, {true, deadline}, ticket}}
+      :ets.insert(state.routes, row)
+
+      state = %{
+        state
+        | status_batches: %{queue => batch},
+          connections: %{self() => %{closing: closing}},
+          consumer_progress: %{queue => deadline}
+      }
+
+      :ets.insert(shell.table, {:state, state})
+      assert {:noreply, ^shell} = Broker.handle_info({:pump_status, queue, batch.token}, shell)
+      assert is_reference(data(shell).retry_timer) == retry?
+      assert data(shell).status_batches == %{}
+      assert :ets.lookup(state.routes, key) == [row]
+    end
+  end
+
   test "an accepted delivery gets one optional claim, a deferral rejoins the ordered wave" do
     shell = settled_sender(@hint, %Outcome.Accepted{}, @credit)
     run_pump(shell)

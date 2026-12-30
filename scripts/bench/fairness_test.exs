@@ -52,10 +52,182 @@ defmodule GravitonMQBench.FairnessTest do
     assert summary.status_storage_error == 1
     assert summary.status_unresponsive == 1
     assert summary.status_unavailable == 1
+    assert summary.status_periodic_count == 0
+    assert summary.status_query_count == 0
+    refute Map.has_key?(summary, :status_manager_max_us)
     refute inspect(summary) =~ "sensitive-address"
     assert :ok = Timeline.stop(t)
     refute Process.alive?(t.timer)
     assert :undefined == :ets.info(t.table)
+  end
+
+  defp query(wait) do
+    native = fn n -> System.convert_time_unit(n, :microsecond, :native) end
+
+    %{
+      duration: native.(wait + 90),
+      manager_duration: native.(10),
+      submission_duration: native.(20),
+      collection_duration: native.(wait + 60),
+      queue_wait_duration: native.(wait),
+      barrier_duration: native.(50),
+      queries: 1,
+      started: 1,
+      completed: 1,
+      unresponsive: 0,
+      detail: "private"
+    }
+  end
+
+  test "per-call query phases, foreground and periodic probes remain separate" do
+    t = Timeline.start()
+    Observation.start(t)
+    on_exit(fn -> :telemetry.detach(Observation) end)
+    event = [:graviton_mq, :amqp10, :status_query]
+    owner = self()
+
+    poller =
+      Task.async(fn ->
+        Observation.status(
+          t,
+          "private",
+          fn ->
+            :telemetry.execute(event, %{query(350) | unresponsive: 1, completed: 0}, %{})
+            send(owner, :measured)
+
+            receive do
+              :continue -> {:ok, %{queues: %{"private" => :unresponsive}}}
+            end
+          end,
+          :periodic
+        )
+      end)
+
+    assert_receive :measured, 1_000
+    :telemetry.execute(event, query(999), %{})
+
+    Observation.status(t, "private", fn ->
+      :telemetry.execute(event, query(25), %{address: "private"})
+
+      for mode <- [:events, :opaque] do
+        :telemetry.execute([:graviton_mq, :wal, :sync], %{duration: 0, requests: 1}, %{
+          mode: mode,
+          status: :ok
+        })
+      end
+
+      {:error, :timeout}
+    end)
+
+    send(poller.pid, :continue)
+    Task.await(poller)
+
+    Observation.status(t, "private", fn ->
+      :telemetry.execute(event, %{query(1) | completed: "private"}, %{})
+      {:error, :not_running}
+    end)
+
+    report = Timeline.snapshot(t)
+    assert report.status_periodic_count == 1
+    assert report.status_count == 3 and report.status_query_count == 2
+    assert report.status_manager_max_us == 10 and report.status_submission_max_us == 20
+    assert report.status_collection_max_us == 410 and report.status_queue_wait_max_us == 350
+    assert report.status_barrier_max_us == 50
+    samples = Map.new(for %{kind: :amqp_status} = e <- report.events, do: {e.status, e})
+
+    assert %{source: :periodic, unresponsive: 1, completed: 0, queue_wait_us: 350, wal_syncs: 1} =
+             samples.unresponsive
+
+    assert %{
+             source: :foreground,
+             unresponsive: 0,
+             completed: 1,
+             queue_wait_us: 25,
+             query_us: 115,
+             wal_syncs: 1
+           } = samples.timeout
+
+    refute Map.has_key?(samples.error, :query_us)
+    refute inspect(report) =~ "private"
+    Timeline.stop(t)
+  end
+
+  test "concurrent status counters stay coherent and history fits the broker line" do
+    t = Timeline.start()
+    event = [:graviton_mq, :amqp10, :status_query]
+
+    for _ <- 1..4 do
+      Task.async(fn ->
+        for n <- 1..50 do
+          {_, _, fields} =
+            Timeline.measure_status(t, fn -> Timeline.observe(event, query(n), %{}, t) end)
+
+          Timeline.status(t, 750_001, :unresponsive, fields, :periodic)
+          counts = Timeline.snapshot(t)
+          assert counts.status_count == counts.status_query_count
+          assert counts.status_count == counts.status_periodic_count
+          assert counts.status_count == counts.status_over_750ms
+          assert counts.status_count == counts.status_unresponsive
+        end
+      end)
+    end
+    |> Task.await_many(10_000)
+
+    assert Timeline.snapshot(t).status_count == 200
+    assert Timeline.snapshot(t).status_queue_wait_max_us == 50
+    # Fill each WAL operation, error ring, queue deadline ring and status
+    # slot. Advance time synthetically through the last 24 s of a one-hour run.
+    for s <- 3_570..3_600 do
+      sample = %{t | origin: t.origin - s * 1_000_000}
+      d = System.convert_time_unit(9_999_999 - s, :microsecond, :native)
+
+      {_, _, fields} =
+        Timeline.measure_status(sample, fn ->
+          Timeline.observe(event, query(5_000_000), %{}, sample)
+        end)
+
+      Timeline.status(sample, 8_000_000 - s, :unresponsive, fields, :periodic)
+      Timeline.status(sample, 7_000_000 - s, :unresponsive, fields)
+
+      for op <- [:queue_deadline, :publication_recalled, :publication_abandoned] do
+        Timeline.observe(
+          [:graviton_mq, :amqp10, :stage],
+          %{duration: d},
+          %{operation: op},
+          sample
+        )
+      end
+
+      for mode <- [:opaque, :events], op <- [:append, :compact, :sync] do
+        m =
+          if op == :sync do
+            %{
+              duration: d,
+              wal_sync_duration: d,
+              queue_duration: d,
+              checkpoint_sync_duration: d,
+              directory_sync_duration: d
+            }
+          else
+            %{duration: d}
+          end
+
+        Timeline.observe([:graviton_mq, :wal, op], m, %{mode: mode, status: :ok}, sample)
+
+        Timeline.observe(
+          [:graviton_mq, :wal, op],
+          %{duration: d - 1},
+          %{mode: mode, status: :unknown_outcome},
+          sample
+        )
+      end
+    end
+
+    summary = Timeline.snapshot(%{t | origin: t.origin - 3_600_000_000})
+    assert Enum.count(summary.events, &(&1.kind == :amqp_status)) <= 24 + 1 + 8
+    # Leave space for heartbeats and non-timeline summary fields.
+    assert IO.iodata_length(:json.encode(summary)) < 52_000
+    Timeline.stop(t)
   end
 
   test "observations correlate WAL stages with deadlines without labels from the peer" do

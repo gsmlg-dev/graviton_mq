@@ -33,13 +33,21 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
 
   alias GravitonMQ.Core.{Message, MessageId}
   alias GravitonMQ.Queue.{Event, Machine, Publications}
-  alias GravitonMQ.Runtime.AMQP10.{Persistence, Publication, QueueRequests, Terminus}
+
+  alias GravitonMQ.Runtime.AMQP10.{
+    GroupPolicy,
+    Persistence,
+    Publication,
+    QueueRequests,
+    StatusQuery,
+    Terminus
+  }
+
   alias GravitonMQ.Core.Outcome
 
   @max_generation 18_446_744_073_709_551_615
   @max_observers 16
   @group_size 16
-  @slow_sync_us 4_000
   @group_bytes 8 * 1024 * 1024
 
   def start_link(argument) do
@@ -91,7 +99,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
           address: address,
           machine: machine,
           group: nil,
-          slow_syncs: 0,
+          sync_streaks: {0, 0},
           expiry_timer: nil,
           persistence: persistence,
           storage_failure: nil,
@@ -115,7 +123,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
           Persistence.close(data.persistence)
           {:stop, data.storage_failure}
         else
-          true = :ets.insert(table, {:state, data})
+          store(table, data)
           {:ok, %{table: table, wakeup: nil, group_marker: nil}}
         end
       else
@@ -139,10 +147,21 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
           put_result(table, token, %{storage: storage})
           {:reply, :ok, state}
 
+        {:ok, :pump_status} when is_nil(state.group_marker) ->
+          # A hint is valid only at this mailbox position and before expiry.
+          # A pending batch must still share or cross the normal barrier.
+          {deadline, hint} = :ets.lookup_element(state.table, :pump, 2)
+
+          if is_nil(deadline) or deadline > System.system_time(:millisecond) do
+            put_result(table, token, hint)
+            {:reply, :ok, state}
+          else
+            execute(:pump_status, {from, table, token}, state)
+          end
+
         {:ok, message} ->
-          data = :ets.lookup_element(state.table, :state, 2)
-          next = dispatch(message, {from, table, token}, data)
-          {:noreply, save(state, next)}
+          if message == :observe, do: StatusQuery.enter(table, token)
+          execute(message, {from, table, token}, state)
 
         :abandoned ->
           {:reply, :ok, state}
@@ -155,6 +174,12 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
       data = :ets.lookup_element(state.table, :state, 2)
       {:reply, {:error, :unsupported_command}, save(state, flush(data))}
     end)
+  end
+
+  defp execute(message, waiter, state) do
+    data = :ets.lookup_element(state.table, :state, 2)
+    next = dispatch(message, waiter, data)
+    {:noreply, save(state, next)}
   end
 
   # Stage adjacent one-event commands in mailbox order, including a claim of
@@ -395,23 +420,17 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     end
   end
 
-  # Spend at most one short timer on the leading edge of a burst.
-  # The queue must have both work and consumers to share the barrier.
-  # A fast sync, compaction-only result or missing sample resets the streak.
-  defp adaptive?(%{slow_syncs: 2} = data) do
-    map_size(data.consumers) - data.publishers >= 2 and data.machine.message_count >= 2
+  defp adaptive?(data) do
+    GroupPolicy.adaptive?(
+      data.sync_streaks,
+      map_size(data.consumers) - data.publishers,
+      data.machine
+    )
   end
 
-  defp adaptive?(_), do: false
-
   defp committed(data, persistence, machine) do
-    slow =
-      case persistence do
-        %{stats: %{sync_us: us}} when us >= @slow_sync_us -> min(data.slow_syncs + 1, 2)
-        _ -> 0
-      end
-
-    %{data | persistence: persistence, machine: machine, slow_syncs: slow}
+    streaks = GroupPolicy.sample(data.sync_streaks, persistence)
+    %{data | persistence: persistence, machine: machine, sync_streaks: streaks}
   end
 
   defp flush(%{group: nil} = data), do: data
@@ -829,13 +848,22 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
 
   defp call(_message, _from, state), do: {:reply, {:error, :unsupported_command}, state}
 
+  # Keep the committed scheduling fields beside the private queue state.
+  # Never install a speculative hint, even for a read-only pump request.
+  defp store(table, %{group: nil} = data) do
+    deadline = if data.expiry_timer, do: elem(data.expiry_timer, 0)
+    true = :ets.insert(table, [{:state, data}, {:pump, {deadline, scheduling_hint(data)}}])
+  end
+
+  defp store(table, data), do: :ets.insert(table, {:state, data})
+
   # Keep only opaque markers in the public shell. A read, watch_ack, timer
   # or full batch can commit a group before its wakeup reaches the head.
   # Leave at most one wakeup outstanding, even across many such barriers.
   # If the old one was delayed, re-arm immediately. Never stack timers.
   defp save(state, data) do
     if data.storage_failure, do: :ets.insert(state.table, {:failed, true})
-    true = :ets.insert(state.table, {:state, arm_expiry(data)})
+    store(state.table, arm_expiry(data))
     state = %{state | group_marker: data.group && data.group.marker}
 
     if is_nil(state.wakeup) and data.group != nil and data.group.adaptive do
@@ -1330,8 +1358,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   # Asynchronous form for the Manager and the status caller. `table` is a
   # `:public` table owned by the caller; the reply is only `:ok`, the result
   # stays in the table.
-  def send_request(queue, table, message) do
-    token = make_ref()
+  def send_request(queue, table, message, token \\ make_ref()) do
     true = :ets.insert(table, {token, {:request, message}})
     {:gen_server.send_request(queue, {:execute, table, token}), token}
   end
@@ -1363,6 +1390,12 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     end
   rescue
     ArgumentError -> :abandoned
+  end
+
+  defp put_result(table, {:observe, _} = token, result) do
+    :ets.insert(table, StatusQuery.result(token, result))
+  rescue
+    ArgumentError -> :ok
   end
 
   defp put_result(table, token, result) do

@@ -3,6 +3,8 @@ import argparse
 import json
 from pathlib import Path
 
+PHASES = ("manager", "submission", "collection", "queue_wait", "barrier")
+
 
 def require(condition, message):
     if not condition:
@@ -33,6 +35,21 @@ def check(summary, peers, durable):
     require(any(e["kind"] == "amqp_status" and e["status"] == "ready" and
                 e["duration_us"] == t["status_max_us"] for e in events),
             "missing AMQP status timing")
+    require(t.get("status_query_count") == t["status_count"] and
+            t.get("status_periodic_count") == 0, "incomplete status query coverage")
+    for sample in (e for e in events if e["kind"] == "amqp_status"):
+        require(sample["status"] == "ready" and sample.get("source") == "foreground" and
+                all(type(sample.get(key)) is int and sample[key] == 1
+                    for key in ("queries", "started", "completed")) and
+                sample.get("unresponsive") == 0, "incomplete status reply")
+        require(all(type(sample.get(key)) is int and sample[key] >= 0
+                    for key in ("wal_syncs", "query_us", "unresponsive")),
+                "missing status query or WAL timing")
+        for phase in PHASES:
+            value = sample.get(f"{phase}_us")
+            maximum = t.get(f"status_{phase}_max_us")
+            require(type(value) is int and type(maximum) is int and 0 <= value <= maximum,
+                    f"incomplete status phase {phase}")
     require(any(e["kind"] == "heartbeat_lag" for e in events), "missing VM wakeup timing")
     if durable:
         for mode in ("opaque", "events"):

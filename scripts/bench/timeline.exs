@@ -14,10 +14,41 @@ defmodule GravitonMQBench.Timeline do
     storage_error: :status_storage_error
   ]
   @stages [:queue_deadline, :publication_recalled, :publication_abandoned]
+  @query_times [
+    duration: :query_us,
+    manager_duration: :manager_us,
+    submission_duration: :submission_us,
+    collection_duration: :collection_us,
+    queue_wait_duration: :queue_wait_us,
+    barrier_duration: :barrier_us
+  ]
+  @query_counts [:queries, :started, :completed, :unresponsive]
+  @query_fields Keyword.keys(@query_times) ++ @query_counts
+  @maxima [
+    manager_us: :status_manager_max_us,
+    submission_us: :status_submission_max_us,
+    collection_us: :status_collection_max_us,
+    queue_wait_us: :status_queue_wait_max_us,
+    barrier_us: :status_barrier_max_us
+  ]
 
   def start do
     owner = self()
     table = :ets.new(__MODULE__, [:public, :set])
+    statuses = Map.new(@status_keys, fn {_, key} -> {key, 0} end)
+
+    :ets.insert(
+      table,
+      {:statuses,
+       Map.merge(statuses, %{
+         status_count: 0,
+         status_max_us: 0,
+         status_over_750ms: 0,
+         status_periodic_count: 0,
+         status_query_count: 0
+       })}
+    )
+
     origin = System.monotonic_time(:microsecond)
     t = %{table: table, origin: origin, unix: System.os_time(:microsecond)}
     timer = spawn(fn -> tick(t, Process.monitor(owner), origin) end)
@@ -56,6 +87,21 @@ defmodule GravitonMQBench.Timeline do
     recent(t, op, %{kind: op, duration_us: us(d)})
   end
 
+  # The runtime emits this synchronously in the caller. Match the enclosing
+  # probe, never the most recent event from some other caller or a health check.
+  def observe([:graviton_mq, :amqp10, :status_query], m, _meta, t) do
+    if Enum.all?(@query_fields, fn k -> is_integer(m[k]) and m[k] >= 0 end) do
+      fields =
+        Enum.reduce(@query_times, Map.take(m, @query_counts), fn {key, name}, fields ->
+          Map.put(fields, name, us(m[key]))
+        end)
+
+      :ets.update_element(t.table, {:query, self()}, {2, fields})
+    end
+
+    :ok
+  end
+
   def observe([:graviton_mq, :wal, op], %{duration: d} = m, %{mode: mode, status: status}, t)
       when op in [:sync, :append, :compact] and mode in [:events, :opaque] and
              status in [:ok, :unknown_outcome, :error] and is_integer(d) and d >= 0 do
@@ -69,6 +115,7 @@ defmodule GravitonMQBench.Timeline do
     now = System.monotonic_time(:microsecond)
     key = {kind, mode}
     duration = us(d)
+    if op == :sync and mode == :events, do: count(t, :syncs)
 
     fields = fn ->
       Enum.reduce(
@@ -102,25 +149,74 @@ defmodule GravitonMQBench.Timeline do
 
   def observe(_, _, _, _), do: :ok
 
-  def status(t, elapsed_us, outcome)
+  def measure_status(nil, call) do
+    {elapsed, result} = :timer.tc(call)
+    {elapsed, result, %{}}
+  end
+
+  def measure_status(t, call) do
+    :ets.insert(t.table, {{:query, self()}, %{}})
+    before = :ets.lookup_element(t.table, :syncs, 2, 0)
+    {elapsed, result} = :timer.tc(call)
+    syncs = :ets.lookup_element(t.table, :syncs, 2, 0) - before
+    fields = :ets.lookup_element(t.table, {:query, self()}, 2)
+    {elapsed, result, Map.put(fields, :wal_syncs, syncs)}
+  after
+    :ets.delete(t.table, {:query, self()})
+  end
+
+  def status(t, elapsed_us, outcome, fields \\ %{}, source \\ :foreground)
       when outcome in [:ready, :unresponsive, :unavailable, :timeout, :error, :storage_error] and
-             is_integer(elapsed_us) and elapsed_us >= 0 do
+             is_integer(elapsed_us) and elapsed_us >= 0 and source in [:foreground, :periodic] do
     now = System.monotonic_time(:microsecond)
-    count(t, @status_keys[outcome])
-    if elapsed_us > 750_000, do: count(t, :status_over_750ms)
-    peak(t, :amqp_status, now, elapsed_us, %{status: outcome})
+    fields = Map.merge(fields, %{status: outcome, source: source})
+    record_status(t, elapsed_us, fields)
+    peak(t, :amqp_status, now, elapsed_us, fields)
 
     if outcome != :ready or elapsed_us > 750_000 do
       recent(
         t,
         :status_miss,
-        %{kind: :amqp_status, duration_us: elapsed_us, status: outcome},
+        event(:amqp_status, elapsed_us, fields),
         now
       )
     end
 
     :ok
   end
+
+  # Foreground and periodic probes can complete concurrently with a snapshot.
+  # Publish the outcome, phase coverage and maxima in a single row.
+  defp record_status(t, elapsed, fields) do
+    old = :ets.lookup_element(t.table, :statuses, 2)
+    outcome = @status_keys[fields.status]
+
+    counts =
+      %{
+        old
+        | status_count: old.status_count + 1,
+          status_max_us: max(old.status_max_us, elapsed),
+          status_over_750ms: old.status_over_750ms + if(elapsed > 750_000, do: 1, else: 0),
+          status_periodic_count:
+            old.status_periodic_count + if(fields.source == :periodic, do: 1, else: 0)
+      }
+      |> Map.update!(outcome, &(&1 + 1))
+      |> record_phases(fields)
+
+    if :ets.select_replace(t.table, [{{:statuses, old}, [], [{:const, {:statuses, counts}}]}]) ==
+         0,
+       do: record_status(t, elapsed, fields)
+  end
+
+  defp record_phases(counts, %{query_us: _} = fields) do
+    counts = %{counts | status_query_count: counts.status_query_count + 1}
+
+    Enum.reduce(@maxima, counts, fn {field, key}, acc ->
+      Map.put(acc, key, max(Map.get(acc, key, 0), Map.fetch!(fields, field)))
+    end)
+  end
+
+  defp record_phases(counts, _fields), do: counts
 
   defp us(n), do: System.convert_time_unit(n, :native, :microsecond)
   defp count(t, key), do: :ets.update_counter(t.table, key, {2, 1}, {key, 0})
@@ -163,7 +259,6 @@ defmodule GravitonMQBench.Timeline do
     first = div(now - t.origin, 1_000_000) - @seconds + 1
     counts = for {k, n} <- rows, into: %{}, do: {k, n}
     maxima = for {{:max, k}, {_, d}, _} <- rows, into: %{}, do: {k, d}
-    statuses = Map.new(@status_keys, fn {_, key} -> {key, Map.get(counts, key, 0)} end)
 
     events =
       rows
@@ -184,15 +279,12 @@ defmodule GravitonMQBench.Timeline do
       |> Enum.sort()
       |> Enum.map(fn {at, item} -> Map.put(item, :at_unix_us, t.unix + (at - t.origin)) end)
 
-    Map.merge(statuses, %{
+    Map.merge(counts.statuses, %{
       start_unix_us: t.unix,
       elapsed_us: now - t.origin,
       events: events,
       heartbeat_count: Map.get(counts, :heartbeat_count, 0),
-      heartbeat_max_lag_us: Map.get(maxima, :heartbeat_lag, 0),
-      status_count: Enum.sum(Map.values(statuses)),
-      status_max_us: Map.get(maxima, :amqp_status, 0),
-      status_over_750ms: Map.get(counts, :status_over_750ms, 0)
+      heartbeat_max_lag_us: Map.get(maxima, :heartbeat_lag, 0)
     })
   end
 

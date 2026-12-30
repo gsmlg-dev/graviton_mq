@@ -213,6 +213,39 @@ defmodule GravitonMQ.Runtime.AMQP10.QueueTest do
     assert {:ok, :accepted_in_memory} = enqueue(queue, "live")
   end
 
+  test "an idle scheduling hint tracks committed capacity and rechecks due expiry" do
+    queue = queue!(max_messages: 1)
+
+    assert %{ready: 0, consumers: 0, free_messages: 1, adaptive: false} =
+             Queue.request(queue, :pump_status)
+
+    assert {:ok, _} = Queue.register(queue, "reader", self())
+    assert {:ok, :accepted_in_memory} = enqueue(queue, "live")
+    assert %{ready: 1, consumers: 1, free_messages: 0} = Queue.request(queue, :pump_status)
+
+    expiring = queue!(max_messages: 1)
+    exchange = :ets.new(:exchange, [:set, :public])
+    :ok = :sys.suspend(expiring)
+
+    {write, read} =
+      try do
+        message = {:enqueue, "gone", format(), %Message.Index{expires_at: 0}, false}
+
+        {Queue.send_request(expiring, exchange, message),
+         Queue.send_request(expiring, exchange, :pump_status)}
+      after
+        :ok = :sys.resume(expiring)
+      end
+
+    result = fn {request, token} ->
+      Queue.response(exchange, token, :gen_server.receive_response(request, 1_000))
+    end
+
+    assert {:known, {:ok, :accepted_in_memory}} = result.(write)
+    assert {:known, %{ready: 0, free_messages: 1}} = result.(read)
+    assert %{ready: 0, free_messages: 1} = Queue.request(expiring, :pump_status)
+  end
+
   test "a claim immediately following an already expired enqueue sees only live messages" do
     queue = queue!(max_messages: 1)
     assert {:ok, generation} = Queue.register(queue, "reader", self())

@@ -4,25 +4,25 @@ import argparse
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-RUNTIME = "apps/graviton_mq_runtime/lib/graviton_mq/runtime/amqp10/"
-# Keep the adaptive eligibility check, the queue pressure budget and the
-# compaction path intact. Only the variant named on the command line changes.
+QUEUE = Path("apps/graviton_mq_runtime/lib/graviton_mq/runtime/amqp10/queue.ex")
+# A strict scheduling barrier applies to both Manager requests. Removing their
+# grouped paths leaves the original flush-before-read and flush-before-ack
+# fallbacks intact. Operational status observations stay grouped in all builds.
 EDITS = {
-    "no_wait": (
-        RUNTIME + "queue.ex",
-        b"Process.send_after(self(), {:flush_group, state.group_marker}, 1)",
-        b"send(self(), {:flush_group, state.group_marker})",
+    "strict_barriers": (
+        (b"""  defp dispatch({:pump_ack, watcher}, waiter, %{group: %{ack: nil} = group} = data) do
+    %{data | group: %{group | ack: {watcher, waiter}}}
+  end
+
+""", b""),
+        (b"when kind in [:health, :observe, :pump_status]", b"when kind in [:health, :observe]"),
     ),
-    "no_credit_limit": (
-        RUNTIME + "publication_credit.ex",
-        b"max(4, @ready_per_consumer * consumers - status.ready)",
-        b"ceiling",
-    ),
-    "no_coalescing": (
-        "apps/graviton_mq_storage/lib/graviton_mq/storage/wal.ex",
-        b"(stage == :append_write and count == 1 and not is_nil(state.fault))",
-        b"(stage == :append_write and count == 1)",
-    ),
+    # Only the consumer's optional claim reads the adaptive scheduling hint.
+    # The queue still uses the same adaptive WAL policy and credit budgets.
+    "no_followup": ((b"|> Map.put(:adaptive, adaptive?(state))", b"|> Map.put(:adaptive, false)"),),
+    # Identical, independently compiled sources. Only the probe interval
+    # supplied at launch differs (see publisher_windows.py).
+    "no_poll": (),
 }
 
 
@@ -33,24 +33,24 @@ def sources(tree):
 
 
 def check(control, tree, *, prepare=False, root=ROOT):
-    path, before, after = EDITS[control]
-    target = tree / path
-    if tree.resolve() == root.resolve() or target.resolve() != tree.resolve() / path:
+    target = tree / QUEUE
+    if tree.resolve() == root.resolve() or target.resolve() != tree.resolve() / QUEUE:
         raise ValueError("use a separate, non-symlinked control checkout")
-    if target.samefile(root / path) or target.stat().st_nlink != 1:
+    if target.samefile(root / QUEUE) or target.stat().st_nlink != 1:
         raise ValueError("control source must have its own copy")
     files = sources(root)
-    if Path(path) not in files or sources(tree) != files:
+    if QUEUE not in files or sources(tree) != files:
         raise ValueError("mismatched control source file list")
-    original = (root / path).read_bytes()
-    if original.count(before) != 1:
-        raise ValueError(f"expected exactly one {control} edit in {path}")
-    changed = original.replace(before, after)
+    changed = (root / QUEUE).read_bytes()
+    for before, after in EDITS[control]:
+        if changed.count(before) != 1:
+            raise ValueError(f"expected exactly one occurrence of each {control} edit in {QUEUE}")
+        changed = changed.replace(before, after)
     for file in sorted(files):
-        expected = changed if file == Path(path) and not prepare else (root / file).read_bytes()
+        expected = changed if file == QUEUE and not prepare else (root / file).read_bytes()
         if (tree / file).read_bytes() != expected:
             raise ValueError(f"unexpected control source for {control}: {file}")
-    if prepare:
+    if prepare and EDITS[control]:
         target.write_bytes(changed)
         check(control, tree, root=root)
 
@@ -61,4 +61,4 @@ if __name__ == "__main__":
     parser.add_argument("checkout", type=Path)
     args = parser.parse_args()
     check(args.control, args.checkout, prepare=True)
-    print(f"Prepared {args.control} in {args.checkout / EDITS[args.control][0]}")
+    print(f"Prepared {args.control} in {args.checkout}")

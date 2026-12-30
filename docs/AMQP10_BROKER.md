@@ -461,17 +461,20 @@ mix all four in FIFO order. The limit is 16 requests, an 8 MiB budget
 or available log headroom, whichever comes
 first. Claims also charge their retained reply and crash-release reservation.
 Ordinarily an idle consumer proceeds directly and a group posts an
-immediate flush message. The queue adapts when all three conditions hold
-at group admission.
+immediate flush message. At group admission, at least two consumer leases
+must be registered, excluding publishing Targets, to delay a flush.
+Either of the following conditions then activates a single 1 ms timer.
 
-- Two consecutive successful event commits each spent at least 4 ms
-  synchronizing the WAL, checkpoint and directory.
-- The committed queue contains at least two messages, including claims.
-- At least two consumer leases are registered, excluding publishing Targets.
+- The last two successful event commits each spent at least 4 ms
+  synchronizing the WAL, checkpoint and directory. At least two committed
+  messages remain, including claims.
+- The last four such commits each spent at least 800 µs synchronizing.
+  At least two messages remain **ready**. This longer streak keeps a queue
+  holding only in-flight claims off this path.
 
-The queue then requests one 1 ms timer for the group. This is a scheduling
-target. Actual wait depends on the mailbox and scheduler. A fast commit or
-a commit without a timing sample resets the streak. A no-op preserves it.
+A faster commit resets the corresponding streak. A commit with no timing
+sample resets both. A no-op preserves both. The timer is a scheduling
+target and actual wait depends on the mailbox and scheduler.
 There is at most one flush wakeup per queue. Each group has a unique marker.
 A stale wakeup re-arms the current group immediately without splitting it
 or starting a second timer. Full batches, direct `Queue.status/1` and
@@ -482,7 +485,11 @@ barrier first. Large individual events retain the configured record limit.
 During ordinary scheduling the Manager needs a fresh view of available
 capacity and demand. A `:pump_status` hint can share a group with
 [operational queries](TELEMETRY.md). It reflects the entire committed
-group after expiry. It skips the publication age scan. One pending
+group after expiry. It skips the publication age scan. Between groups the
+queue reads the compact fields from its private table at the request's
+mailbox position. Each committed state replaces those fields. A due
+expiry requires a sweep and a fresh hint. Public status still visits
+the owner and reports a missing response explicitly. One pending
 `:pump_ack` can wait for the same commit. The queue sends any notification,
 clears the watch and replies to the Manager, which schedules another wave.
 A second acknowledgement forces a barrier. An empty single-credit claim
@@ -497,7 +504,7 @@ group. Applications must reconcile uncertain outcomes.
 
 ### Sharing a retirement with the next claim
 
-When the slow-sync policy is active and ready messages outnumber consumers,
+When adaptive waiting is active and ready messages outnumber consumers,
 one ordinary, non-recoverable receiver can use fresh credit after an
 Accepted outcome to request another claim behind that retirement. The
 Manager checks Session and Link capacity and excludes drain. The queue
@@ -562,6 +569,14 @@ remaining per-grant ceiling by P, with a minimum of one if capacity allows.
 The Manager counts active Links even while they settle. This keeps a
 fast Link from consuming a slow Link's share every round. Ordinary Links
 still receive one slot at a time. There is no cross-queue delivery order.
+
+An already deferred ordinary publisher can stay blocked using only its
+current ticket, deadline and queue pressure. The Manager verifies the
+queue, Link identity and original ticket in its private route index.
+A closing connection or full queue needs no extra retry timer. Every
+possible grant still reloads the active route and checks capacity,
+Session and Connection budgets and older eligible tickets. A pressure
+check cannot issue demand by itself.
 
 While consumers make progress, the Manager defers new publisher credit at
 two ready messages per registered consumer. A durable queue also defers at

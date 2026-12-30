@@ -89,9 +89,9 @@ protocol_options = if protocol == "mqtt", do: [mqtt: mqtt], else: [amqp10: amqp1
 {:ok, instance} =
   GravitonMQ.start_link([name: nil, runtime_supervisor_name: nil] ++ protocol_options)
 
-amqp_status = fn ->
+amqp_status = fn source ->
   call = fn -> GravitonMQ.amqp10_status(instance) end
-  if timeline, do: Observation.status(timeline, address, call), else: call.()
+  if timeline, do: Observation.status(timeline, address, call, source), else: call.()
 end
 
 metrics = fn ->
@@ -105,7 +105,7 @@ status = fn ->
 
     Map.take(status, [:profile, :storage, :connections, :sessions, :pending_deliveries, :prepared])
   else
-    {:ok, status} = amqp_status.()
+    {:ok, status} = amqp_status.(:foreground)
 
     queue =
       case Map.fetch!(status.queues, address) do
@@ -150,7 +150,7 @@ end
 {mqtt_port, amqp_port} =
   if protocol == "mqtt", do: {port.("mqtt"), 0}, else: {0, port.("amqp")}
 
-poller = if timeline, do: Observation.poll(interval, amqp_status)
+poller = if timeline, do: Observation.poll(interval, fn -> amqp_status.(:periodic) end)
 IO.puts("READY #{System.pid()} #{mqtt_port} #{amqp_port}")
 
 Stream.repeatedly(fn -> IO.gets("") end)
@@ -171,7 +171,7 @@ Stream.repeatedly(fn -> IO.gets("") end)
     started = Timeline.now_unix_us(timeline)
 
     counters =
-      case amqp_status.() do
+      case amqp_status.(:foreground) do
         {:ok, status} ->
           counts = Map.take(status, [:connections, :links, :queue_requests, :queue_fences])
 

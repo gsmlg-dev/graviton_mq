@@ -9,11 +9,11 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd -P)
-source_root=$(cd "${1:?pass a compiled v0.4.0, v0.5.0, v0.5.1, v0.6.0, v0.7.0, v0.8.0, v0.9.0, v0.10.0, v0.11.0 or v0.12.0 checkout}" && pwd -P)
+source_root=$(cd "${1:?pass a compiled v0.4.0, v0.5.0, v0.5.1, v0.6.0, v0.7.0, v0.8.0, v0.9.0, v0.10.0, v0.11.0, v0.12.0 or v0.13.0 checkout}" && pwd -P)
 target=$(cat "$root/VERSION")
 baseline=$(cat "$source_root/VERSION")
-if [[ ! "$baseline" =~ ^0\.(4\.0|5\.[01]|6\.0|7\.0|8\.0|9\.0|10\.0|11\.0|12\.0)$ || "$target" == "$baseline" ]]; then
-  echo "Expected v0.4.0, v0.5.0, v0.5.1, v0.6.0, v0.7.0, v0.8.0, v0.9.0, v0.10.0, v0.11.0 or v0.12.0 and a different target version" >&2
+if [[ ! "$baseline" =~ ^0\.(4\.0|5\.[01]|6\.0|7\.0|8\.0|9\.0|10\.0|11\.0|12\.0|13\.0)$ || "$target" == "$baseline" ]]; then
+  echo "Expected v0.4.0, v0.5.0, v0.5.1, v0.6.0, v0.7.0, v0.8.0, v0.9.0, v0.10.0, v0.11.0, v0.12.0 or v0.13.0 and a different target version" >&2
   exit 1
 fi
 

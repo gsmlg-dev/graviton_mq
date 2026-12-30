@@ -3,6 +3,7 @@
 import argparse
 import csv
 import json
+import os
 import subprocess
 from io import StringIO
 from pathlib import Path
@@ -11,9 +12,10 @@ from statistics import median
 import ablation
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSIONS = ("0.12.0", "0.13.0")
+VERSIONS = ("0.13.0", "0.14.0")
 REPEATS = 5
 CONTROLS = ("release", *ablation.EDITS)
+CONTROL_CELLS = ((1, 4, 0), (1, 16, 0), (64, 4, 0), (64, 16, 5))
 PUBLISHERS = (64, 1)
 WINDOWS = (16, 1, 4)
 CELL = ("n", "publish_window", "sync_delay_ms", "seconds")
@@ -38,12 +40,11 @@ def runtime(variant):
 def matrix(counts, sync_delay_ms, window=None, control="release"):
     if control != "release":
         require(control in ablation.EDITS, "unknown control")
-        delay = 0 if control == "no_coalescing" else 5
-        require(sync_delay_ms in (5, delay) and window in (None, 16), "fixed ablation delay and window")
-        allowed = (1,) if control == "no_credit_limit" else PUBLISHERS
-        selected = [n for n in counts if n in allowed]
-        require(selected, "unsupported ablation publisher count")
-        return [(n, 16, delay) for n in selected]
+        require(sync_delay_ms in (0, 5), "fixed ablation delays")
+        selected = [(n, k, d) for n, k, d in CONTROL_CELLS
+                    if n in counts and (window is None or k == window) and d <= sync_delay_ms]
+        require(selected, "unsupported ablation workload")
+        return selected
     require(0 <= sync_delay_ms <= 1000, "sync delay must be in 0..1000 ms")
     delays = (0, sync_delay_ms) if sync_delay_ms else (0,)
     windows = (window,) if window else WINDOWS
@@ -63,11 +64,22 @@ def schedule(cells, control="release", repeats=REPEATS):
 
 STATUS = ("status_ready", "status_unresponsive", "status_unavailable", "status_timeout",
           "status_error", "status_storage_error")
+PHASES = ("status_manager_max_us", "status_submission_max_us", "status_collection_max_us",
+          "status_queue_wait_max_us", "status_barrier_max_us")
 
 
-def timeline_metrics(timeline):
+def poll_interval(variant):
+    return 0 if variant == "no_poll" else 1000
+
+
+def timeline_metrics(timeline, variant, seconds):
     counts = {key: timeline[key] for key in STATUS + (
-        "status_count", "status_max_us", "status_over_750ms", "status_interval_ms")}
+        "status_count", "status_max_us", "status_over_750ms", "status_interval_ms",
+        "status_periodic_count", "status_query_count")}
+    if runtime(variant) == VERSIONS[-1]:
+        counts.update({key: timeline[key] for key in PHASES})
+    else:
+        require(counts["status_query_count"] == 0, "unexpected baseline query phases")
     for source, prefix in ((timeline, "broker_"), (timeline["driver"], "driver_")):
         for key in ("heartbeat_count", "heartbeat_max_lag_us"):
             counts[prefix + key] = source[key]
@@ -75,12 +87,25 @@ def timeline_metrics(timeline):
     require(all(type(v) is int and v >= 0 for v in counts.values()), "invalid timeline")
     require(counts["status_count"] == sum(counts[key] for key in STATUS)
             and counts["status_ready"] > 0, "incomplete status timeline")
+    require(counts["status_over_750ms"] <= counts["status_count"], "invalid status overruns")
+    require(counts["status_interval_ms"] == poll_interval(variant), "wrong status interval")
+    periodic = counts["status_periodic_count"]
+    require(periodic < counts["status_count"], "missing foreground status")
+    if variant == "no_poll":
+        require(periodic == 0, "unexpected periodic status")
+    elif seconds >= 3:
+        require(periodic > 0, "missing periodic status")
+    if runtime(variant) == VERSIONS[-1]:
+        # A call failing before Manager discovery may have no phase timings.
+        optional = counts["status_timeout"] + counts["status_error"]
+        require(counts["status_count"] - optional <= counts["status_query_count"]
+                <= counts["status_count"], "incomplete status query phases")
     # A slow status can still be ready. Count it separately from failed probes.
     counts["status_misses"] = counts["status_count"] - counts["status_ready"]
     return counts
 
 
-def storage_metrics(broker, total, variant, delay):
+def storage_metrics(broker, total, delay):
     syncs = broker["sync_requests"]["count"]
     require(syncs > 0 and all(broker[key]["count"] == syncs for key in SYNC),
             "incomplete WAL sync stages")
@@ -123,7 +148,7 @@ def storage_metrics(broker, total, variant, delay):
     require(writes["count"] == appends["count"] and
             appends["count"] <= writes["total"] <= records,
             "invalid WAL write counts")
-    if delay or variant == "no_coalescing":
+    if delay:
         require(writes["total"] == records, "expected per-record writes")
     elif records > appends["count"]:
         require(writes["total"] < records, "no coalesced writes for small WAL batches")
@@ -183,11 +208,10 @@ def sample(document, n, k, delay, variant, repeat, seconds, control="release"):
     )}
     result.update(repeat=repeat, seconds=seconds, starts=starts, completions=completed,
                   control=control, variant=variant)
-    if "timeline" in broker or version == VERSIONS[-1]:
-        require("timeline" in broker, "missing timeline")
-        result.update(timeline_metrics(broker["timeline"]))
+    require("timeline" in broker, "missing timeline")
+    result.update(timeline_metrics(broker["timeline"], variant, seconds))
     result.update(row["drain"])
-    result.update(storage_metrics(broker, total, variant, delay))
+    result.update(storage_metrics(broker, total, delay))
     result["median_grant"] = broker["publisher_grant_size"]["p50"]
     for field in LATENCIES + TRANSFER:
         require(row[field]["count"] == starts, f"incomplete {field}")
@@ -208,6 +232,9 @@ def sample(document, n, k, delay, variant, repeat, seconds, control="release"):
         result["median_waiters"] = broker["queue_status_waiters"]["p50"]
     for op in ("claim_in_group", "claim_deferred"):
         result[op + "_count"] = broker.get(op + "_us", {"count": 0})["count"]
+    if variant == "no_followup":
+        require(result["claim_in_group_count"] == result["claim_deferred_count"] == 0,
+                "unexpected follow-up claim")
     result["max_pending"] = broker["pending_publications"]["max"]
     result["max_ready"] = broker["ready_count"]["max"]
     return result
@@ -219,7 +246,7 @@ LOW = ("throughput", "completions", "consume_rate", "publisher_min_rate", "publi
        "fast_jain")
 HIGH = LATENCIES + TRANSFER + (
     "publisher_max_gap_us", "drain_us", "syncs_per_publish", "writes_per_record",
-    "status_misses", "status_over_750ms", "status_max_us",
+    "status_misses", "status_over_750ms", "status_max_us", *PHASES,
     "broker_heartbeat_max_lag_us", "driver_heartbeat_max_lag_us", "wal_sync_us",
     "wal_sync_max_us", "wal_file_sync_us", "checkpoint_sync_us", "directory_sync_us",
 )
@@ -291,7 +318,8 @@ def emit_csv(summary):
         "seconds", "completions", "throughput", "consume_rate", *LATENCIES, *TRANSFER,
         "publisher_jain", "publisher_max_gap_us", "drain_us", "syncs_per_publish",
         "writes_per_record", "wal_sync_p50_us", "wal_sync_us", "injected_sync_us",
-        "status_count", "status_max_us", "status_over_750ms",
+        "status_count", "status_max_us", "status_over_750ms", "status_interval_ms",
+        "status_periodic_count", "status_query_count", *PHASES,
         "status_misses", "broker_heartbeat_max_lag_us", "driver_heartbeat_max_lag_us",
         "claim_in_group_count", "claim_deferred_count",
     )
@@ -361,6 +389,17 @@ def failure_details(document):
     return summary
 
 
+def emit_status_events(document, result):
+    # Keep individual phase timings for non-ready and slow observations.
+    # The bounded event list may cover fewer queries than the full counters.
+    timeline = document["results"][0]["broker"]["timeline"]
+    for event in timeline["events"]:
+        if event["kind"] == "amqp_status" and (
+                event["status"] != "ready" or event["duration_us"] > 750_000):
+            identity = {key: result[key] for key in CELL + ("control", "variant", "repeat")}
+            emit("STATUS_EVENT", dict(identity, event=event))
+
+
 def measure(args, trees, cells):
     samples, failures = [], []
     for n, k, delay, variant, repeat in schedule(cells, args.control, args.repeats):
@@ -379,12 +418,14 @@ def measure(args, trees, cells):
                 "--data-dir", args.data.resolve(), "--out", directory,
             ]
             directory.mkdir()
+            env = dict(os.environ, GRAVITON_BENCH_STATUS_MS=str(poll_interval(variant)))
             with (directory / "benchmark.log").open("w") as log:
-                code = subprocess.run(command, cwd=trees[variant], stdout=log,
+                code = subprocess.run(command, cwd=trees[variant], env=env, stdout=log,
                                       stderr=subprocess.STDOUT).returncode
             document = json.loads((directory / "results.json").read_text())
             require(code == 0, f"benchmark exited with {code}")
             result = sample(document, n, k, delay, variant, repeat, args.seconds, args.control)
+            emit_status_events(document, result)
             emit("RESULT", result)
             samples.append(result)
         except (OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError) as error:
@@ -395,6 +436,19 @@ def measure(args, trees, cells):
             emit("FAILURE", failure)
             failures.append(failure)
     return report(samples, failures, cells, args.control, args.repeats)
+
+
+def check_builds(trees):
+    # MIX_BUILD_PATH and symlinks can point distinct source trees at the same
+    # compiled module. Resolve it with exactly the Mix options used for a run.
+    command = ["mix", "run", "--no-compile", "--no-start", "-e",
+               'IO.puts("BENCH_QUEUE=" <> List.to_string(:code.which(GravitonMQ.Runtime.AMQP10.Queue)))']
+    beams = []
+    for tree in trees.values():
+        lines = subprocess.check_output(command, cwd=tree, text=True).splitlines()
+        path, = [line.removeprefix("BENCH_QUEUE=") for line in lines if line.startswith("BENCH_QUEUE=")]
+        beams.append(Path(path))
+    require(not beams[0].samefile(beams[1]), "use separately compiled benchmark builds")
 
 
 def main():
@@ -420,6 +474,7 @@ def main():
         ablation.check(args.control, args.baseline)
     counts = [args.publishers] if args.publishers else PUBLISHERS
     cells = matrix(counts, args.sync_delay_ms, args.window, args.control)
+    check_builds(trees)
     args.out.mkdir()
     summary = measure(args, trees, cells)
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")

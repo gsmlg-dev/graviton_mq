@@ -7,7 +7,16 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   alias GravitonMQ.AMQP10.Error, as: ProtocolError
   alias GravitonMQ.Core.Message, as: CoreMessage
   alias GravitonMQ.Core.Outcome, as: CoreOutcome
-  alias GravitonMQ.Runtime.AMQP10.{Connection, PublicationCredit, Queue, QueueRequests, Terminus}
+
+  alias GravitonMQ.Runtime.AMQP10.{
+    Connection,
+    PublicationCredit,
+    Queue,
+    QueueRequests,
+    StatusQuery,
+    Terminus
+  }
+
   alias GravitonMQ.Runtime.Telemetry
 
   # A busy Connection may miss one capacity query; its routes are retried after
@@ -38,27 +47,39 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   # unfenced queue concurrently under one deadline, so a stuck queue is
   # reported as :unresponsive and delays neither the caller nor the Manager.
   # Queue pids never leave this function.
-  def status(owner, started \\ now(), kind \\ :status)
+  def status(owner, started \\ {:native, System.monotonic_time()}, kind \\ :status)
       when is_pid(owner) and kind in [:status, :health] do
-    deadline = started + @status_deadline
+    {origin, deadline} =
+      case started do
+        {:native, time} ->
+          {time, System.convert_time_unit(time, :native, :millisecond) + @status_deadline}
+
+        ms ->
+          {System.convert_time_unit(ms, :millisecond, :native), ms + @status_deadline}
+      end
+
     # The Manager writes into this exchange, so it must never be deleted
     # before that write: should this caller die, the table passes to the
     # Manager, which deletes it.
     table = :ets.new(__MODULE__, [:set, :public, {:heir, owner, :amqp10_status}])
     token = make_ref()
-    :ok = call_status(owner, table, token, kind)
+    :ok = call_status(owner, table, token, kind, origin)
+    manager = System.monotonic_time()
 
     try do
       [{^token, result}] = :ets.take(table, token)
 
       # Operational and pump reads may share the next committed boundary.
       # Explicit Queue.status/1 and recovery probes remain FIFO barriers.
-      observation = if kind == :status, do: :observe, else: :health
-
       requests =
-        for {address, {:queue, queue}} <- result.queues,
-            into: %{},
-            do: {address, Queue.send_request(queue, table, observation)}
+        for {address, {:queue, queue}} <- result.queues, into: %{} do
+          sent = System.monotonic_time()
+          token = if kind == :status, do: StatusQuery.token(), else: make_ref()
+          message = if kind == :status, do: :observe, else: :health
+          {address, {Queue.send_request(queue, table, message, token), sent}}
+        end
+
+      submitted = System.monotonic_time()
 
       queues =
         Map.new(result.queues, fn
@@ -66,11 +87,26 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
             {address, :unavailable}
 
           {address, {:queue, _}} ->
-            {address, queue_status(table, Map.fetch!(requests, address), deadline)}
+            {request, _} = Map.fetch!(requests, address)
+            {address, queue_status(table, request, deadline)}
         end)
 
       status = %{result | queues: queues}
-      if kind == :status, do: Telemetry.amqp_status(status)
+
+      if kind == :status do
+        StatusQuery.emit(
+          origin,
+          manager,
+          submitted,
+          System.monotonic_time(),
+          requests,
+          queues,
+          table
+        )
+
+        Telemetry.amqp_status(status)
+      end
+
       status
     after
       :ets.delete(table)
@@ -81,11 +117,12 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   # a late status handler finds it intact; the Manager deletes it when the
   # ETS-TRANSFER arrives, after that handler. The exit is kept: a timed-out
   # status is never a result.
-  defp call_status(owner, table, token, kind) do
+  defp call_status(owner, table, token, kind, origin) do
     GenServer.call(owner, {kind, table, token}, 5_000)
   catch
     :exit, reason ->
       hand_over(table, owner)
+      if kind == :status, do: StatusQuery.failed(origin)
       exit(reason)
   end
 
@@ -1916,14 +1953,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     {keys, remaining} = Enum.split(batch.keys, state.config.max_pump_actions)
 
     state =
-      Enum.reduce(keys, state, fn {key, token, order, _}, state ->
-        case route(state, key) do
-          %{queue: ^queue, token: ^token, credit_order: ^order} = route ->
-            elem(continue_route(state, key, batch.status, route), 0)
-
-          _ ->
-            state
-        end
+      Enum.reduce(keys, state, fn ticket, state ->
+        pump_ticket(state, queue, ticket, batch.status)
       end)
 
     Telemetry.stage(:pump_status, started, length(keys))
@@ -1937,6 +1968,38 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     else
       send(self(), {:pump_status, queue, batch.token})
       %{state | status_batches: Map.put(state.status_batches, queue, %{batch | keys: remaining})}
+    end
+  end
+
+  # A ticket already waiting on queue pressure often loses many consecutive
+  # rounds under fan-in. Consult the current compact index first. We can skip
+  # a second full route copy only for an unchanged ticket still deferred.
+  # Every possible grant goes through the normal live route and budget checks.
+  defp pump_ticket(state, queue, {key, _, _, {:publisher, _}} = ticket, status) do
+    case :ets.lookup_element(state.routes, key, 3, nil) do
+      {^queue, {true, due}, ^ticket} when is_integer(due) ->
+        route = %{queue: queue, credit_due: due}
+
+        cond do
+          closing?(state, elem(key, 0)) or full?(state, status) -> state
+          PublicationCredit.decide(state, route, status, now()) == :defer -> retry_pump(state)
+          true -> run_ticket(state, queue, ticket, status)
+        end
+
+      _ ->
+        run_ticket(state, queue, ticket, status)
+    end
+  end
+
+  defp pump_ticket(state, queue, ticket, status), do: run_ticket(state, queue, ticket, status)
+
+  defp run_ticket(state, queue, {key, token, order, _}, status) do
+    case route(state, key) do
+      %{queue: ^queue, token: ^token, credit_order: ^order} = route ->
+        elem(continue_route(state, key, status, route), 0)
+
+      _ ->
+        state
     end
   end
 
@@ -2032,6 +2095,10 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     end
   end
 
+  defp full?(state, status) do
+    status.free_messages < 1 or status.free_bytes < state.config.publication_budgets.message_bytes
+  end
+
   # Full queues can still accept agreed outcomes. Resumed bodies undergo
   # normal admission. Both paths share Session and Connection reservations.
   defp pump_publisher(state, key, route, status) do
@@ -2047,8 +2114,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
         # ordinary ticket is collected when this wave finishes.
         {state, false}
 
-      status.free_messages < 1 or
-          status.free_bytes < state.config.publication_budgets.message_bytes ->
+      full?(state, status) ->
         {block_publisher(state, key, route), false}
 
       true ->
@@ -2750,7 +2816,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
        when map_size(route.publishing) == 0 do
     if map_size(route.resume_publications) > 0,
       do: :direct,
-      else: {route.queue, route.credit_blocked, waiter(route)}
+      else: {route.queue, {route.credit_blocked, route.credit_due}, waiter(route)}
   end
 
   defp index(_), do: :inactive
@@ -2758,7 +2824,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   defp direct_keys(state), do: :ets.select(state.routes, [{{:"$1", :_, :direct}, [], [:"$1"]}])
 
   defp publisher_waiters(state) do
-    :ets.select(state.routes, [{{:_, :_, {:"$1", :"$2", :"$3"}}, [], [{{:"$1", :"$2", :"$3"}}]}])
+    :ets.select(state.routes, [
+      {{:_, :_, {:"$1", {:"$2", :_}, :"$3"}}, [], [{{:"$1", :"$2", :"$3"}}]}
+    ])
   end
 
   defp route(state, key), do: :ets.lookup_element(state.routes, key, 2, nil)

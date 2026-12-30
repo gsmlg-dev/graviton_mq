@@ -103,6 +103,12 @@ estimate the start of an operation.
    valid response observed after a scheduling pause. The broker verdict
    still decides the probe result. An unusable queue reply fails immediately
    even if the measured public call took less than 750 ms.
+   The 0.14.0 checker requires a matching runtime query for each successful
+   probe. Look at `manager_us`, `submission_us` and `collection_us` on the
+   same `amqp_status` event. Compare `queue_wait_us` and `barrier_us` with
+   `started` and `completed` to distinguish missing queue observations
+   from slow replies. The [phase guide](../bench/diagnostics.md)
+   explains the overlapping intervals and `wal_syncs` completion count.
 2. Check `timeline.events` near `failed_at_unix_us`. A `queue_deadline`
    is a Manager request that reached classification. An unexecuted publish
    can be withdrawn at its own deadline (`publication_recalled`) or during

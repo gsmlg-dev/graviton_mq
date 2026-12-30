@@ -1,5 +1,13 @@
 # Capability and qualification matrix
 
+## [0.14.0 GitHub source release](releases/0.14.0.md)
+
+| Area | Available | Boundary |
+| --- | --- | --- |
+| [AMQP scheduling](AMQP10_BROKER.md#local-durable-queues) | Two sync-cost thresholds, compact committed hints and pressure checks for deferred tickets | One timer per group. No increase in credit, group size or timeouts |
+| [Operational status](TELEMETRY.md#amqp-status-query-timing) | Caller timings, queue entry and completion coverage, maximum queue wait and barrier spans | A blocked queue can still miss its deadline. Unfinished spans stop at collection |
+| [Qualification](qualification/2026-12-31-phase14.md) | Five alternating pairs per workload, three isolated controls, eleven upgrade baselines | Host-specific performance, no physical power loss or multi-node qualification |
+
 ## [0.13.0 GitHub source release](releases/0.13.0.md)
 
 | Area | Available | Boundary |

@@ -10,17 +10,20 @@ from unittest.mock import patch
 
 import ablation
 from publisher_windows import (
-    LATENCIES, PUBLISHERS, SYNC, TRANSFER, VERSIONS, aggregate, comparison, emit_csv, matrix, measure,
-    report, sample, schedule, variants,
+    LATENCIES, PHASES, PUBLISHERS, SYNC, TRANSFER, VERSIONS, aggregate, comparison, emit_csv,
+    check_builds, emit_status_events, matrix, measure, report, sample, schedule, variants,
 )
 
 
-def timeline():
-    return dict(status_count=20, status_ready=19, status_unresponsive=1, status_max_us=799000,
-                status_timeout=0, status_storage_error=0, status_error=0, status_unavailable=0,
-                status_over_750ms=2, status_interval_ms=1000,
-                heartbeat_count=100, heartbeat_max_lag_us=3000,
-                driver=dict(heartbeat_count=101, heartbeat_max_lag_us=4567), events=[])
+def timeline(version=VERSIONS[-1]):
+    counts = dict(status_count=20, status_ready=19, status_unresponsive=1, status_max_us=799000,
+                  status_timeout=0, status_storage_error=0, status_error=0, status_unavailable=0,
+                  status_over_750ms=2, status_interval_ms=1000, status_periodic_count=16,
+                  status_query_count=0, heartbeat_count=100, heartbeat_max_lag_us=3000,
+                  driver=dict(heartbeat_count=101, heartbeat_max_lag_us=4567), events=[])
+    if version == VERSIONS[-1]:
+        counts.update(status_query_count=20, **{key: 600 for key in PHASES})
+    return counts
 
 
 def histogram(count, p50, p99):
@@ -52,8 +55,7 @@ def document(version, delay=0):
         row["broker"][field] = histogram(42, 6000, 8000)
     if delay:
         row["broker"]["injected_sync_us"] = histogram(42, 5100, 5900)
-    if version == VERSIONS[-1]:
-        row["broker"]["timeline"] = timeline()
+    row["broker"]["timeline"] = timeline(version)
     return dict(profile="fairness", accounting_version=2, results=[row],
                 environment=dict(measure_ms=40000, warmup_ms=1000))
 
@@ -143,61 +145,134 @@ class MatrixTest(unittest.TestCase):
                 sample(doc, 8, 16, 0, v, 1, 40)
 
     def test_control_cells_and_identity(self):
-        for control, expected in [
-            ("no_wait", [(64, 16, 5), (1, 16, 5)]),
-            ("no_credit_limit", [(1, 16, 5)]),
-            ("no_coalescing", [(64, 16, 0), (1, 16, 0)]),
-        ]:
+        self.assertEqual(set(ablation.EDITS), {"strict_barriers", "no_followup", "no_poll"})
+        for control in ablation.EDITS:
+            expected = [(1, 4, 0), (1, 16, 0), (64, 4, 0), (64, 16, 5)]
             cells = matrix(PUBLISHERS, 5, control=control)
             self.assertEqual(cells, expected)
+            self.assertEqual(matrix(PUBLISHERS, 0, control=control), expected[:-1])
+            self.assertEqual(matrix([1], 0, 4, control), [(1, 4, 0)])
             runs = list(schedule(cells, control))
-            self.assertEqual(len(runs), 10 * len(expected))
+            self.assertEqual(len(runs), 40)
             self.assertEqual([r[3] for r in runs[:2]], [control, VERSIONS[-1]])
             for index in range(0, len(runs), 2):
                 _, _, _, variant, repeat = runs[index]
                 self.assertNotEqual(variant, runs[index + 1][3])
                 if repeat > 1:
                     self.assertNotEqual(variant, runs[index - 2 * len(cells)][3])
-        with self.assertRaisesRegex(ValueError, "publisher count"):
-            matrix([64], 5, control="no_credit_limit")
+        with self.assertRaisesRegex(ValueError, "unsupported ablation"):
+            matrix([64], 0, 16, "no_poll")
         with self.assertRaisesRegex(ValueError, "fixed ablation"):
-            matrix([1], 10, control="no_wait")
+            matrix([1], 10, control="strict_barriers")
 
-    def test_ablation_changes_exactly_one_compiled_source_and_cannot_stack(self):
-        for control, (path, before, after) in ablation.EDITS.items():
+    def test_only_prescribed_edits_allowed_and_control_must_be_independent(self):
+        path = ablation.QUEUE
+        source = (ablation.ROOT / path).read_bytes()
+        for control, edits in ablation.EDITS.items():
             with tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp) / "candidate"
                 tree = Path(tmp) / "control"
                 for directory in (root, tree):
-                    for name in ablation.EDITS.values():
-                        target = directory / name[0]
-                        target.parent.mkdir(exist_ok=True, parents=True)
-                        target.write_bytes((ablation.ROOT / name[0]).read_bytes())
+                    target = directory / path
+                    target.parent.mkdir(parents=True)
+                    target.write_bytes(source)
                 ablation.check(control, tree, prepare=True, root=root)
-                self.assertEqual((tree / path).read_bytes(),
-                                 (root / path).read_bytes().replace(before, after))
+                expected = source
+                for before, after in edits:
+                    expected = expected.replace(before, after)
+                self.assertEqual((tree / path).read_bytes(), expected)
+                self.assertEqual(expected == source, control == "no_poll")
                 ablation.check(control, tree, root=root)
                 with self.assertRaisesRegex(ValueError, "separate"):
                     ablation.check(control, root, prepare=True, root=root)
-                for other in ablation.EDITS:
-                    with self.assertRaisesRegex(ValueError, "unexpected control"):
-                        ablation.check(other, tree, prepare=True, root=root)
-                (tree / path).write_bytes((root / path).read_bytes() + before)
-                (root / path).write_bytes((tree / path).read_bytes())
-                with self.assertRaisesRegex(ValueError, "exactly one"):
-                    ablation.check(control, tree, prepare=True, root=root)
+                if edits:
+                    for other in ablation.EDITS:
+                        with self.assertRaisesRegex(ValueError, "unexpected control"):
+                            ablation.check(other, tree, prepare=True, root=root)
+                (tree / path).write_bytes(source + b"# extra change")
+                with self.assertRaisesRegex(ValueError, "unexpected control"):
+                    ablation.check(control, tree, root=root)
+                for before, _ in edits:
+                    (tree / path).write_bytes(source + before)
+                    (root / path).write_bytes(source + before)
+                    with self.assertRaisesRegex(ValueError, "exactly one"):
+                        ablation.check(control, tree, prepare=True, root=root)
 
-    def test_no_coalescing_requires_one_write_per_record_only_in_control(self):
+    @patch("publisher_windows.subprocess.check_output")
+    def test_distinct_sources_cannot_share_compiled_beams(self, lookup):
+        with tempfile.TemporaryDirectory() as tmp:
+            a, b = Path(tmp) / "a.beam", Path(tmp) / "b.beam"
+            a.touch()
+            b.symlink_to(a)
+            lookup.side_effect = [f"BENCH_QUEUE={path}" for path in (a, b, a, b)]
+            trees = dict(zip(VERSIONS, ("a", "b")))
+            with self.assertRaisesRegex(ValueError, "separately compiled"):
+                check_builds(trees)
+            b.unlink()
+            b.touch()
+            check_builds(trees)
+
+    def test_no_followup_requires_zero_claim_attempts_and_keeps_write_coalescing(self):
+        for op in ("claim_in_group_us", "claim_deferred_us"):
+            doc = document(VERSIONS[-1])
+            doc["results"][0]["broker"][op] = dict(count=1)
+            with self.assertRaisesRegex(ValueError, "unexpected follow-up"):
+                sample(doc, 8, 16, 0, "no_followup", 1, 40, "no_followup")
+        doc = document(VERSIONS[-1])
+        doc["results"][0]["broker"]["append_write_calls"].update(total=400)
+        with self.assertRaisesRegex(ValueError, "no coalesced"):
+            sample(doc, 8, 16, 0, "no_followup", 1, 40, "no_followup")
+
+    def test_poll_interval_and_actual_probe_counts_match_variant(self):
+        version = VERSIONS[-1]
+        for variant, interval, periodic in (("no_poll", 1000, 0), ("no_poll", 0, 1),
+                                             (version, 1000, 0), (version, 0, 0),
+                                             (version, 1000, 20)):
+            doc = document(version)
+            doc["results"][0]["broker"]["timeline"].update(
+                status_interval_ms=interval, status_periodic_count=periodic)
+            with self.assertRaisesRegex(ValueError, "status"):
+                sample(doc, 8, 16, 0, variant, 1, 40, "no_poll")
+
+    @patch.dict("os.environ", GRAVITON_BENCH_STATUS_MS="333")
+    @patch("sys.stdout", new_callable=StringIO)
+    @patch("publisher_windows.subprocess.run")
+    def test_poll_override_applies_only_to_its_control_in_both_orders(self, run, out):
+        control, version = variants("no_poll")
+
+        def fake_run(command, cwd, env, stdout, stderr):
+            doc = document(version)
+            if cwd == control:
+                doc["results"][0]["broker"]["timeline"].update(
+                    status_interval_ms=0, status_periodic_count=0)
+            (command[-1] / "results.json").write_text(json.dumps(doc))
+            return SimpleNamespace(returncode=0)
+
+        run.side_effect = fake_run
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(control=control, seconds=40, data=Path(tmp), out=Path(tmp),
+                                   repeats=2)
+            summary = measure(args, {control: control, version: version}, [(8, 16, 0)])
+        self.assertEqual(summary["failures"], [])
+        launches = [(call.kwargs["cwd"], call.kwargs["env"]["GRAVITON_BENCH_STATUS_MS"])
+                    for call in run.call_args_list]
+        self.assertEqual(launches, [(control, "0"), (version, "1000"),
+                                   (version, "1000"), (control, "0")])
+
+    @patch("sys.stdout", new_callable=StringIO)
+    def test_only_nonready_or_slow_status_events_keep_raw_stage_timings(self, out):
         version = VERSIONS[-1]
         doc = document(version)
-        with self.assertRaisesRegex(ValueError, "per-record"):
-            sample(doc, 8, 16, 0, "no_coalescing", 1, 40, "no_coalescing")
-        doc["results"][0]["broker"]["append_write_calls"].update(total=400)
-        result = sample(doc, 8, 16, 0, "no_coalescing", 1, 40, "no_coalescing")
-        self.assertEqual(result["runtime_version"], version)
-        self.assertEqual(result["variant"], "no_coalescing")
-        with self.assertRaisesRegex(ValueError, "no coalesced"):
-            sample(doc, 8, 16, 0, version, 1, 40, "no_coalescing")
+        events = [dict(kind="heartbeat_lag", duration_us=800000),
+                  dict(kind="amqp_status", status="ready", duration_us=750000),
+                  dict(kind="amqp_status", status="ready", duration_us=750001, wal_syncs=2),
+                  dict(kind="amqp_status", status="unresponsive", duration_us=749999)]
+        doc["results"][0]["broker"]["timeline"]["events"] = events
+        emit_status_events(doc, sample(doc, 8, 16, 0, version, 1, 40))
+        rows = [json.loads(line.removeprefix("CREDIT_STATUS_EVENT "))
+                for line in out.getvalue().splitlines()]
+        self.assertEqual([row["event"] for row in rows], events[2:])
+        self.assertEqual([row["variant"] for row in rows], [version, version])
 
     def test_timeline_independent_overruns_and_heartbeats(self):
         version = VERSIONS[-1]
@@ -210,18 +285,29 @@ class MatrixTest(unittest.TestCase):
             lambda b: b.pop("timeline"),
             lambda b: b["timeline"].update(status_count=21),
             lambda b: b["timeline"].update(heartbeat_count=0),
+            lambda b: b["timeline"].update(status_over_750ms=21),
+            lambda b: b["timeline"].update(status_query_count=19),
+            lambda b: b["timeline"].update(status_barrier_max_us=-1),
             lambda b: b["timeline"]["driver"].update(heartbeat_count=0),
             lambda b: b["wal_sync_us"].update(p95=9999),
         ):
             doc = document(version)
             mutate(doc["results"][0]["broker"])
-            for variant in (version, "no_wait"):
+            for variant in (version, "strict_barriers"):
                 with self.assertRaises(ValueError):
-                    sample(doc, 8, 16, 0, variant, 1, 40, "no_wait")
+                    sample(doc, 8, 16, 0, variant, 1, 40, "strict_barriers")
         doc = document(VERSIONS[0])
-        self.assertNotIn("status_count", sample(doc, 8, 16, 0, VERSIONS[0], 1, 40))
-        doc["results"][0]["broker"]["timeline"] = timeline()
-        self.assertEqual(sample(doc, 8, 16, 0, VERSIONS[0], 1, 40)["status_count"], 20)
+        baseline = sample(doc, 8, 16, 0, VERSIONS[0], 1, 40)
+        self.assertEqual(baseline["status_count"], 20)
+        self.assertEqual(baseline["status_query_count"], 0)
+        self.assertNotIn("status_barrier_max_us", baseline)
+        doc["results"][0]["broker"].pop("timeline")
+        with self.assertRaisesRegex(ValueError, "missing timeline"):
+            sample(doc, 8, 16, 0, VERSIONS[0], 1, 40)
+        doc = document(version)
+        doc["results"][0]["broker"]["timeline"].update(
+            status_unresponsive=0, status_timeout=1, status_query_count=19)
+        self.assertEqual(sample(doc, 8, 16, 0, version, 1, 40)["status_misses"], 1)
 
     def test_medians_ratios_worst_replicates_and_nonblocking_targets(self):
         previous, current = VERSIONS
@@ -236,10 +322,10 @@ class MatrixTest(unittest.TestCase):
             ])
         medians = [aggregate(group) for group in groups]
         ratios = comparison(medians, zip(*groups))
-        self.assertEqual(ratios["vs_0.12.0"]["throughput"], 0.95)
-        self.assertEqual(ratios["vs_0.12.0"]["accept_latency_us"], 0.6)
-        self.assertIsNone(ratios["vs_0.12.0"]["pre_transfer_us"])
-        self.assertEqual(ratios["vs_0.12.0"]["e2e_latency_us"], 0.6)
+        self.assertEqual(ratios["vs_0.13.0"]["throughput"], 0.95)
+        self.assertEqual(ratios["vs_0.13.0"]["accept_latency_us"], 0.6)
+        self.assertIsNone(ratios["vs_0.13.0"]["pre_transfer_us"])
+        self.assertEqual(ratios["vs_0.13.0"]["e2e_latency_us"], 0.6)
         self.assertEqual(ratios["targets"], dict(jain_ge_0_99=False,
                                                  throughput_ge_95pct_control=True,
                                                  p99s_below_control=True,
@@ -256,12 +342,13 @@ class MatrixTest(unittest.TestCase):
     @patch("publisher_windows.emit")
     def test_complete_controls_are_not_grouped_by_shared_runtime_version(self, emit):
         for control in ablation.EDITS:
-            delay = 0 if control == "no_coalescing" else 5
+            delay = 5
             samples = []
             for variant in variants(control):
                 doc = document(VERSIONS[-1], delay)
-                if variant == "no_coalescing":
-                    doc["results"][0]["broker"]["append_write_calls"]["total"] = 400
+                if variant == "no_poll":
+                    doc["results"][0]["broker"]["timeline"].update(
+                        status_interval_ms=0, status_periodic_count=0)
                 samples.append(sample(doc, 8, 16, delay, variant, 1, 40, control))
             summary = report(samples, [], [(8, 16, delay)], control, 1)
             self.assertEqual([s["variant"] for s in summary["medians"]], [control, VERSIONS[-1]])
@@ -280,6 +367,7 @@ class MatrixTest(unittest.TestCase):
                                    out.getvalue().splitlines()))
         self.assertEqual([r["claim_in_group_count"] for r in rows], ["0", "45", "", "45"])
         self.assertEqual([r["claim_deferred_count"] for r in rows], ["0", "9", "", "9"])
+        self.assertEqual([r["status_barrier_max_us"] for r in rows], ["", "600", "", "600"])
         self.assertEqual(rows[2]["status"], "failed")
         self.assertEqual(rows[2]["wal_sync_us"], "")
         self.assertEqual(rows[3]["repeat"], "median")
@@ -287,7 +375,8 @@ class MatrixTest(unittest.TestCase):
     @patch("sys.stdout", new_callable=StringIO)
     @patch("publisher_windows.subprocess.run")
     def test_failed_or_missing_runs_are_preserved_and_not_averaged(self, run, out):
-        def fake_run(command, cwd, stdout, stderr):
+        def fake_run(command, cwd, env, stdout, stderr):
+            self.assertEqual(env["GRAVITON_BENCH_STATUS_MS"], "1000")
             run_no = run.call_count
             directory = command[-1]
             print("output from benchmark", file=stdout)

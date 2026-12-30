@@ -18,6 +18,7 @@ client IDs, topics, reason strings, payloads or raw exception details.
 | `[:mqtt, :transition]` | duration, count, connections, sessions, prepared, writes | operation, storage, status |
 | `[:mqtt, :status]` | connections, sessions, retained, pending_deliveries, prepared | empty |
 | `[:amqp10, :status]` | connections, links, suspended_links, waiting_publishers, deferred_publishers, publication_slots, operations, queue_requests, queue_fences, queues, unavailable, unresponsive, storage_failures, consumers, publishers, pending_publications, accepted_publications, partial_publications, publication_bytes, oldest_publication_ms, messages, ready, inflight, bytes | empty |
+| `[:amqp10, :status_query]` | duration, manager_duration, submission_duration, collection_duration, queue_wait_duration, barrier_duration, queries, started, completed, unresponsive | empty |
 | `[:amqp10, :transition]` | duration, count | operation, phase |
 | `[:amqp10, :client_transfer]` | monotonic_time, count | empty |
 | `[:amqp10, :stage]` | duration, count | operation |
@@ -123,6 +124,37 @@ submissions for frames in that request. The count excludes checkpoint
 and compaction writes. It cannot establish the number of kernel calls
 or device operations. Omission denotes an unobserved value. Compare the
 sum of calls with the sum of records over the same successful appends.
+
+## AMQP status query timing
+
+Since 0.14.0 a full status read that reaches the Manager call emits
+`[:graviton_mq, :amqp10, :status_query]` on the calling process.
+Health probes skip it. An earlier failure to discover the instance or
+its listeners can leave only the outer call result. A Manager exit
+emits the elapsed Manager interval with zero requests and preserves
+the exit. Continue to check the public return value and storage status.
+
+All durations use native units. The first three intervals partition
+`duration` up to the end of collection, before calling handlers.
+
+| Measurement | Interval |
+| --- | --- |
+| `manager_duration` | Public discovery, listener information and the Manager call |
+| `submission_duration` | Obtaining the Manager result and submitting concurrent queue reads |
+| `collection_duration` | Gathering results under the original shared deadline |
+| `queue_wait_duration` | Maximum time from sending a queue request to the queue taking it |
+| `barrier_duration` | Maximum time from queue entry through preparing its committed result, including any group wait, synchronization and expiry work |
+
+`queries` counts submitted reads, excluding fenced queues. `started` and
+`completed` count entry and result stamps visible through the end of
+collection. A missing entry extends the observed wait to that cutoff.
+An entry without a result extends the observed barrier to the cutoff.
+`unresponsive` counts missing results in the returned status. Each queue
+has one pair of stamps in the caller's transient exchange. Stamps never
+replace a reply, change a deadline or expose a queue identity. The two
+maxima can refer to different queues and overlap the first three
+intervals. Use [per-call samples](../scripts/bench/diagnostics.md) for
+WAL completion counts and time correlation.
 
 ## Durable queue and storage timing
 

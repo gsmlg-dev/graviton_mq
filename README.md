@@ -413,6 +413,14 @@ CI runs the same substantive checks with Elixir 1.18.4 and OTP 28.5.0.1.
 
 ## Releases and Hex packages
 
+[0.14.0](docs/releases/0.14.0.md) adapts AMQP batching to sustained
+sync cost and ready work, and avoids copying complete queues and blocked
+publisher routes for repeated scheduling decisions. The
+[status event](docs/TELEMETRY.md#amqp-status-query-timing) separates
+Manager, submission and collection time from work at each queue.
+See [qualification](docs/qualification/2026-12-31-phase14.md) for the
+paired native and delayed storage comparisons.
+
 [0.13.0](docs/releases/0.13.0.md) lets an AMQP queue share a durable
 commit with scheduling reads and an eligible consumer's next claim.
 The [qualification procedure](docs/qualification/2026-12-31-phase13.md)

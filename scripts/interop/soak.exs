@@ -41,7 +41,12 @@ defmodule GravitonMQ.Interop.Soak do
 
     try do
       run_id = make_ref()
-      observed = [[:graviton_mq, :amqp10, :stage] | wal_events()]
+
+      observed = [
+        [:graviton_mq, :amqp10, :stage],
+        [:graviton_mq, :amqp10, :status_query] | wal_events()
+      ]
+
       :ok = :telemetry.attach_many(run_id, observed, &Timeline.observe/4, timeline)
 
       try do

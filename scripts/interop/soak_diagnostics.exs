@@ -27,9 +27,15 @@ defmodule GravitonMQ.Interop.SoakDiagnostics do
   # Keep the broker APIs' own deadlines and never substitute a previous
   # snapshot. Run the same checks during startup, sampling, drain and reopen.
   def inspect_brokers!(address, mqtt_status, amqp_status, timeline \\ nil) do
-    {mqtt, mqtt_us} = timed!(:mqtt_status, mqtt_status)
+    {mqtt_us, result} = :timer.tc(mqtt_status)
+    mqtt = checked!(:mqtt_status, result, mqtt_us)
     if mqtt.storage != :ready, do: fail!(:mqtt_status, :storage_error)
-    {amqp, amqp_us} = timed!(:amqp_status, amqp_status)
+    probe = Timeline.measure_status(timeline, amqp_status)
+    inspect_amqp!(address, mqtt, mqtt_us, timeline, probe)
+  end
+
+  defp inspect_amqp!(address, mqtt, mqtt_us, timeline, {amqp_us, result, phases}) do
+    amqp = checked!(:amqp_status, result, amqp_us)
     manager = counters!(amqp, @manager, :amqp_status, amqp_us)
 
     queue =
@@ -60,7 +66,7 @@ defmodule GravitonMQ.Interop.SoakDiagnostics do
       status_us: %{mqtt: mqtt_us, amqp: amqp_us}
     }
 
-    if timeline, do: Timeline.status(timeline, amqp_us, :ready)
+    if timeline, do: Timeline.status(timeline, amqp_us, :ready, phases)
     {status, mqtt.listeners, amqp.listeners}
   rescue
     error in __MODULE__ ->
@@ -74,7 +80,7 @@ defmodule GravitonMQ.Interop.SoakDiagnostics do
               :error
           end
 
-        Timeline.status(timeline, error.elapsed_us, outcome)
+        Timeline.status(timeline, error.elapsed_us, outcome, phases)
       end
 
       reraise error, __STACKTRACE__
@@ -91,12 +97,10 @@ defmodule GravitonMQ.Interop.SoakDiagnostics do
     end)
   end
 
-  defp timed!(source, probe) do
-    {elapsed, result} = :timer.tc(probe)
-
+  defp checked!(source, result, elapsed) do
     case result do
       {:ok, status} when is_map(status) ->
-        {status, elapsed}
+        status
 
       {:error, reason}
       when reason in [:not_running, :timeout, :mqtt_not_enabled, :amqp10_not_enabled] ->
