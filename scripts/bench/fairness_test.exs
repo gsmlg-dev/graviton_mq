@@ -6,7 +6,152 @@ ExUnit.start()
 
 defmodule GravitonMQBench.FairnessTest do
   use ExUnit.Case
-  alias GravitonMQBench.{Fairness, Histogram, Observation, TransferTiming}
+  alias GravitonMQ.AMQP10.Outcome
+  alias GravitonMQBench.{Fairness, Histogram, Observation, Timeline, TransferTiming}
+
+  test "publisher failures retain definitive outcomes across peer detach" do
+    for {outcome, category} <- [
+          {%Outcome.Released{}, :released},
+          {%Outcome.Rejected{}, :rejected},
+          {%Outcome.Modified{}, :modified}
+        ] do
+      result = {:error, {:outcome_known, outcome, {:peer_detach, nil}}}
+      assert Observation.publication_category(result) == category
+      assert Observation.publication_category({:ok, outcome}) == category
+    end
+
+    assert Observation.publication_category({:unknown, :timeout}) == :unknown
+    result = {:error, {:outcome_known, %Outcome.Accepted{}, :timeout}}
+    assert Observation.publication_category(result) == :publication_error
+  end
+
+  test "status delay and unresponsive responses are separate measurements" do
+    t = Timeline.start()
+    assert Observation.poll(0, fn -> flunk("disabled") end) == nil
+    Timeline.status(t, 750_000, :ready)
+    Timeline.status(t, 750_001, :ready)
+    assert Timeline.snapshot(t).status_over_750ms == 1
+
+    for value <- [:unresponsive, :unavailable, %{storage: :failed}] do
+      reply = {:ok, %{queues: %{"sensitive-address" => value}}}
+      assert Observation.status(t, "sensitive-address", fn -> reply end) == reply
+    end
+
+    for reason <- [:timeout, :not_running] do
+      reply = {:error, reason}
+      assert Observation.status(t, "sensitive-address", fn -> reply end) == reply
+    end
+
+    summary = Timeline.snapshot(t)
+    assert summary.status_count == 7
+    assert summary.status_ready == 2
+    assert summary.status_max_us >= 750_001
+    assert summary.status_over_750ms >= 1
+    assert summary.status_timeout == 1
+    assert summary.status_error == 1
+    assert summary.status_storage_error == 1
+    assert summary.status_unresponsive == 1
+    assert summary.status_unavailable == 1
+    refute inspect(summary) =~ "sensitive-address"
+    assert :ok = Timeline.stop(t)
+    refute Process.alive?(t.timer)
+    assert :undefined == :ets.info(t.table)
+  end
+
+  test "observations correlate WAL stages with deadlines without labels from the peer" do
+    t = Timeline.start()
+    table = Observation.start(t)
+    on_exit(fn -> :telemetry.detach(Observation) end)
+    native = fn n -> System.convert_time_unit(n, :microsecond, :native) end
+    event = [:graviton_mq, :wal, :sync]
+
+    :telemetry.execute(
+      event,
+      %{
+        duration: native.(500_000),
+        requests: 1,
+        queue_duration: native.(20),
+        wal_sync_duration: native.(300_000),
+        checkpoint_sync_duration: native.(120_000),
+        directory_sync_duration: native.(80_000)
+      },
+      %{mode: :events, status: :ok, address: "never-copy"}
+    )
+
+    Timeline.observe(
+      event,
+      %{duration: 0, queue_duration: "never-copy"},
+      %{
+        mode: :opaque,
+        status: :unknown_outcome,
+        detail: "never-copy"
+      },
+      t
+    )
+
+    for op <- [:queue_deadline, :publication_recalled, :publication_abandoned], n <- 1..22 do
+      :telemetry.execute([:graviton_mq, :amqp10, :stage], %{duration: native.(n), count: 1}, %{
+        operation: op,
+        address: "never-copy"
+      })
+    end
+
+    events = Timeline.snapshot(t).events
+    assert events == Enum.sort_by(events, & &1.at_unix_us)
+
+    assert Enum.any?(
+             events,
+             &match?(
+               %{
+                 kind: :wal_sync,
+                 mode: :events,
+                 status: :ok,
+                 wait_us: 20,
+                 duration_us: 500_000,
+                 file_us: 300_000,
+                 checkpoint_us: 120_000,
+                 directory_us: 80_000
+               },
+               &1
+             )
+           )
+
+    assert Enum.any?(
+             events,
+             &match?(%{kind: :wal_sync, mode: :opaque, status: :unknown_outcome}, &1)
+           )
+
+    assert Observation.snapshot(table)["queue_deadline_us"].count == 22
+
+    for op <- [:queue_deadline, :publication_recalled, :publication_abandoned] do
+      assert for(%{kind: ^op, duration_us: d} <- events, do: d) == Enum.to_list(15..22)
+    end
+
+    refute IO.iodata_to_binary(:json.encode(events)) =~ "never-copy"
+    Timeline.stop(t)
+  end
+
+  test "WAL peaks survive expiry while time buckets and error samples stay bounded" do
+    t = Timeline.start()
+    event = [:graviton_mq, :wal, :sync]
+    native = fn n -> System.convert_time_unit(n, :microsecond, :native) end
+    meta = %{mode: :events, status: :ok}
+
+    # Advance the bucket index without sleeping or changing the host clock.
+    for s <- 0..60 do
+      sample = %{t | origin: t.origin - s * 1_000_000}
+      Timeline.observe(event, %{duration: native.(1000 - s)}, meta, sample)
+      Timeline.observe(event, %{duration: native.(s)}, %{meta | status: :error}, sample)
+    end
+
+    current = Timeline.snapshot(%{t | origin: t.origin - 60_000_000})
+    assert Enum.count(current.events, &(&1.kind == :wal_sync)) <= 24 + 1 + 8
+    summary = Timeline.snapshot(%{t | origin: t.origin - 100_000_000})
+    rows = for %{kind: :wal_sync} = row <- summary.events, do: row
+    assert for(%{status: :ok, duration_us: n} <- rows, do: n) == [1000]
+    assert for(%{status: :error, duration_us: n} <- rows, do: n) == Enum.to_list(53..60)
+    Timeline.stop(t)
+  end
 
   test "a single observer routes first Transfers by client PID and detaches after the run" do
     event = [:graviton_mq, :amqp10, :client_transfer]

@@ -474,17 +474,45 @@ target. Actual wait depends on the mailbox and scheduler. A fast commit or
 a commit without a timing sample resets the streak. A no-op preserves it.
 There is at most one flush wakeup per queue. Each group has a unique marker.
 A stale wakeup re-arms the current group immediately without splitting it
-or starting a second timer. Full batches, internal reads, watch ACKs,
-multi-claims, other settlements, disconnects, maintenance timers, monitors
-and due expiry still cross the barrier first. Public
-[operational queries](TELEMETRY.md) can share the next committed snapshot. Large individual events
-still use the configured record limit.
+or starting a second timer. Full batches, direct `Queue.status/1` and
+`Queue.watch_ack/2`, recovery probes, multi-claims, other settlements,
+disconnects, maintenance timers, monitors and due expiry cross the
+barrier first. Large individual events retain the configured record limit.
+
+During ordinary scheduling the Manager needs a fresh view of available
+capacity and demand. A `:pump_status` hint can share a group with
+[operational queries](TELEMETRY.md). It reflects the entire committed
+group after expiry. It skips the publication age scan. One pending
+`:pump_ack` can wait for the same commit. The queue sends any notification,
+clears the watch and replies to the Manager, which schedules another wave.
+A second acknowledgement forces a barrier. An empty single-credit claim
+uses a request slot without emitting a record. It sees the prefix at its
+original position even when later enqueues join the group.
 
 Enqueues in the same group share the last durable CommitRef. A successful
 claim, settlement or watcher notification waits for the same sync boundary.
 Uncertain writes freeze that queue. A publishing Connection closes without
 an outcome. Recovery can replay a complete prefix of a partially written
 group. Applications must reconcile uncertain outcomes.
+
+### Sharing a retirement with the next claim
+
+When the slow-sync policy is active and ready messages outnumber consumers,
+one ordinary, non-recoverable receiver can use fresh credit after an
+Accepted outcome to request another claim behind that retirement. The
+Manager checks Session and Link capacity and excludes drain. The queue
+checks the original delivery and generation against committed state and
+requires its removal in the current adaptive group. The new claim must
+leave at least one ready message and one in-flight slot per registered
+consumer in aggregate. The queue checks lease ownership, exclusions,
+expiry and log headroom again. These checks do not reserve particular
+messages for individual consumers.
+
+A miss consumes no message or credit. The Link returns to the normal
+rotation. On success the retirement and claim still produce two ordered
+WAL records. Delivery waits for their shared sync and another capacity
+check. A follow-up claim cannot trigger another shortcut. Recovery,
+sparse arrivals and drain continue through the ordinary rotation.
 
 ### Publisher scheduling
 

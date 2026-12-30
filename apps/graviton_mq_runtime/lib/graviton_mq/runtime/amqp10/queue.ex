@@ -169,11 +169,48 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   defp group_kind({:forget_publication, _, _, _}), do: :publication
   defp group_kind(_), do: nil
 
-  # Operational polls may include later writes from the same group, but
-  # can never observe a staged transition or split a group under normal
-  # polling. Internal :status always observes its strict FIFO boundary.
+  # Let one ordinary consumer use new credit behind its own retirement.
+  # A miss has no effect. The consumer competes in the next ordered wave.
+  defp dispatch({:claim_in_group, id, generation, ref}, waiter, data) do
+    consumers = map_size(data.consumers) - data.publishers
+    started = System.monotonic_time()
+
+    with %{adaptive: true, machine: pending} <- data.group,
+         %{consumer_id: ^id, generation: ^generation} <- Map.get(data.machine.claims, ref),
+         false <- Map.has_key?(pending.claims, ref),
+         false <- Map.has_key?(pending.lease_deadlines, id),
+         true <- pending.ready_count > consumers,
+         true <- pending.limits.max_inflight - map_size(pending.claims) > consumers,
+         false <- Enum.any?(pending.claims, fn {_, claim} -> claim.consumer_id == id end),
+         deadline = Machine.next_expiry(pending),
+         true <- is_nil(deadline) or deadline > System.system_time(:millisecond) do
+      stage(
+        :claim,
+        {:claim, id, generation, 1, charge_limit(pending.limits)},
+        waiter,
+        data,
+        pending,
+        true
+      )
+    else
+      _ -> defer_claim(data, waiter, started)
+    end
+  end
+
+  # A Manager wakeup only needs to know that it should run another wave.
+  # Keep the notification pending until the shared prefix commits, then
+  # acknowledge it before another transition can send a fresh notification.
+  defp dispatch({:pump_ack, watcher}, waiter, %{group: %{ack: nil} = group} = data) do
+    %{data | group: %{group | ack: {watcher, waiter}}}
+  end
+
+  defp dispatch({:pump_ack, watcher}, waiter, data),
+    do: dispatch_now({:watch_ack, watcher}, waiter, data)
+
+  # Scheduling hints and operational polls can include later writes from
+  # this group. Direct :status and :watch_ack calls remain FIFO barriers.
   defp dispatch(kind, waiter, %{group: %{observers: observers} = group} = data)
-       when kind in [:health, :observe] and length(observers) < @max_observers do
+       when kind in [:health, :observe, :pump_status] and length(observers) < @max_observers do
     %{data | group: %{group | observers: [{kind, waiter} | observers]}}
   end
 
@@ -202,7 +239,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
         dispatch_now(request, waiter, data)
 
       true ->
-        stage(kind, request, waiter, data, pending)
+        stage(kind, request, waiter, data, pending, false)
     end
   end
 
@@ -219,18 +256,16 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   defp complete_observers(data, %{observers: []}), do: data
 
   defp complete_observers(data, %{observers: observers}) do
-    # A full status must still account for expiry at the time of observation.
-    # A health-only probe neither triggers maintenance nor scans publications.
-    {snapshot, data} =
-      if List.keymember?(observers, :observe, 0) do
-        {:reply, status, data} = call(:status, nil, expire_due(data))
-        {status, data}
-      else
-        {nil, data}
-      end
+    # Run expiry once before both snapshots. Health alone never starts a sweep.
+    data =
+      if Enum.any?(observers, fn {k, _} -> k != :health end), do: expire_due(data), else: data
+
+    pump = if List.keymember?(observers, :pump_status, 0), do: scheduling_hint(data)
+    status = if List.keymember?(observers, :observe, 0), do: snapshot(data)
 
     Enum.each(Enum.reverse(observers), fn
-      {:observe, waiter} -> reply(waiter, snapshot)
+      {:observe, waiter} -> reply(waiter, status)
+      {:pump_status, waiter} -> reply(waiter, pump)
       {:health, waiter} -> reply(waiter, health(data))
     end)
 
@@ -242,7 +277,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     GenServer.reply(from, :ok)
   end
 
-  defp stage(kind, request, {{caller, _}, _, _} = waiter, data, pending) do
+  defp stage(kind, request, {{caller, _}, _, _} = waiter, data, pending, optional?) do
     started = System.monotonic_time()
 
     with {:ok, next, event, result, charge} <-
@@ -255,6 +290,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
                adaptive: adaptive?(data),
                events: [],
                observers: [],
+               ack: nil,
                waiters: [],
                remaining: min(@group_bytes, Persistence.group_budget(data.persistence, pending))
              },
@@ -266,26 +302,51 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
         marker: group.marker,
         adaptive: group.adaptive,
         observers: group.observers,
+        ack: group.ack,
         machine: next,
         events: [event | group.events],
         waiters: [{waiter, started, result} | group.waiters],
         remaining: group.remaining - size - charge
       }
 
-      data = %{data | group: group}
-      if length(group.events) == @group_size, do: flush(data), else: data
+      finish_stage(data, group)
     else
+      _ when optional? ->
+        # Never force a standalone claim on a missed optimization, e.g.
+        # when the group lacks WAL or delivery headroom.
+        defer_claim(data, waiter, started)
+
       :empty when is_nil(data.group) ->
         # Avoid a second scan of excluded or oversized messages.
         GravitonMQ.Runtime.Telemetry.queue(data.machine, started, {:ok, 0})
         reply(waiter, {:ok, []})
         data
 
+      :empty ->
+        # This claim sees exactly the prefix at its mailbox position. Later
+        # enqueues cannot fill it. Charge one waiter but no WAL event.
+        group = data.group
+        finish_stage(data, %{group | waiters: [{waiter, started, {:ok, []}} | group.waiters]})
+
       # Re-evaluate after the earlier commit. Isolate capacity and validation
       # failures and retain support for individually larger WAL records.
       _ ->
         dispatch_now(request, waiter, data)
     end
+  end
+
+  defp defer_claim(%{group: nil} = data, waiter, _started) do
+    reply(waiter, :deferred)
+    data
+  end
+
+  defp defer_claim(%{group: group} = data, waiter, started) do
+    finish_stage(data, %{group | waiters: [{waiter, started, :deferred} | group.waiters]})
+  end
+
+  defp finish_stage(data, group) do
+    data = %{data | group: group}
+    if length(group.waiters) == @group_size, do: flush(data), else: data
   end
 
   defp prepare({:enqueue, _, _, _, _} = request, _, _, pending, op) do
@@ -382,16 +443,40 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     for {waiter, started, prepared} <- waiters do
       result =
         cond do
-          next.storage_failure -> {:error, next.storage_failure}
-          prepared == :receipt -> {:ok, {:accepted_durable, next.persistence.durable}}
-          true -> prepared
+          # No-op requests contributed no event to the uncertain prefix.
+          next.storage_failure && prepared in [{:ok, []}, :deferred] ->
+            {:error, :persistence_failed}
+
+          next.storage_failure ->
+            {:error, next.storage_failure}
+
+          prepared == :receipt ->
+            {:ok, {:accepted_durable, next.persistence.durable}}
+
+          true ->
+            prepared
         end
 
-      GravitonMQ.Runtime.Telemetry.queue(next.machine, started, result)
+      unless result == :deferred,
+        do: GravitonMQ.Runtime.Telemetry.queue(next.machine, started, result)
+
       reply(waiter, result)
     end
 
-    complete_observers(notify(%{next | group: nil}), group)
+    next = notify(%{next | group: nil})
+
+    next =
+      case group.ack do
+        nil ->
+          next
+
+        {watcher, {from, _, _} = waiter} ->
+          {:reply, result, next} = call({:watch_ack, watcher}, from, next)
+          reply(waiter, result)
+          next
+      end
+
+    complete_observers(next, group)
   end
 
   defp message({:enqueue, raw, wire_format, index, durable?}) do
@@ -417,19 +502,44 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
      System.system_time(:millisecond)}
   end
 
-  defp call(:address, _from, state), do: {:reply, state.address, state}
+  # Queue charges include the retained index and mutations. The Connection
+  # independently limits the outbound encoding.
+  defp charge_limit(limits),
+    do: min(limits.max_bytes, limits.max_message_bytes + limits.max_mutation_bytes)
 
-  defp call(:status, _from, state) do
+  # The pump only needs available capacity and demand. In particular it
+  # never needs to scan the outstanding publication receipts for their age.
+  defp scheduling_hint(state) do
+    pump_status(state)
+    |> Map.put(:charge_limit, charge_limit(state.machine.limits))
+    |> Map.put(:adaptive, adaptive?(state))
+  end
+
+  defp pump_status(state) do
     machine = state.machine
 
-    status = %{
+    %{
+      ready: machine.ready_count,
+      consumers: map_size(state.consumers) - state.publishers,
+      free_messages:
+        if(state.storage_failure,
+          do: 0,
+          else: machine.limits.max_messages - machine.message_count
+        ),
+      free_bytes: if(state.storage_failure, do: 0, else: machine.limits.max_bytes - machine.bytes)
+    }
+  end
+
+  defp snapshot(state) do
+    machine = state.machine
+
+    Map.merge(pump_status(state), %{
+      limits: machine.limits,
       profile: machine.profile,
       storage: if(state.storage_failure, do: :failed, else: :ready),
       durable_through: if(state.persistence, do: state.persistence.durable, else: :none),
       messages: machine.message_count,
-      ready: machine.ready_count,
       inflight: map_size(machine.claims),
-      consumers: map_size(state.consumers) - state.publishers,
       publishers: state.publishers,
       pending_publications: machine.pending_publications,
       accepted_publications: machine.pending_publications - machine.partial_publications,
@@ -437,21 +547,15 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
       publication_bytes: machine.publication_bytes,
       oldest_publication_ms: Publications.oldest_ms(machine, System.system_time(:millisecond)),
       bytes: machine.bytes,
-      free_messages:
-        if(state.storage_failure,
-          do: 0,
-          else: machine.limits.max_messages - machine.message_count
-        ),
-      free_bytes:
-        if(state.storage_failure, do: 0, else: machine.limits.max_bytes - machine.bytes),
-      limits: machine.limits,
       watchers: map_size(state.watchers),
       pending_watchers: Enum.count(state.watchers, fn {_pid, watcher} -> watcher.pending? end),
       event_sequence: machine.event_sequence
-    }
-
-    {:reply, status, state}
+    })
   end
+
+  defp call(:address, _from, state), do: {:reply, state.address, state}
+  defp call(:pump_status, _from, state), do: {:reply, scheduling_hint(state), state}
+  defp call(:status, _from, state), do: {:reply, snapshot(state), state}
 
   defp call({:enqueue, _, _, _, _} = request, _from, state) do
     message = message(request)

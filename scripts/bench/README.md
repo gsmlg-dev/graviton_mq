@@ -97,25 +97,25 @@ two latency segments described below.
 
 ### Repeated scheduling comparison
 
-From the 0.12.0 checkout on Linux, compile each checkout separately in
+From the 0.13.0 checkout on Linux, compile each checkout separately in
 the same Mix environment. Put `TMPDIR` on the volume to measure, set
 `OUT` to a new absolute directory outside the checkouts, and run the
 [comparison](../qualification/publisher_windows.sh) on one idle host.
-The example assumes a sibling checkout of 0.11.0.
+The example assumes a sibling checkout of 0.12.0.
 
 ```sh
 export ERL_FLAGS="+S 4:4"
-for tree in ../v0.11.0 .; do
+for tree in ../v0.12.0 .; do
   (cd "$tree" && mix deps.get && mix compile --force --warnings-as-errors) || exit 1
 done
 python3 -B scripts/qualification/publisher_windows_test.py
-TMPDIR="$DATA" bash scripts/qualification/publisher_windows.sh ../v0.11.0 "$OUT" 30
+TMPDIR="$DATA" bash scripts/qualification/publisher_windows.sh ../v0.12.0 "$OUT" 30
 ```
 
 The third argument sets measurement seconds (default 120, CI uses 30).
 The optional fourth argument selects one publisher count (1, 8 or 64).
 Use `--window 1`, `--window 4` or `--window 16` for a single window.
-For example, append `64 --window 1` to the command above for 12 runs.
+For example, append `64 --window 1` to the command above for 20 runs.
 Each run uses the current driver, a fresh broker and data directory,
 four receivers with one credit each, one receiver delayed by 200 ms,
 one second of warmup and a 180-second send deadline.
@@ -126,7 +126,7 @@ storage path and then with an added 5 ms per WAL file sync. Set
 `--sync-delay-ms` on the comparison to substitute a different delay in
 milliseconds (1–1000) or zero for native runs only. The two versions
 run back to back in each cell. The leading version alternates between
-adjacent cells and between the three rounds. Budget 60 measurement
+adjacent cells and between five rounds. Budget 100 measurement
 windows plus VM startup, warmup and drain for the default matrix.
 
 Positive delays install the existing fault injector in both versions.
@@ -139,8 +139,9 @@ in the owner cannot reproduce device queueing or prove power-loss safety.
 
 Raw reports go to
 `$OUT/v<version>-p<count>-w<window>-d<delay>-r<repeat>/results.json`.
-Only a completed matrix produces `$OUT/summary.json`. Each log record
-has a prefix followed by one JSON object.
+The same directory contains `benchmark.log`. The driver writes
+`$OUT/summary.json` after all rounds, even if some samples failed. Records
+with the following prefixes contain one JSON object each.
 
 - `CREDIT_RESULT` (`samples`) reports one validated run. `starts` and
   `completions` count in-window events. Latency histograms report p99,
@@ -148,20 +149,25 @@ has a prefix followed by one JSON object.
   `max_ready` and `max_pending` report maxima. `syncs_per_publish` divides
   the number of WAL sync events by all publications including warmup
   and drain. `records_per_append` divides total appended records by
-  append operations. On 0.12.0, `writes_per_record` counts calls to
+  append operations. On both releases, `writes_per_record` counts calls to
   `:file.pwrite/3` for appends per record. Checkpoint and compaction
-  writes are excluded. The 0.11.0 broker lacks write call telemetry.
+  writes are excluded.
   `injected_sync_count`, `injected_sync_p50_us` and `injected_sync_us`
   give the number, median and p99 of elapsed sleeps on delayed runs.
   Timer resolution and scheduling can affect those durations. The sleeps
   are included in both `wal_file_sync_us` and `wal_sync_us`.
-- `CREDIT_MEDIAN` (`medians`) reports the median of three run values for
-  each metric present in all three runs, plus the lowest sender Jain
-  index and highest idle count. A median p99 summarizes three p99s.
+- `CREDIT_MEDIAN` (`medians`) reports each metric present in every repeat,
+  its median across runs, the lowest sender Jain index and highest idle
+  count. `worst` names the repeat responsible for each extreme. Report
+  per-run p99s alongside the median of p99s.
 - `CREDIT_COMPARISON` (`comparisons`) divides the current median by the
-  corresponding 0.11.0 median. Higher throughput and lower latency or
+  corresponding control median. Higher throughput and lower latency or
   drain ratios are better. Throughput ratios use completions over equal durations
   to avoid rate rounding. A zero denominator yields a null latency ratio.
+  `paired` keeps each pair separate and `worst_pair` identifies extremes.
+- `CREDIT_FAILURE` retains failed samples. `CREDIT_INCOMPLETE` marks cells
+  without a complete set of valid pairs. Such cells have no median.
+  `CREDIT_CSV` lines at the end form a compact CSV after removing the prefix.
 
 A failed send, missing outcome, duplicate, incomplete drain, missing
 receipt or timing sample, or idle receiver or publisher fails either
@@ -169,13 +175,13 @@ version. Each run needs measured starts and completions. All sync stages
 must have the same sample count. A delayed run must record one injected
 sleep per sync. Its p50 must reach the configured delay within one
 millisecond and its p99 cannot exceed WAL file sync p99. Native runs
-must record no sleeps. With these small records a 0.12.0 run must show
+must record no sleeps. With these small records both releases must show
 write coalescing if any multi-record appends occur on the native path
 and exactly one write per record with the fault injector.
 `targets` reports whether
 the minimum publisher Jain index reached 0.99, whether median throughput
-reached 95% of 0.11.0 and whether both median acceptance and end-to-end
-p99 improved over 0.11.0. These performance targets are observations
+reached 95% of the control and whether both median acceptance and end-to-end
+p99 improved over the control. Track pre-Transfer p99 separately. These performance targets are observations
 sensitive to the host, storage and sample duration. They do not determine
 the exit status.
 
@@ -185,9 +191,38 @@ is recorded as `publish_timeout_ms`. It does not change the measurement
 window, the Target recovery timeout or the separate queue drain check.
 A timeout or a disconnect still fails the run.
 
+### Isolating one scheduling or storage change
+
+For each control, prepare a fresh, disposable copy of the candidate at
+the **same commit** before compiling. Keep the normal candidate build.
+Set `CONTROL` to a row below, `COPY` to the new checkout and `OUT` to a
+fresh absolute path. The preparation script verifies the compiled source
+inputs and changes one expression in the copy. It refuses stacked changes.
+
+| CONTROL | Changed behavior in the copy | Workload |
+| --- | --- | --- |
+| `no_wait` | Immediately post the flush message when the adaptive policy fires. Keep eligibility and its counter | +5 ms, 1 and 64 publishers |
+| `no_credit_limit` | Omit the lone Link quantum during consumer progress. Retain all hard limits and queue pressure accounting | +5 ms, 1 publisher |
+| `no_coalescing` | Write each append frame separately, keeping synchronization and compaction intact | Native, 1 and 64 publishers |
+
+```sh
+python3 -B scripts/qualification/ablation.py "$CONTROL" "$COPY"
+(cd "$COPY" && mix deps.get && mix compile --force --warnings-as-errors) || exit 1
+TMPDIR="$DATA" bash scripts/qualification/publisher_windows.sh "$COPY" "$OUT" 30 --control "$CONTROL"
+```
+
+All three use window 16 and five alternating pairs per cell. For a short
+wiring check use `--repeats 1`. The release and three ablation jobs can
+run on different hosts. Compare within each job only. Check file,
+checkpoint, directory, whole sync and injected delay distributions.
+`claim_in_group_count` and `claim_deferred_count` track successful
+follow-up deliveries and missed opportunities. Check delivery rates,
+fairness, gaps, drain and the status and heartbeat evidence together.
+
 ### Diagnosing a failed fairness run
 
-The first failure remains in `reason`. A run that fails before cleanup
+See the [timeline guide](diagnostics.md) for probe settings, a controlled
+queue pause and how to correlate the two VMs. The first failure remains in `reason`. A run that fails before cleanup
 also records `failure.category`. For an unsuccessful durable publication
 the category identifies `released`, `rejected`, `modified`, `unknown`
 or `publication_error`. When the operation is still tracked, `elapsed_us`
@@ -199,7 +234,7 @@ After broker startup the driver requests `failure.metrics` and then
 1.5-second reply budget. Separate response prefixes prevent a late
 ordinary status reply from replacing a diagnostic. Inspect `queue_fences`,
 `queue_requests` and the queue state alongside the WAL and queue timings.
-On 0.12.0, `queue_deadline_us` counts classified request deadlines.
+Since 0.12.0, `queue_deadline_us` counts classified request deadlines.
 `publication_recalled_us` counts publications withdrawn at their own
 deadline, and `publication_abandoned_us` counts those withdrawn on a
 queue fence. These are aggregate distributions across all Links.

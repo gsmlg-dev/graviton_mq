@@ -51,8 +51,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     try do
       [{^token, result}] = :ets.take(table, token)
 
-      # These are observational reads. Internal scheduling :status requests
-      # still require a FIFO barrier at their exact position.
+      # Operational and pump reads may share the next committed boundary.
+      # Explicit Queue.status/1 and recovery probes remain FIFO barriers.
       observation = if kind == :status, do: :observe, else: :health
 
       requests =
@@ -398,7 +398,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
         state
 
       true ->
-        case queue_request(state, queue, :watch_ack, {:watch_ack, self()}, nil, %{}) do
+        case queue_request(state, queue, :watch_ack, {:pump_ack, self()}, nil, %{}) do
           {:ok, state} -> state
           {:error, :full, state} -> fence(state, queue)
         end
@@ -634,6 +634,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
               transfers: %{},
               replay: [],
               settling: 0,
+              overlap: nil,
               credit_due: nil,
               credit_order: nil,
               credit_blocked: false,
@@ -1566,7 +1567,11 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
       route
       | busy: if(route.recovery, do: route.busy),
         transfers: Map.delete(route.transfers, operation.delivery),
-        settling: route.settling + 1
+        settling: route.settling + 1,
+        overlap:
+          if(route.overlap == :eligible and match?({:ok, %Outcome.Accepted{}}, result),
+            do: operation.delivery
+          )
     }
 
     state = put_route(state, operation.key, next)
@@ -1739,18 +1744,28 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
         state
 
       {{:known, {:ok, [{delivery, message, metadata}]}}, route} ->
+        if entry.data[:grouped], do: Telemetry.stage(:claim_in_group, entry.started)
+
         case Forwarding.prepare(message.encoded_content, metadata, capacity.max_message_bytes) do
           {:ok, bytes} ->
             pending = pending_delivery(entry.key, delivery.id, bytes, message.index.expires_at)
             last_consumer = Map.put(state.last_consumer, entry.queue, route.generation)
 
+            overlap = if entry.data[:eligible], do: :eligible
+
             %{state | last_consumer: last_consumer}
-            |> put_route(entry.key, %{route | pending_delivery: pending})
+            |> put_route(entry.key, %{route | pending_delivery: pending, overlap: overlap})
             |> continue_consumer(entry)
 
           {:error, _} ->
             unfit(state, entry.key, route, delivery.id)
         end
+
+      {{:known, :deferred}, _route} ->
+        Telemetry.stage(:claim_deferred, entry.started)
+        # The retirement already committed or the backlog was too small.
+        # A settlement reply may have scheduled a wave while queue_ref was busy.
+        schedule(state)
 
       {{:known, {:ok, []}}, _route} ->
         state |> drain_exhausted(entry.key, capacity) |> elem(0)
@@ -1973,8 +1988,20 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
       when map_size(route.publishing) == 0 and is_nil(route.previous_expiry) ->
         pump_publisher(state, key, route, status)
 
-      %{phase: :active, busy: nil, queue_ref: nil, role: :sender, settling: 0} = route ->
+      %{phase: :active, busy: nil, queue_ref: nil, role: :sender} = route
+      when route.settling == 0 or not is_nil(route.overlap) ->
         case capacity(state, key) do
+          # One optional claim behind an accepted settlement. Check fresh
+          # credit here and again before sending the committed delivery.
+          {:ok, %{messages: 1, bytes: bytes} = capacity}
+          when route.settling == 1 and bytes > 0 and not is_map_key(capacity, :drain_token) ->
+            message = {:claim_in_group, route.consumer, route.generation, route.overlap}
+            state = put_route(state, key, %{route | overlap: nil})
+            request_claim(state, key, route, capacity, message, false)
+
+          {:ok, _} when route.settling > 0 ->
+            {state, false}
+
           {:ok, %{messages: messages, bytes: bytes} = capacity} when messages > 0 and bytes > 0 ->
             pump_sender(state, key, route, capacity, status)
 
@@ -2181,17 +2208,19 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     do: drain_exhausted(state, key, capacity)
 
   defp pump_sender(state, key, route, capacity, status) do
-    # Queue data charges include identity/index/mutations. Wire capacity
-    # bounds only the outbound view; these are deliberately different units.
-    charge_limit =
-      min(
-        status.limits.max_bytes,
-        status.limits.max_message_bytes + status.limits.max_mutation_bytes
-      )
+    message = {:claim, route.consumer, route.generation, 1, status.charge_limit}
 
-    message = {:claim, route.consumer, route.generation, 1, charge_limit}
+    eligible =
+      is_nil(route.recovery) and status.adaptive and
+        status.ready > status.consumers and not Map.has_key?(capacity, :drain_token)
 
-    case queue_request(state, route.queue, :claim, message, key, %{capacity: capacity}) do
+    request_claim(state, key, route, capacity, message, eligible)
+  end
+
+  defp request_claim(state, key, route, capacity, message, eligible) do
+    data = %{capacity: capacity, grouped: elem(message, 0) == :claim_in_group, eligible: eligible}
+
+    case queue_request(state, route.queue, :claim, message, key, data) do
       {:ok, state} ->
         {PublicationCredit.progress(state, route.queue, :request, now()), true}
 
@@ -2255,7 +2284,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
          }, true}
 
       :error ->
-        case queue_request(state, queue, :status, :status, nil, %{}) do
+        case queue_request(state, queue, :status, :pump_status, nil, %{}) do
           {:ok, state} ->
             {%{state | status_waiters: Map.put(state.status_waiters, queue, keys)}, true}
 
@@ -2450,7 +2479,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   defp take_route(state, %{kind: :settle} = entry) do
     case route(state, entry.key) do
       %{token: token, settling: count} = route when token == entry.route_token and count > 0 ->
-        route = %{route | settling: count - 1}
+        route = %{route | settling: count - 1, overlap: nil}
         state = put_route(state, entry.key, route)
         {route(state, entry.key), state}
 
@@ -2703,8 +2732,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   # Ordinary publishers need queue status before they can do any work.
   # Index only a compact ticket beside the route, never its payload. A
   # consumer or a resumable outcome can run without waiting for status.
-  defp index(%{phase: :active, busy: nil, queue_ref: nil, role: :sender, settling: 0}),
-    do: :direct
+  defp index(%{phase: :active, busy: nil, queue_ref: nil, role: :sender} = route)
+       when route.settling == 0 or not is_nil(route.overlap),
+       do: :direct
 
   defp index(
          %{

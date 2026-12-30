@@ -1,5 +1,8 @@
+Code.require_file("../bench/timeline.exs", __DIR__)
+
 defmodule GravitonMQ.Interop.SoakDiagnostics do
   @moduledoc false
+  alias GravitonMQBench.Timeline
 
   # Only fields constructed here can reach a diagnostic. Neither exception
   # messages nor the original status maps are safe to write to CI artifacts.
@@ -23,19 +26,28 @@ defmodule GravitonMQ.Interop.SoakDiagnostics do
 
   # Keep the broker APIs' own deadlines and never substitute a previous
   # snapshot. Run the same checks during startup, sampling, drain and reopen.
-  def inspect_brokers!(address, mqtt_status, amqp_status) do
+  def inspect_brokers!(address, mqtt_status, amqp_status, timeline \\ nil) do
     {mqtt, mqtt_us} = timed!(:mqtt_status, mqtt_status)
     if mqtt.storage != :ready, do: fail!(:mqtt_status, :storage_error)
     {amqp, amqp_us} = timed!(:amqp_status, amqp_status)
-    manager = Map.take(amqp, @manager)
+    manager = counters!(amqp, @manager, :amqp_status, amqp_us)
 
     queue =
-      case Map.fetch(amqp.queues, address) do
-        {:ok, %{storage: :ready} = queue} -> Map.take(queue, @queue)
-        {:ok, %{storage: :failed}} -> :storage_error
-        {:ok, sentinel} when sentinel in [:unresponsive, :unavailable] -> sentinel
-        :error -> :missing
-        _ -> :invalid_response
+      case amqp do
+        %{queues: %{^address => %{storage: :ready} = queue}} ->
+          counters!(queue, @queue, :amqp_queue, amqp_us)
+
+        %{queues: %{^address => %{storage: :failed}}} ->
+          :storage_error
+
+        %{queues: %{^address => sentinel}} when sentinel in [:unresponsive, :unavailable] ->
+          sentinel
+
+        %{queues: queues} when is_map(queues) and not is_map_key(queues, address) ->
+          :missing
+
+        _ ->
+          :invalid_response
       end
 
     unless is_map(queue) do
@@ -43,12 +55,40 @@ defmodule GravitonMQ.Interop.SoakDiagnostics do
     end
 
     status = %{
-      mqtt: Map.take(mqtt, @mqtt),
+      mqtt: counters!(mqtt, @mqtt, :mqtt_status, mqtt_us),
       amqp: Map.put(manager, :queue, queue),
       status_us: %{mqtt: mqtt_us, amqp: amqp_us}
     }
 
+    if timeline, do: Timeline.status(timeline, amqp_us, :ready)
     {status, mqtt.listeners, amqp.listeners}
+  rescue
+    error in __MODULE__ ->
+      if timeline && error.source in [:amqp_status, :amqp_queue] && is_integer(error.elapsed_us) do
+        outcome =
+          case error.reason do
+            reason when reason in [:unavailable, :unresponsive, :timeout, :storage_error] ->
+              reason
+
+            _ ->
+              :error
+          end
+
+        Timeline.status(timeline, error.elapsed_us, outcome)
+      end
+
+      reraise error, __STACKTRACE__
+  end
+
+  # An allowlisted key is not enough. Never serialize unexpected values,
+  # including exception text or identifiers in a malformed response.
+  defp counters!(map, fields, source, elapsed) do
+    Map.new(fields, fn key ->
+      case Map.get(map, key) do
+        n when is_integer(n) and n >= 0 -> {key, n}
+        _ -> raise __MODULE__, source: source, reason: :invalid_response, elapsed_us: elapsed
+      end
+    end)
   end
 
   defp timed!(source, probe) do

@@ -5,13 +5,14 @@
 # Mix-free VM (scripts/bench/broker_vm.exs). The figures are not
 # interoperability evidence, and no threshold is asserted.
 Code.require_file("fairness.exs", __DIR__)
+Code.require_file("observation.exs", __DIR__)
 
 defmodule GravitonMQBench.Run do
   alias GravitonMQ.AMQP10.{Outcome, Value}
   alias GravitonMQ.AMQP10.Codec.Message
   alias GravitonMQ.AMQP10Client, as: AMQP
   alias GravitonMQ.MQTTClient, as: MQTT
-  alias GravitonMQBench.{Fairness, Stats, TransferTiming}
+  alias GravitonMQBench.{Fairness, Observation, Stats, Timeline, TransferTiming}
 
   @broker_script Path.join(__DIR__, "broker_vm.exs")
   @broker_apps [
@@ -184,6 +185,16 @@ defmodule GravitonMQBench.Run do
   defp run_scenario(config, scenario, n), do: scenario(config, scenario, n)
 
   defp scenario(config, scenario, n) do
+    driver = if Map.has_key?(scenario, :fairness), do: Timeline.start()
+
+    try do
+      execute(config, scenario, n, driver)
+    after
+      if driver, do: Timeline.stop(driver)
+    end
+  end
+
+  defp execute(config, scenario, n, driver) do
     unique = Base.encode16(:crypto.strong_rand_bytes(8))
     name = "#{scenario.id}-#{n}-#{unique}"
     directory = Path.join(config.data_root, "graviton-s5a-" <> name)
@@ -205,6 +216,11 @@ defmodule GravitonMQBench.Run do
     result =
       case outcome do
         {:ok, measured} ->
+          measured =
+            if driver,
+              do: put_in(measured, [:broker, "timeline", "driver"], Timeline.snapshot(driver)),
+              else: measured
+
           Map.merge(base(config, scenario, n, "passed", nil), measured)
 
         {:error, error} ->
@@ -216,9 +232,24 @@ defmodule GravitonMQBench.Run do
 
           failed = base(config, scenario, n, "failed", reason)
 
-          if Map.has_key?(scenario, :fairness),
-            do: Map.put(failed, :failure, diagnose(broker, details)),
-            else: failed
+          if driver do
+            details = Map.put(details, :at_unix_us, Timeline.now_unix_us(driver))
+            failure = diagnose(broker, details)
+            snapshot = Timeline.snapshot(driver)
+
+            failure =
+              case failure do
+                %{metrics: %{"timeline" => %{}}} ->
+                  put_in(failure, [:metrics, "timeline", "driver"], snapshot)
+
+                _ ->
+                  Map.put(failure, :driver, snapshot)
+              end
+
+            Map.put(failed, :failure, failure)
+          else
+            failed
+          end
       end
 
     stop_workers()
@@ -884,20 +915,11 @@ defmodule GravitonMQBench.Run do
             publish_pending(Fairness.accepted(state, sent, finished), client, opts, pending)
 
           {:graviton_mq, ^client, {:operation, ref, result}} ->
-            category =
-              case result do
-                {:ok, %Outcome.Released{}} -> :released
-                {:ok, %Outcome.Rejected{}} -> :rejected
-                {:ok, %Outcome.Modified{}} -> :modified
-                {:unknown, _} -> :unknown
-                _ -> :publication_error
-              end
-
             started = Map.get(pending, ref)
 
             raise PublicationFailure,
               message: "publication failed: #{inspect(result)}",
-              category: category,
+              category: Observation.publication_category(result),
               elapsed_us: started && now_us() - started
 
           {:graviton_mq, ^client, {:disconnected, reason}} ->

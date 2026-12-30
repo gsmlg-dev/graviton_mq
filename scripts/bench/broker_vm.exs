@@ -7,14 +7,17 @@ true = protocol in ["mqtt", "amqp"] and storage in ["memory", "durable"]
 {:ok, _} = Application.ensure_all_started(:graviton_mq_runtime)
 :ok = Logger.configure(level: :warning)
 
-observations =
+alias GravitonMQBench.{Observation, Timeline}
+
+{observations, timeline, interval} =
   case options do
     ["fairness" | _] ->
       Code.require_file("observation.exs", __DIR__)
-      GravitonMQBench.Observation.start()
+      t = Timeline.start()
+      {Observation.start(t), t, Observation.interval()}
 
     [] ->
-      nil
+      {nil, nil, 0}
   end
 
 listeners = [[transport: :tcp, ip: {127, 0, 0, 1}, port: 0]]
@@ -86,13 +89,23 @@ protocol_options = if protocol == "mqtt", do: [mqtt: mqtt], else: [amqp10: amqp1
 {:ok, instance} =
   GravitonMQ.start_link([name: nil, runtime_supervisor_name: nil] ++ protocol_options)
 
+amqp_status = fn ->
+  call = fn -> GravitonMQ.amqp10_status(instance) end
+  if timeline, do: Observation.status(timeline, address, call), else: call.()
+end
+
+metrics = fn ->
+  snapshot = Map.put(Timeline.snapshot(timeline), :status_interval_ms, interval)
+  Map.put(Observation.snapshot(observations), :timeline, snapshot)
+end
+
 status = fn ->
   if protocol == "mqtt" do
     {:ok, status} = GravitonMQ.status(instance)
 
     Map.take(status, [:profile, :storage, :connections, :sessions, :pending_deliveries, :prepared])
   else
-    {:ok, status} = GravitonMQ.amqp10_status(instance)
+    {:ok, status} = amqp_status.()
 
     queue =
       case Map.fetch!(status.queues, address) do
@@ -137,13 +150,13 @@ end
 {mqtt_port, amqp_port} =
   if protocol == "mqtt", do: {port.("mqtt"), 0}, else: {0, port.("amqp")}
 
+poller = if timeline, do: Observation.poll(interval, amqp_status)
 IO.puts("READY #{System.pid()} #{mqtt_port} #{amqp_port}")
 
 Stream.repeatedly(fn -> IO.gets("") end)
 |> Enum.reduce_while(:running, fn
   "METRICS\n", state when observations != nil ->
-    metrics = GravitonMQBench.Observation.snapshot(observations)
-    IO.puts("STATUS " <> IO.iodata_to_binary(:json.encode(metrics)))
+    IO.puts("STATUS " <> IO.iodata_to_binary(:json.encode(metrics.())))
     {:cont, state}
 
   "STATUS\n", state ->
@@ -151,13 +164,14 @@ Stream.repeatedly(fn -> IO.gets("") end)
     {:cont, state}
 
   "DIAG_METRICS\n", state when observations != nil ->
-    metrics = GravitonMQBench.Observation.snapshot(observations)
-    IO.puts("DIAG_METRICS " <> IO.iodata_to_binary(:json.encode(metrics)))
+    IO.puts("DIAG_METRICS " <> IO.iodata_to_binary(:json.encode(metrics.())))
     {:cont, state}
 
   "DIAG_STATUS\n", state when observations != nil ->
+    started = Timeline.now_unix_us(timeline)
+
     counters =
-      case GravitonMQ.amqp10_status(instance) do
+      case amqp_status.() do
         {:ok, status} ->
           counts = Map.take(status, [:connections, :links, :queue_requests, :queue_fences])
 
@@ -176,7 +190,9 @@ Stream.repeatedly(fn -> IO.gets("") end)
           %{error: reason}
       end
 
-    IO.puts("DIAG_STATUS " <> IO.iodata_to_binary(:json.encode(counters)))
+    at = Timeline.now_unix_us(timeline)
+    result = Map.merge(counters, %{duration_us: at - started, at_unix_us: at})
+    IO.puts("DIAG_STATUS " <> IO.iodata_to_binary(:json.encode(result)))
     {:cont, state}
 
   line, state when is_binary(line) ->
@@ -186,5 +202,12 @@ Stream.repeatedly(fn -> IO.gets("") end)
     {:halt, state}
 end)
 
+if poller, do: Process.exit(poller, :kill)
 :ok = Supervisor.stop(instance)
+
+if timeline do
+  :ok = :telemetry.detach(Observation)
+  Timeline.stop(timeline)
+end
+
 File.rm_rf!(directory)

@@ -1,20 +1,87 @@
 Code.require_file("histogram.exs", __DIR__)
+Code.require_file("timeline.exs", __DIR__)
 
 defmodule GravitonMQBench.Observation do
   @moduledoc false
-  alias GravitonMQBench.Histogram
+  alias GravitonMQ.AMQP10.Outcome
+  alias GravitonMQBench.{Histogram, Timeline}
 
   @events [
     [:graviton_mq, :amqp10, :stage],
     [:graviton_mq, :amqp10, :queue],
     [:graviton_mq, :wal, :sync],
-    [:graviton_mq, :wal, :append]
+    [:graviton_mq, :wal, :append],
+    [:graviton_mq, :wal, :compact]
   ]
 
-  def start do
+  def start(timeline \\ nil) do
     table = :ets.new(__MODULE__, [:public, :set, write_concurrency: true])
-    :ok = :telemetry.attach_many(__MODULE__, @events, &__MODULE__.observe/4, table)
+    :ok = :telemetry.attach_many(__MODULE__, @events, &__MODULE__.observe/4, {table, timeline})
     table
+  end
+
+  # A peer detach can carry a definitive outcome before settlement. Retain
+  # its classification while treating the whole operation as a failure.
+  def publication_category({:error, {:outcome_known, outcome, _}}),
+    do: publication_category({:ok, outcome})
+
+  def publication_category({:ok, %Outcome.Released{}}), do: :released
+  def publication_category({:ok, %Outcome.Rejected{}}), do: :rejected
+  def publication_category({:ok, %Outcome.Modified{}}), do: :modified
+  def publication_category({:unknown, _}), do: :unknown
+  def publication_category(_), do: :publication_error
+
+  def interval do
+    case Integer.parse(System.get_env("GRAVITON_BENCH_STATUS_MS", "1000")) do
+      {ms, ""} when ms == 0 or ms in 100..60_000 -> ms
+      _ -> raise "GRAVITON_BENCH_STATUS_MS must be 0 or 100..60000"
+    end
+  end
+
+  # Each next poll waits for the previous result. It cannot queue a burst
+  # of retries while the manager, listener or queue owner is blocked.
+  def poll(0, _read), do: nil
+
+  def poll(ms, read) do
+    owner = self()
+    spawn(fn -> poll(ms, read, Process.monitor(owner)) end)
+  end
+
+  defp poll(ms, read, ref) do
+    receive do
+      {:DOWN, ^ref, _, _, _} -> :ok
+    after
+      ms ->
+        read.()
+        poll(ms, read, ref)
+    end
+  end
+
+  def status(timeline, address, call) do
+    started = System.monotonic_time(:microsecond)
+    result = call.()
+    elapsed = System.monotonic_time(:microsecond) - started
+
+    outcome =
+      case result do
+        {:ok, %{queues: %{^address => %{storage: :ready}}}} ->
+          :ready
+
+        {:ok, %{queues: %{^address => %{storage: :failed}}}} ->
+          :storage_error
+
+        {:ok, %{queues: %{^address => value}}} when value in [:unresponsive, :unavailable] ->
+          value
+
+        {:error, :timeout} ->
+          :timeout
+
+        _ ->
+          :error
+      end
+
+    Timeline.status(timeline, elapsed, outcome)
+    result
   end
 
   # No hook on native runs. A positive delay blocks the WAL owner immediately
@@ -36,9 +103,16 @@ defmodule GravitonMQBench.Observation do
     ]
   end
 
+  def observe(event, m, meta, {table, timeline}) do
+    if timeline, do: Timeline.observe(event, m, meta, timeline)
+    observe(event, m, meta, table)
+  end
+
   def observe([_, :amqp10, :stage], m, %{operation: op}, table)
       when op in [
              :claim,
+             :claim_in_group,
+             :claim_deferred,
              :settle,
              :credit,
              :transfer,

@@ -1,13 +1,19 @@
-"""Compare two compiled releases on one volume, with and without WAL sync delay."""
+"""Compare separately compiled releases or one ablated control on the same volume."""
 
 import argparse
+import csv
 import json
 import subprocess
+from io import StringIO
 from pathlib import Path
 from statistics import median
 
+import ablation
+
 ROOT = Path(__file__).resolve().parents[2]
-VERSIONS = ("0.11.0", "0.12.0")
+VERSIONS = ("0.12.0", "0.13.0")
+REPEATS = 5
+CONTROLS = ("release", *ablation.EDITS)
 PUBLISHERS = (64, 1)
 WINDOWS = (16, 1, 4)
 CELL = ("n", "publish_window", "sync_delay_ms", "seconds")
@@ -21,7 +27,23 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def matrix(counts, sync_delay_ms, window=None):
+def variants(control):
+    return VERSIONS if control == "release" else (control, VERSIONS[-1])
+
+
+def runtime(variant):
+    return VERSIONS[-1] if variant in ablation.EDITS else variant
+
+
+def matrix(counts, sync_delay_ms, window=None, control="release"):
+    if control != "release":
+        require(control in ablation.EDITS, "unknown control")
+        delay = 0 if control == "no_coalescing" else 5
+        require(sync_delay_ms in (5, delay) and window in (None, 16), "fixed ablation delay and window")
+        allowed = (1,) if control == "no_credit_limit" else PUBLISHERS
+        selected = [n for n in counts if n in allowed]
+        require(selected, "unsupported ablation publisher count")
+        return [(n, 16, delay) for n in selected]
     require(0 <= sync_delay_ms <= 1000, "sync delay must be in 0..1000 ms")
     delays = (0, sync_delay_ms) if sync_delay_ms else (0,)
     windows = (window,) if window else WINDOWS
@@ -29,20 +51,51 @@ def matrix(counts, sync_delay_ms, window=None):
             if window or (n, k) != (1, 1)]
 
 
-def schedule(cells):
+def schedule(cells, control="release", repeats=REPEATS):
     # Alternate the leading version across adjacent pairs and across rounds.
-    for repeat in range(3):
+    pair = variants(control)
+    for repeat in range(repeats):
         for index, (n, k, delay) in enumerate(cells):
-            versions = VERSIONS if (index + repeat) % 2 == 0 else VERSIONS[::-1]
+            versions = pair if (index + repeat) % 2 == 0 else pair[::-1]
             for version in versions:
                 yield n, k, delay, version, repeat + 1
 
 
-def storage_metrics(broker, total, version, delay):
+STATUS = ("status_ready", "status_unresponsive", "status_unavailable", "status_timeout",
+          "status_error", "status_storage_error")
+
+
+def timeline_metrics(timeline):
+    counts = {key: timeline[key] for key in STATUS + (
+        "status_count", "status_max_us", "status_over_750ms", "status_interval_ms")}
+    for source, prefix in ((timeline, "broker_"), (timeline["driver"], "driver_")):
+        for key in ("heartbeat_count", "heartbeat_max_lag_us"):
+            counts[prefix + key] = source[key]
+        require(source["heartbeat_count"] > 0, "missing heartbeat")
+    require(all(type(v) is int and v >= 0 for v in counts.values()), "invalid timeline")
+    require(counts["status_count"] == sum(counts[key] for key in STATUS)
+            and counts["status_ready"] > 0, "incomplete status timeline")
+    # A slow status can still be ready. Count it separately from failed probes.
+    counts["status_misses"] = counts["status_count"] - counts["status_ready"]
+    return counts
+
+
+def storage_metrics(broker, total, variant, delay):
     syncs = broker["sync_requests"]["count"]
     require(syncs > 0 and all(broker[key]["count"] == syncs for key in SYNC),
             "incomplete WAL sync stages")
-    result = {key: broker[key]["p99"] for key in SYNC}
+    result = {}
+    for key in SYNC + ("wal_append_us", "wal_wait_us", "injected_sync_us"):
+        if key == "injected_sync_us" and not delay:
+            continue
+        require(key in broker, f"missing {key}")
+        histogram = broker[key]
+        quantiles = ("p50", "p95", "p99", "p999", "max")
+        values = [histogram[q] for q in quantiles]
+        require(values == sorted(values) and values[0] >= 0, f"invalid {key} distribution")
+        for q, value in zip(quantiles, values):
+            # Preserve existing unqualified keys for p99.
+            result[key if q == "p99" else key[:-3] + "_" + q + "_us"] = value
     result.update(syncs=syncs, syncs_per_publish=round(syncs / total, 6))
 
     injected = broker.get("injected_sync_us")
@@ -52,8 +105,7 @@ def storage_metrics(broker, total, version, delay):
                 max(1, (delay - 1) * 1000) <= injected["p50"] <= injected["p99"]
                 <= result["wal_file_sync_us"],
                 "missing or incomplete injected sync delays")
-        result.update(injected_sync_count=injected["count"],
-                      injected_sync_p50_us=injected["p50"], injected_sync_us=injected["p99"])
+        result.update(injected_sync_count=injected["count"])
     else:
         require(injected is None, "unexpected sync delay on native storage")
 
@@ -61,25 +113,28 @@ def storage_metrics(broker, total, version, delay):
     records = appends["total"]
     require(appends["count"] == broker["wal_append_us"]["count"] > 0 and
             records >= appends["count"], "incomplete WAL appends")
+    # Wait samples belong to grouped sync requests. An explicit sync may
+    # have no queue duration and multiple appends may share one sync.
+    require(0 < broker["wal_wait_us"]["count"] <= syncs, "invalid WAL wait count")
     result.update(appends=appends["count"], append_records=records,
-                  wal_append_us=broker["wal_append_us"]["p99"],
+                  wal_wait_count=broker["wal_wait_us"]["count"],
                   records_per_append=round(records / appends["count"], 6))
-    # 0.11.0 does not report calls. Leave unobserved values absent.
-    if version == VERSIONS[-1]:
-        writes = broker["append_write_calls"]
-        require(writes["count"] == appends["count"] and
-                appends["count"] <= writes["total"] <= records,
-                "invalid WAL write counts")
-        require(not delay or writes["total"] == records,
-                "expected per-record writes with fault injection")
-        if not delay and records > appends["count"]:
-            require(writes["total"] < records, "no coalesced writes for small WAL batches")
-        result.update(write_calls=writes["total"],
-                      writes_per_record=round(writes["total"] / records, 6))
+    writes = broker["append_write_calls"]
+    require(writes["count"] == appends["count"] and
+            appends["count"] <= writes["total"] <= records,
+            "invalid WAL write counts")
+    if delay or variant == "no_coalescing":
+        require(writes["total"] == records, "expected per-record writes")
+    elif records > appends["count"]:
+        require(writes["total"] < records, "no coalesced writes for small WAL batches")
+    result.update(write_calls=writes["total"],
+                  writes_per_record=round(writes["total"] / records, 6))
     return result
 
 
-def sample(document, n, k, delay, version, repeat, seconds):
+def sample(document, n, k, delay, variant, repeat, seconds, control="release"):
+    require(variant in variants(control), "wrong control")
+    version = runtime(variant)
     env = document["environment"]
     require(document["profile"] == "fairness" and document["accounting_version"] == 2,
             "unexpected benchmark profile or accounting")
@@ -126,14 +181,18 @@ def sample(document, n, k, delay, version, repeat, seconds):
         "consume_rate", "publisher_min_rate", "publisher_jain", "idle_publishers", "fast_jain",
         "publisher_max_gap_us", "drain_us", "mean_inflight"
     )}
-    result.update(repeat=repeat, seconds=seconds, starts=starts, completions=completed)
+    result.update(repeat=repeat, seconds=seconds, starts=starts, completions=completed,
+                  control=control, variant=variant)
+    if "timeline" in broker or version == VERSIONS[-1]:
+        require("timeline" in broker, "missing timeline")
+        result.update(timeline_metrics(broker["timeline"]))
     result.update(row["drain"])
-    result.update(storage_metrics(broker, total, version, delay))
+    result.update(storage_metrics(broker, total, variant, delay))
     result["median_grant"] = broker["publisher_grant_size"]["p50"]
     for field in LATENCIES + TRANSFER:
         require(row[field]["count"] == starts, f"incomplete {field}")
         result[field] = row[field]["p99"]
-    for field in ("publisher_grant_us", "publication_retire_us", "queue_us", "wal_wait_us",
+    for field in ("publisher_grant_us", "publication_retire_us", "queue_us",
                   "mixed_group_commit_us"):
         if field in broker:
             result[field] = broker[field]["p99"]
@@ -147,14 +206,38 @@ def sample(document, n, k, delay, version, repeat, seconds):
             result[op + "_count"] = broker[field]["count"]
     if "queue_status_waiters" in broker:
         result["median_waiters"] = broker["queue_status_waiters"]["p50"]
+    for op in ("claim_in_group", "claim_deferred"):
+        result[op + "_count"] = broker.get(op + "_us", {"count": 0})["count"]
     result["max_pending"] = broker["pending_publications"]["max"]
     result["max_ready"] = broker["ready_count"]["max"]
     return result
 
 
-def aggregate(rows):
-    require(sorted(r["repeat"] for r in rows) == [1, 2, 3], "incomplete repeats")
-    identity = ("runtime_version",) + CELL
+# Lower values are worse for rates and fairness. A worst observation
+# belongs to its own repeat, not to a synthetic run combining all extremes.
+LOW = ("throughput", "completions", "consume_rate", "publisher_min_rate", "publisher_jain",
+       "fast_jain")
+HIGH = LATENCIES + TRANSFER + (
+    "publisher_max_gap_us", "drain_us", "syncs_per_publish", "writes_per_record",
+    "status_misses", "status_over_750ms", "status_max_us",
+    "broker_heartbeat_max_lag_us", "driver_heartbeat_max_lag_us", "wal_sync_us",
+    "wal_sync_max_us", "wal_file_sync_us", "checkpoint_sync_us", "directory_sync_us",
+)
+
+
+def worst(rows):
+    result = {}
+    for key in LOW + HIGH:
+        available = [r for r in rows if r.get(key) is not None]
+        if available:
+            row = (min if key in LOW else max)(available, key=lambda r: r[key])
+            result[key] = dict(repeat=row["repeat"], value=row[key])
+    return result
+
+
+def aggregate(rows, repeats=REPEATS):
+    require(sorted(r["repeat"] for r in rows) == list(range(1, repeats + 1)), "incomplete repeats")
+    identity = ("runtime_version", "control", "variant") + CELL
     require(all(len({r[key] for r in rows}) == 1 for key in identity), "mixed benchmark cells")
     result = {key: rows[0][key] for key in identity}
     for key in rows[0]:
@@ -162,24 +245,36 @@ def aggregate(rows):
             result[key] = median(r[key] for r in rows)
     result["max_idle_publishers"] = max(r["idle_publishers"] for r in rows)
     result["min_publisher_jain"] = min(r["publisher_jain"] for r in rows)
+    result["worst"] = worst(rows)
     return result
 
 
-def comparison(medians):
+def ratios(previous, current):
+    # Compare counts over equal durations to avoid rounded rates.
+    result = {"throughput": round(current["completions"] / previous["completions"], 6)}
+    for key in LATENCIES + TRANSFER + ("drain_us", "syncs_per_publish", "records_per_append",
+                                       "writes_per_record", "wal_sync_us"):
+        result[key] = round(current[key] / previous[key], 6) if previous[key] else None
+    return result
+
+
+def comparison(medians, pairs):
     previous, current = medians
-    require(tuple(r["runtime_version"] for r in medians) == VERSIONS and
-            all(current[key] == previous[key] for key in CELL), "mismatched comparisons")
-    result = {key: current[key] for key in CELL}
-    # Equal durations allow exact comparison before rounding rates to 0.1/s.
-    ratios = {"throughput": round(current["completions"] / previous["completions"], 6)}
-    for key in LATENCIES + TRANSFER + ("drain_us", "syncs_per_publish", "records_per_append"):
-        ratios[key] = round(current[key] / previous[key], 6) if previous[key] else None
-    result["vs_" + previous["runtime_version"]] = ratios
-    # Observations only. The structural checks in sample() are release gates.
+    control = current["control"]
+    require(tuple(r["variant"] for r in medians) == variants(control)
+            and all(r["runtime_version"] == runtime(r["variant"]) for r in medians)
+            and all(current[key] == previous[key] for key in CELL + ("control",)),
+            "mismatched comparisons")
+    result = {key: current[key] for key in CELL + ("control",)}
+    result["vs_" + previous["variant"]] = ratios(previous, current)
+    result["paired"] = [dict(repeat=a["repeat"], **ratios(a, b)) for a, b in pairs]
+    result["worst_pair"] = worst(result["paired"])
+    # Performance targets are observations. Missing or invalid runs fail the job.
     result["targets"] = {
         "jain_ge_0_99": current["min_publisher_jain"] >= 0.99,
-        "throughput_ge_95pct_v011": 100 * current["completions"] >= 95 * previous["completions"],
-        "p99s_below_v011": all(current[f] < previous[f] for f in LATENCIES),
+        "throughput_ge_95pct_control": 100 * current["completions"] >= 95 * previous["completions"],
+        "p99s_below_control": all(current[f] < previous[f] for f in LATENCIES),
+        "pre_transfer_below_control": current["pre_transfer_us"] < previous["pre_transfer_us"],
     }
     return result
 
@@ -188,52 +283,149 @@ def emit(kind, record):
     print("CREDIT_" + kind, json.dumps(record, separators=(",", ":"), allow_nan=False), flush=True)
 
 
+# Keep this compact tail readable when the CI log viewer truncates earlier
+# measurements. Filtering "CREDIT_CSV " and removing the prefix yields CSV.
+def emit_csv(summary):
+    columns = (
+        "control", "variant", "n", "publish_window", "sync_delay_ms", "repeat", "status",
+        "seconds", "completions", "throughput", "consume_rate", *LATENCIES, *TRANSFER,
+        "publisher_jain", "publisher_max_gap_us", "drain_us", "syncs_per_publish",
+        "writes_per_record", "wal_sync_p50_us", "wal_sync_us", "injected_sync_us",
+        "status_count", "status_max_us", "status_over_750ms",
+        "status_misses", "broker_heartbeat_max_lag_us", "driver_heartbeat_max_lag_us",
+        "claim_in_group_count", "claim_deferred_count",
+    )
+    output = StringIO()
+    writer = csv.DictWriter(output, fieldnames=columns, extrasaction="ignore", lineterminator="\n")
+    writer.writeheader()
+    for row in summary["samples"]:
+        writer.writerow(dict(row, status="passed"))
+    for row in summary["failures"]:
+        # Failure diagnostics contain whole histograms, not validated p99s.
+        writer.writerow({**{k: row[k] for k in columns[:6]}, "status": "failed"})
+    for row in summary["medians"]:
+        writer.writerow(dict(row, repeat="median", status="passed"))
+    for line in output.getvalue().splitlines():
+        print("CREDIT_CSV", line)
+
+
+def report(samples, failures, cells, control, repeats):
+    medians, comparisons, incomplete = [], [], []
+    for n, k, delay in cells:
+        cell = [s for s in samples if (s["n"], s["publish_window"], s["sync_delay_ms"]) ==
+                (n, k, delay)]
+        groups = [sorted((s for s in cell if s["variant"] == variant), key=lambda s: s["repeat"])
+                  for variant in variants(control)]
+        if any(len(group) != repeats for group in groups):
+            missing = dict(control=control, n=n, publish_window=k, sync_delay_ms=delay,
+                           valid=len(cell), expected=2 * repeats, worst_valid={
+                               v: worst(group) for v, group in zip(variants(control), groups)})
+            incomplete.append(missing)
+            emit("INCOMPLETE", missing)
+            continue
+        summaries = [aggregate(group, repeats) for group in groups]
+        for group in summaries:
+            emit("MEDIAN", group)
+        medians.extend(summaries)
+        comparisons.append(comparison(summaries, zip(*groups)))
+        emit("COMPARISON", comparisons[-1])
+
+    return dict(control=control, repeats=repeats, samples=samples, failures=failures,
+                medians=medians, comparisons=comparisons, incomplete=incomplete)
+
+
+def failure_details(document):
+    # Keep events and full broker snapshots in results.json. Include the status
+    # and heartbeat counters in CI even when a partial timeline cannot validate.
+    def mapping(value):
+        return value if isinstance(value, dict) else {}
+
+    results = document.get("results") if isinstance(document, dict) else None
+    if not isinstance(results, list) or not results or not isinstance(results[0], dict):
+        return {}
+    row = results[0]
+    details = mapping(row.get("failure"))
+    metrics = mapping(details.get("metrics")) or mapping(row.get("broker"))
+    timeline = mapping(metrics.get("timeline"))
+    driver = mapping(timeline.get("driver")) or mapping(details.get("driver"))
+    summary = {key: details[key] for key in ("category", "elapsed_us", "at_unix_us") if key in details}
+    summary.update({k: v for k, v in timeline.items() if k.startswith("status_")})
+    summary.update({"broker_" + k: v for k, v in timeline.items() if k.startswith("heartbeat_")})
+    summary.update({"driver_" + k: v for k, v in driver.items() if k.startswith("heartbeat_")})
+    for key in SYNC + ("injected_sync_us", "queue_deadline_us", "publication_recalled_us",
+                       "publication_abandoned_us"):
+        if key in metrics:
+            summary[key] = metrics[key]
+    if row.get("reason"):
+        summary["reason"] = str(row["reason"])[:500]
+    return summary
+
+
+def measure(args, trees, cells):
+    samples, failures = [], []
+    for n, k, delay, variant, repeat in schedule(cells, args.control, args.repeats):
+        prefix = variant if variant in ablation.EDITS else "v" + variant
+        directory = args.out / f"{prefix}-p{n}-w{k}-d{delay}-r{repeat}"
+        print("Measuring", directory.name, flush=True)
+        document = None
+        code = None
+        try:
+            command = [
+                "mix", "run", "--no-compile", "--no-start", ROOT / "scripts/bench/run.exs",
+                "--profile", "fairness", "--durable-target", "--publishers", str(n),
+                "--publish-window", str(k), "--publish-timeout", "180", "--duration", str(args.seconds),
+                "--consumers", "4", "--credit", "1", "--slow-ms", "200",
+                "--sync-delay-ms", str(delay),
+                "--data-dir", args.data.resolve(), "--out", directory,
+            ]
+            directory.mkdir()
+            with (directory / "benchmark.log").open("w") as log:
+                code = subprocess.run(command, cwd=trees[variant], stdout=log,
+                                      stderr=subprocess.STDOUT).returncode
+            document = json.loads((directory / "results.json").read_text())
+            require(code == 0, f"benchmark exited with {code}")
+            result = sample(document, n, k, delay, variant, repeat, args.seconds, args.control)
+            emit("RESULT", result)
+            samples.append(result)
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, ArithmeticError) as error:
+            failure = dict(control=args.control, variant=variant, n=n, publish_window=k,
+                           sync_delay_ms=delay, seconds=args.seconds, repeat=repeat,
+                           exit_code=code, error=str(error)[:500], directory=directory.name)
+            failure.update(failure_details(document))
+            emit("FAILURE", failure)
+            failures.append(failure)
+    return report(samples, failures, cells, args.control, args.repeats)
+
+
 def main():
-    parser = argparse.ArgumentParser()
+    parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("data", type=Path, help=argparse.SUPPRESS)
-    parser.add_argument("v011", type=Path)
+    parser.add_argument("baseline", type=Path)
     parser.add_argument("out", type=Path)
     parser.add_argument("seconds", type=int, nargs="?", default=120)
     parser.add_argument("publishers", type=int, nargs="?", choices=[1, 8, 64])
     parser.add_argument("--window", type=int, choices=WINDOWS)
     parser.add_argument("--sync-delay-ms", type=int, default=5)
+    parser.add_argument("--control", choices=CONTROLS, default="release")
+    parser.add_argument("--repeats", type=int, default=REPEATS)
     args = parser.parse_args()
     require(args.out.is_absolute(), "provide a fresh absolute results directory")
     require(1 <= args.seconds <= 86400, "duration must be in 1..86400 seconds")
-    trees = dict(zip(VERSIONS, (args.v011, ROOT)))
-    for version, tree in trees.items():
+    require(args.repeats > 0, "repeats must be positive")
+    trees = dict(zip(variants(args.control), (args.baseline, ROOT)))
+    for variant, tree in trees.items():
+        version = runtime(variant)
         require((tree / "VERSION").read_text().strip() == version, f"expected v{version} at {tree}")
+    if args.control != "release":
+        ablation.check(args.control, args.baseline)
     counts = [args.publishers] if args.publishers else PUBLISHERS
-    cells = matrix(counts, args.sync_delay_ms, args.window)
+    cells = matrix(counts, args.sync_delay_ms, args.window, args.control)
     args.out.mkdir()
-    samples, medians, comparisons = [], [], []
-    for n, k, delay, version, repeat in schedule(cells):
-        directory = args.out / f"v{version}-p{n}-w{k}-d{delay}-r{repeat}"
-        print("Measuring", directory.name, flush=True)
-        subprocess.run([
-            "mix", "run", "--no-compile", "--no-start", ROOT / "scripts/bench/run.exs",
-            "--profile", "fairness", "--durable-target", "--publishers", str(n),
-            "--publish-window", str(k), "--publish-timeout", "180", "--duration", str(args.seconds),
-            "--consumers", "4", "--credit", "1", "--slow-ms", "200",
-            "--sync-delay-ms", str(delay),
-            "--data-dir", args.data.resolve(), "--out", directory,
-        ], cwd=trees[version], check=True)
-        document = json.loads((directory / "results.json").read_text())
-        samples.append(sample(document, n, k, delay, version, repeat, args.seconds))
-        emit("RESULT", samples[-1])
-
-    for n, k, delay in cells:
-        cell = [s for s in samples if (s["n"], s["publish_window"], s["sync_delay_ms"]) ==
-                (n, k, delay)]
-        groups = [aggregate([s for s in cell if s["runtime_version"] == v]) for v in VERSIONS]
-        for group in groups:
-            emit("MEDIAN", group)
-        medians.extend(groups)
-        comparisons.append(comparison(groups))
-        emit("COMPARISON", comparisons[-1])
-
-    summary = dict(samples=samples, medians=medians, comparisons=comparisons)
+    summary = measure(args, trees, cells)
     (args.out / "summary.json").write_text(json.dumps(summary, indent=2, allow_nan=False) + "\n")
+    emit_csv(summary)
+    if summary["failures"] or summary["incomplete"]:
+        raise SystemExit("publisher comparison failed; see summary.json")
 
 
 if __name__ == "__main__":

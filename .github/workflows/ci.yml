@@ -79,6 +79,8 @@ jobs:
     strategy:
       matrix:
         include:
+          - version: 0.12.0
+            sha: d0dd9c5ae66d96f551eaabce021028199ec8b86f
           - version: 0.11.0
             sha: 6f6439462d725c55a95951a903105ce92f78d55e
           - version: 0.10.0
@@ -178,6 +180,13 @@ jobs:
                 (startsWith(github.event.head_commit.message, 'release(source): v') && '3600' || '1200') ||
                 '60' }}
         run: python scripts/interop/run.py --directory "$RUNNER_TEMP/graviton-peers" --logs "$RUNNER_TEMP/interop-durable" -- mix run --no-start scripts/interop/soak.exs --duration "$DURATION" --rate 4 --payload-bytes 2048 --durable --logs "$RUNNER_TEMP/durable-soak"
+      - name: Verify paired clock, status and WAL evidence
+        run: |
+          if [[ "${{ matrix.profile }}" == durable ]]; then
+            python3 -B scripts/interop/check_timeline.py "$RUNNER_TEMP/durable-soak/summary.json" "$RUNNER_TEMP/interop-durable/evidence.json"
+          else
+            python3 -B scripts/interop/check_timeline.py "$RUNNER_TEMP/soak/summary.json" "$RUNNER_TEMP/interop-soak/evidence.json" --memory
+          fi
       - name: Build seven archives and qualify three clean installed consumers
         if: matrix.profile == 'standard'
         run: |
@@ -206,10 +215,15 @@ jobs:
   publisher-comparison:
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      startsWith(github.event.head_commit.message, 'release(source): v0.12.0')
+      startsWith(github.event.head_commit.message, 'release(source): v0.13.0')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        control: [release, no_wait, no_credit_limit, no_coalescing]
     env:
+      CONTROL: ${{ matrix.control }}
       ERL_FLAGS: "+S 4:4"
     steps:
       - uses: actions/checkout@v7
@@ -217,29 +231,33 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: 6f6439462d725c55a95951a903105ce92f78d55e
-          path: .credit-0110
+          ref: ${{ matrix.control == 'release' && 'd0dd9c5ae66d96f551eaabce021028199ec8b86f' || github.sha }}
+          path: .credit-baseline
           persist-credentials: false
       - uses: erlef/setup-beam@v1
         with:
           version-file: .tool-versions
           version-type: strict
+      - name: Disable exactly one behavior in the disposable control checkout
+        if: matrix.control != 'release'
+        run: python3 -B scripts/qualification/ablation.py "$CONTROL" .credit-baseline
       - name: Compile both publisher versions
         run: |
-          (cd .credit-0110 && mix deps.get && mix compile --force --warnings-as-errors)
+          (cd .credit-baseline && mix deps.get && mix compile --force --warnings-as-errors)
           mix deps.get
           mix compile --force --warnings-as-errors
       - name: Compare native sync and delayed sync on one filesystem
-        run: bash scripts/qualification/publisher_windows.sh .credit-0110 "$RUNNER_TEMP/publisher-windows" 30
+        run: bash scripts/qualification/publisher_windows.sh .credit-baseline "$RUNNER_TEMP/publisher-windows" 30 --control "$CONTROL"
         env:
           TMPDIR: ${{ runner.temp }}
       - name: Preserve per-publisher results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: publisher-windows
+          name: publisher-windows-${{ matrix.control }}
           path: |
             ${{ runner.temp }}/publisher-windows/*/results.json
+            ${{ runner.temp }}/publisher-windows/**/*.log
             ${{ runner.temp }}/publisher-windows/summary.json
 
   publish-source:
@@ -250,7 +268,7 @@ jobs:
       needs.interoperability.result == 'success' &&
       (needs.publisher-comparison.result == 'success' ||
        (needs.publisher-comparison.result == 'skipped' &&
-        !startsWith(github.event.head_commit.message, 'release(source): v0.12.0'))) &&
+        !startsWith(github.event.head_commit.message, 'release(source): v0.13.0'))) &&
       github.repository == 'gsmlg-dev/graviton_mq' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       startsWith(github.event.head_commit.message, 'release(source): v')

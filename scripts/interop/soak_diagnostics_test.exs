@@ -5,6 +5,7 @@ ExUnit.start()
 defmodule GravitonMQ.Interop.SoakDiagnosticsTest do
   use ExUnit.Case, async: true
   alias GravitonMQ.Interop.SoakDiagnostics, as: Diagnostics
+  alias GravitonMQBench.Timeline
 
   @address "private-routing-key"
   @mqtt %{
@@ -33,6 +34,20 @@ defmodule GravitonMQ.Interop.SoakDiagnosticsTest do
   end
 
   defp queues(entries), do: {:ok, Map.put(@amqp, :queues, entries)}
+
+  defp with_timeline(fun) do
+    timeline = Timeline.start()
+
+    try do
+      fun.(timeline)
+    after
+      Timeline.stop(timeline)
+    end
+  end
+
+  defp timed_status(timeline, amqp_status) do
+    Diagnostics.inspect_brokers!(@address, fn -> {:ok, @mqtt} end, amqp_status, timeline)
+  end
 
   test "successful samples expose only counters and both timings" do
     {sample, [], []} = status({:ok, @mqtt}, queues(%{@address => @queue}))
@@ -98,5 +113,96 @@ defmodule GravitonMQ.Interop.SoakDiagnosticsTest do
 
     assert %{source: :check, reason: :mismatch} ==
              Diagnostics.failure(%MatchError{term: @address})
+  end
+
+  test "AMQP API and queue errors are recorded once and never converted into successful polls" do
+    with_timeline(fn t ->
+      timed_status(t, fn -> queues(%{@address => @queue}) end)
+
+      for result <- [
+            {:error, :timeout},
+            {:error, :not_running},
+            queues(%{@address => :unavailable}),
+            queues(%{@address => %{storage: :failed}})
+          ] do
+        assert_raise Diagnostics, fn -> timed_status(t, fn -> result end) end
+      end
+
+      assert_raise Diagnostics, fn ->
+        Diagnostics.inspect_brokers!(
+          @address,
+          fn -> {:error, :timeout} end,
+          fn ->
+            flunk("AMQP should not run after a failed MQTT probe")
+          end,
+          t
+        )
+      end
+
+      assert %{
+               status_count: 5,
+               status_ready: 1,
+               status_unavailable: 1,
+               status_timeout: 1,
+               status_storage_error: 1,
+               status_error: 1
+             } = Timeline.snapshot(t)
+    end)
+  end
+
+  test "a missed queue deadline retains a later sync completion, without retrying the probe" do
+    with_timeline(fn t ->
+      error =
+        assert_raise Diagnostics, fn ->
+          timed_status(t, fn ->
+            send(self(), :called)
+            Process.sleep(760)
+            queues(%{@address => :unresponsive})
+          end)
+        end
+
+      assert_received :called
+      refute_received :called
+      assert %{reason: :unresponsive, elapsed_us: elapsed} = Diagnostics.failure(error)
+      failed_at = Timeline.now_unix_us(t)
+
+      Timeline.observe(
+        [:graviton_mq, :wal, :sync],
+        %{
+          duration: System.convert_time_unit(800_000, :microsecond, :native),
+          wal_sync_duration: System.convert_time_unit(775_000, :microsecond, :native)
+        },
+        %{mode: :events, status: :ok, private: @address},
+        t
+      )
+
+      report = Timeline.snapshot(t)
+      assert report.status_unresponsive == 1 and report.status_over_750ms == 1
+      assert report.status_max_us == elapsed
+      assert %{at_unix_us: poll_at} = Enum.find(report.events, &(&1.kind == :amqp_status))
+
+      assert %{at_unix_us: sync_at, file_us: 775_000} =
+               Enum.find(report.events, &(&1.kind == :wal_sync))
+
+      assert poll_at <= failed_at and failed_at <= sync_at
+      refute inspect(report) =~ @address
+    end)
+  end
+
+  test "malformed counters fail closed and cannot inject private data into the report" do
+    with_timeline(fn t ->
+      for result <- [
+            {:ok, Map.merge(@amqp, %{links: @address, queues: %{@address => :unresponsive}})},
+            queues(%{@address => %{@queue | ready: @address}})
+          ] do
+        error = assert_raise Diagnostics, fn -> timed_status(t, fn -> result end) end
+        assert %{reason: :invalid_response} = Diagnostics.failure(error)
+        refute inspect(Diagnostics.failure(error)) =~ @address
+      end
+
+      report = Timeline.snapshot(t)
+      assert report.status_error == 2
+      refute inspect(report) =~ @address
+    end)
   end
 end

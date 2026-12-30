@@ -41,6 +41,8 @@ python3 scripts/interop/run.py --directory "$peers" --logs "$logs/peers" -- \
 }
 echo 0 > "$logs/peer-exit-code"
 
+python3 -B scripts/interop/check_timeline.py "$logs/soak/summary.json" "$logs/peers/evidence.json"
+
 python3 - "$logs" "$seconds" <<'PY'
 import json
 import sys

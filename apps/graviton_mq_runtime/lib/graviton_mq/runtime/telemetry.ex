@@ -65,6 +65,8 @@ defmodule GravitonMQ.Runtime.Telemetry do
   def stage(operation, started, count \\ 1)
       when operation in [
              :claim,
+             :claim_in_group,
+             :claim_deferred,
              :settle,
              :enqueue,
              :credit,

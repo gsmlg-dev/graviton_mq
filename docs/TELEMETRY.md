@@ -51,7 +51,9 @@ Each MQTT owner or AMQP queue can retain up to 16 operational queries
 (health and status together) alongside one staged group. A further query
 forces a barrier. Results reflect committed state and may include writes
 admitted while the query was outstanding. An AMQP status also accounts
-for due expiry. Internal scheduling reads retain their FIFO boundary.
+for due expiry. Ordinary AMQP pump reads use the same observer budget.
+One pump acknowledgement can wait separately. Direct queue status, watch
+acknowledgement and recovery probes retain their FIFO boundary.
 
 Direct `status/1` and `amqp10_status/1` owner or listener calls return
 `{:error, :timeout}` on a call timeout, distinct from a missing instance
@@ -143,6 +145,8 @@ groups and credit grants.
 | `:publisher_retry` | Demand command through retryable capacity refusal, excluding the subsequent delay |
 | `:transfer` | Send command to its resolution, potentially including remote settlement |
 | `:claim`, `:enqueue`, `:settle` | Queue request to the Manager receiving an on-time reply, including queue wait and storage work |
+| `:claim_in_group` | Successful follow-up claim behind a retirement, timed through the Manager receiving the result on a live route. Included in ordinary on-time claim timing |
+| `:claim_deferred` | Optional follow-up that returned to the ordinary wave. No claim event was appended |
 | `:adaptive_group` | First staged command to start of commit for each group selected by the slow-sync policy. Count is staged records. Includes groups cut short by another barrier or a full batch |
 | `:group_commit` | First staged enqueue to commit result before releasing replies, with the number of enqueues in the group |
 | `:claim_group_commit` | First staged single-credit claim to commit result, with claim count |

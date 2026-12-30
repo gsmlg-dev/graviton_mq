@@ -844,7 +844,8 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     assert {:known, {:ok, [{last, %{encoded_content: "b"}, _}]}} = response(exchange, two)
     assert {:known, {:ok, []}} = response(exchange, empty)
     assert {:known, %{inflight: 2, ready: 0, durable_through: ref}} = response(exchange, status)
-    assert ref.position == committed.position + 2
+    # The skipped claim leaves the first valid claim in the enqueue group.
+    assert ref.position == committed.position + 1
 
     retire = {:settle, "reader", lease, first.id, %Outcome.Retire{}}
     release = {:settle, "reader", lease, last.id, %Outcome.MakeAvailable{}}
@@ -1065,6 +1066,175 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     assert %{ready: 4, storage: :ready} = Queue.status(open!(config))
   end
 
+  test "pump acknowledgement and hints share a barrier with an empty FIFO claim", context do
+    {queue, exchange, control, _} = pause_directory_sync(context)
+    :ets.delete(control, :armed)
+    assert {:ok, lease} = Queue.register(queue, "reader", self())
+
+    assert {:ok, {:accepted_durable, previous}} =
+             enqueue(queue, String.duplicate("x", 2048), true)
+
+    assert_receive {:amqp10_queue_changed, ^queue}
+    :ets.insert(control, {:armed, true})
+
+    # Only b fits the claim. A later enqueue must not fill an earlier request.
+    [a, ack, hint, empty, b, snapshot] =
+      requests =
+      burst(queue, exchange, [
+        command(String.duplicate("a", 2048)),
+        {:pump_ack, self()},
+        :pump_status,
+        {:claim, "reader", lease, 1, 1024},
+        command("b"),
+        :observe
+      ])
+
+    assert_receive {:barrier, wal}, 5_000
+
+    for {request, token} <- requests do
+      assert :timeout = :gen_server.wait_response(request, 0)
+      assert [] == :ets.lookup(exchange, token)
+    end
+
+    refute_received {:amqp10_queue_changed, ^queue}
+    send(wal, :release)
+    assert {:known, {:ok, {:accepted_durable, last}}} = response(exchange, a)
+    assert {:known, {:ok, {:accepted_durable, ^last}}} = response(exchange, b)
+    assert last.position == previous.position + 2
+    assert {:known, :ok} = response(exchange, ack)
+    assert {:known, {:ok, []}} = response(exchange, empty)
+
+    assert {:known, %{ready: 3, consumers: 1, free_messages: 5} = advice} =
+             response(exchange, hint)
+
+    refute Map.has_key?(advice, :oldest_publication_ms)
+
+    assert {:known, %{ready: 3, pending_watchers: 0, durable_through: ^last}} =
+             response(exchange, snapshot)
+
+    refute_received {:barrier, _}
+    :ets.delete(control, :armed)
+    assert {:ok, [{_, %{encoded_content: "b"}, _}]} = Queue.claim(queue, "reader", lease, 1, 1024)
+    assert_receive {:amqp10_queue_changed, ^queue}
+  end
+
+  test "empty claims consume group slots without appending records", context do
+    queue = open!(config(context))
+    assert {:ok, lease} = Queue.register(queue, "reader", self())
+    before = Queue.status(queue).event_sequence
+    exchange = :ets.new(:exchange, [:public])
+    empty = {:claim, "reader", lease, 1, 1}
+
+    [a | rest] =
+      burst(queue, exchange, [command("a")] ++ List.duplicate(empty, 15) ++ [command("b")])
+
+    {empties, [b]} = Enum.split(rest, 15)
+    assert {:known, {:ok, {:accepted_durable, first}}} = response(exchange, a)
+    for e <- empties, do: assert(response(exchange, e) == {:known, {:ok, []}})
+    assert {:known, {:ok, {:accepted_durable, second}}} = response(exchange, b)
+    assert second.position == first.position + 1
+    assert Queue.status(queue).event_sequence == before + 2
+  end
+
+  defp loaded_queue(context, mode) do
+    control = :atomics.new(1, [])
+    owner = self()
+
+    fault = fn
+      :wal_sync, _ ->
+        Process.sleep(6)
+
+      :directory_sync, _ ->
+        if :atomics.get(control, 1) == 1 do
+          send(owner, {:commit, self()})
+
+          receive do
+            :continue -> mode
+          after
+            5000 -> {:error, :timeout}
+          end
+        else
+          :ok
+        end
+
+      _, _ ->
+        :ok
+    end
+
+    config = config(context)
+    queue = open!(put_in(config.persistence.fault_injector, fault))
+    assert {:ok, lease} = Queue.register(queue, "reader", self())
+    assert {:ok, _} = Queue.register(queue, "other", self())
+    for name <- ~w(a b c d), do: assert({:ok, _} = enqueue(queue, name, true))
+    assert {:ok, [{delivery, _, _}]} = Queue.claim(queue, "reader", lease, 1, 8192)
+    assert %{ready: 3, adaptive: true} = Queue.request(queue, :pump_status)
+    :atomics.put(control, 1, 1)
+    retire = {:settle, "reader", lease, delivery.id, %Outcome.Retire{}}
+    next = {:claim_in_group, "reader", lease, delivery.id}
+    {queue, :ets.new(:exchange, [:public]), config, retire, next, control}
+  end
+
+  test "only a staged retirement with spare backlog can admit one subsequent claim", context do
+    {queue, exchange, config, retire, next, control} = loaded_queue(context, :ok)
+    assert :deferred = Queue.request(queue, next)
+    previous = Queue.status(queue).durable_through
+
+    [done, stale, claim, repeated, hint] =
+      requests =
+      burst(queue, exchange, [
+        retire,
+        put_elem(next, 2, elem(next, 2) + 1),
+        next,
+        next,
+        :pump_status
+      ])
+
+    assert_receive {:commit, wal}, 5000
+
+    for {request, token} <- requests do
+      assert :timeout = :gen_server.wait_response(request, 0)
+      assert [] == :ets.lookup(exchange, token)
+    end
+
+    send(wal, :continue)
+    assert {:known, :ok} = response(exchange, done)
+    assert {:known, :deferred} = response(exchange, stale)
+    assert {:known, {:ok, [{delivery, %{encoded_content: "b"}, _}]}} = response(exchange, claim)
+    assert {:known, :deferred} = response(exchange, repeated)
+    assert {:known, %{ready: 2}} = response(exchange, hint)
+    assert %{ready: 2, inflight: 1, durable_through: last} = Queue.status(queue)
+    assert last.position == previous.position + 2
+    :atomics.put(control, 1, 0)
+
+    [done, sparse] =
+      burst(queue, exchange, [put_elem(retire, 3, delivery.id), put_elem(next, 3, delivery.id)])
+
+    assert {:known, :ok} = response(exchange, done)
+    assert {:known, :deferred} = response(exchange, sparse)
+    :ok = GenServer.stop(queue)
+    assert %{ready: 2, inflight: 0} = Queue.status(open!(config))
+  end
+
+  test "uncertain mixed group withholds the follow-up delivery and all empty results", context do
+    {queue, exchange, config, retire, next, _} = loaded_queue(context, {:unknown, :lost})
+    empty = {:claim, "reader", elem(next, 2), 1, 1}
+
+    [done, claim, skipped, hint, status] =
+      burst(queue, exchange, [retire, next, empty, :pump_status, :observe])
+
+    assert_receive {:commit, wal}, 5000
+    send(wal, :continue)
+
+    for req <- [done, claim],
+        do: assert(response(exchange, req) == {:known, {:error, :unknown_outcome}})
+
+    assert {:known, {:error, :persistence_failed}} = response(exchange, skipped)
+    assert {:known, %{free_messages: 0, free_bytes: 0}} = response(exchange, hint)
+    assert {:known, %{storage: :failed, ready: 3, inflight: 1}} = response(exchange, status)
+    :ok = GenServer.stop(queue)
+    assert %{storage: :ready, ready: 3, inflight: 0} = Queue.status(open!(config))
+  end
+
   test "operational reads wait for the whole batch and tolerate an abandoned observer", context do
     {queue, exchange, control, _config} = pause_directory_sync(context)
     abandoned = :ets.new(:abandoned, [:public])
@@ -1109,7 +1279,7 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
   test "an observing status still waits for expiry after the shared barrier", context do
     {queue, exchange, control, _config} = pause_directory_sync(context)
     expired = put_elem(command("expired"), 3, %Message.Index{expires_at: 0})
-    [enqueue, status] = burst(queue, exchange, [expired, :observe])
+    [enqueue, hint, status] = burst(queue, exchange, [expired, :pump_status, :observe])
     assert_receive {:barrier, wal}, 5_000
     send(wal, :release)
     assert_receive {:barrier, ^wal}, 5_000
@@ -1124,6 +1294,7 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
         send(wal, :release)
       end
 
+    assert {:known, %{ready: 0}} = response(exchange, hint)
     assert {:known, %{messages: 0, durable_through: last}} = response(exchange, status)
     assert last.position == first.position + 1
   end

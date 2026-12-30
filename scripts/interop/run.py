@@ -9,6 +9,7 @@ import socket
 import ssl
 import subprocess
 import tempfile
+import threading
 import time
 
 # Artemis always offers SASL; probing with the SASL header stays valid when
@@ -104,11 +105,55 @@ def sample_volumes(volumes, instance, logs):
                       min_free_bytes=min(sample.get("min_free_bytes", usage.free), usage.free))
 
 
-def run_command(command, env, sample):
+class PeerClock:
+    """Observe wakeups outside the VM, independently of volume checks and child I/O."""
+    interval_us = 100_000
+    threshold_us = 50_000
+    limit = 16
+
+    def __init__(self):
+        self.wall_us = time.time_ns() // 1000
+        self.started_us = self.previous_us = time.monotonic_ns() // 1000
+        self.samples = self.delays = 0
+        self.slowest = None
+        self.recent = []
+
+    def tick(self, now_us):
+        lag = max(0, now_us - self.previous_us - self.interval_us)
+        self.samples += 1
+        self.previous_us = now_us
+        event = {"at_unix_us": self.wall_us + now_us - self.started_us, "lag_us": lag}
+        if self.slowest is None or lag > self.slowest["lag_us"]:
+            self.slowest = event
+        if lag >= self.threshold_us:
+            self.delays += 1
+            self.recent.append(event)
+            self.recent = self.recent[-self.limit:]
+
+    def collect(self, stop_event):
+        while not stop_event.wait(self.interval_us / 1_000_000):
+            self.tick(time.monotonic_ns() // 1000)
+        # The child may have exited during a stall that also delayed us.
+        now_us = time.monotonic_ns() // 1000
+        if now_us - self.previous_us >= self.interval_us:
+            self.tick(now_us)
+
+    def summary(self):
+        return {"interval_us": self.interval_us, "threshold_us": self.threshold_us,
+                "started_at_unix_us": self.wall_us, "samples": self.samples,
+                "observed_us": self.previous_us - self.started_us,
+                "delays": self.delays, "slowest": self.slowest, "recent": self.recent}
+
+
+def run_command(command, env, sample, evidence):
     # Never change the child's deadline or use a successful sample as evidence
     # of command success. As in subprocess.run, clean up the child on interruption.
     with subprocess.Popen(command, env=env) as child:
+        clock = PeerClock()
+        stopped = threading.Event()
+        sampler = threading.Thread(target=clock.collect, args=(stopped,))
         try:
+            sampler.start()
             while True:
                 try:
                     return child.wait(timeout=5)
@@ -117,6 +162,11 @@ def run_command(command, env, sample):
         except BaseException:
             child.kill()
             raise
+        finally:
+            stopped.set()
+            if sampler.ident is not None:
+                sampler.join()
+            evidence["peer_clock"] = clock.summary()
 
 
 def artemis_pressure(path):
@@ -235,7 +285,9 @@ def main():
                 print(json.dumps(dict(evidence, amqp_port=port, amqp_tls_port=tls_port, mqtt_port=mqtt_port,
                                       amqp_pid=amqp.pid, mqtt_pid=mqtt.pid), sort_keys=True), flush=True)
                 if command:
-                    result = run_command(command, env, lambda: sample_volumes(evidence["volumes"], instance, args.logs))
+                    result = run_command(command, env,
+                                         lambda: sample_volumes(evidence["volumes"], instance, args.logs),
+                                         evidence)
                     evidence["command_exit_code"] = result
                     for name, process in (("artemis", amqp), ("mosquitto", mqtt)):
                         code = process.poll()

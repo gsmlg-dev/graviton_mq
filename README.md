@@ -413,6 +413,13 @@ CI runs the same substantive checks with Elixir 1.18.4 and OTP 28.5.0.1.
 
 ## Releases and Hex packages
 
+[0.13.0](docs/releases/0.13.0.md) lets an AMQP queue share a durable
+commit with scheduling reads and an eligible consumer's next claim.
+The [qualification procedure](docs/qualification/2026-12-31-phase13.md)
+covers slow storage, publisher fairness, tail latency and recovery.
+The [diagnostic guide](scripts/bench/diagnostics.md) explains how to
+compare queue deadlines with WAL and scheduler timing.
+
 [0.12.0](docs/releases/0.12.0.md) coalesces WAL writes, adapts AMQP
 commit timing under sustained slow syncs and limits large credit bursts
 for a lone active publisher. Health probes skip status aggregation.

@@ -6,6 +6,7 @@ Code.require_file("soak_diagnostics.exs", __DIR__)
 
 defmodule GravitonMQ.Interop.Soak do
   alias GravitonMQ.Interop.SoakDiagnostics, as: Diagnostics
+  alias GravitonMQBench.Timeline
   alias GravitonMQ.AMQP10.{Outcome, Value}
   alias GravitonMQ.AMQP10.Codec.Message
   alias GravitonMQ.AMQP10Client, as: AMQP
@@ -36,7 +37,24 @@ defmodule GravitonMQ.Interop.Soak do
   end
 
   defp execute(config, samples) do
-    {handler, counters} = track_wal()
+    timeline = Timeline.start()
+
+    try do
+      run_id = make_ref()
+      observed = [[:graviton_mq, :amqp10, :stage] | wal_events()]
+      :ok = :telemetry.attach_many(run_id, observed, &Timeline.observe/4, timeline)
+
+      try do
+        measure(Map.put(config, :timeline, timeline), samples)
+      after
+        :telemetry.detach(run_id)
+      end
+    after
+      Timeline.stop(timeline)
+    end
+  end
+
+  defp measure(config, samples) do
     Process.put(:soak_workers, [])
     Process.put(:soak_os_pids, [])
     Process.put(:soak_broker, nil)
@@ -44,6 +62,7 @@ defmodule GravitonMQ.Interop.Soak do
     Process.put(:soak_last_sample, nil)
     Process.put(:soak_phase, :setup)
     baseline = resources()
+    {handler, counters} = track_wal()
 
     outcome =
       try do
@@ -51,7 +70,7 @@ defmodule GravitonMQ.Interop.Soak do
         Process.put(:soak_broker, broker)
 
         {_, [%{port: mqtt_port}], [%{port: amqp_port}]} =
-          inspect_brokers!(broker, config.address)
+          inspect_brokers!(broker, config)
 
         parent = self()
         start_worker(:mqtt_client, fn -> mqtt_client(parent, config) end)
@@ -67,7 +86,8 @@ defmodule GravitonMQ.Interop.Soak do
 
         record(samples, %{
           event: :start,
-          config: Map.drop(config, [:logs, :address]),
+          at_unix_us: Timeline.now_unix_us(config.timeline),
+          config: Map.drop(config, [:logs, :address, :timeline]),
           baseline: baseline
         })
 
@@ -85,10 +105,10 @@ defmodule GravitonMQ.Interop.Soak do
           )
 
         Process.put(:soak_phase, :drain)
-        eventually(fn -> drained?(broker, config.address) end, now() + 5_000)
+        eventually(fn -> drained?(broker, config) end, now() + 5_000)
 
         duration = now() - started
-        final = broker_status(broker, config.address)
+        final = broker_status(broker, config)
         verify_health!(broker)
         wal = wal_counts(counters)
         Process.put(:soak_phase, :reopen)
@@ -103,25 +123,37 @@ defmodule GravitonMQ.Interop.Soak do
           final_broker: final
         }
       rescue
-        error -> failed(Diagnostics.failure(error), counters)
+        error -> failed(Diagnostics.failure(error), counters, config.timeline)
       catch
-        :exit, _ -> failed(%{source: :driver, reason: :exit}, counters)
+        :exit, _ -> failed(%{source: :driver, reason: :exit}, counters, config.timeline)
       after
         :telemetry.detach(handler)
       end
 
     Process.put(:soak_phase, :cleanup)
+    cleanup_at = Timeline.now_unix_us(config.timeline)
     cleanup = cleanup(outcome.status)
 
     # Preserve the first failure even if cleanup also failed.
     outcome =
       if outcome.status == :PASS and not Enum.all?(Map.values(cleanup)) do
-        Map.merge(outcome, failed(%{source: :cleanup, reason: :incomplete}, counters))
+        Map.merge(
+          outcome,
+          failed(%{source: :cleanup, reason: :incomplete}, counters, config.timeline)
+        )
       else
         outcome
       end
 
-    summary = Map.put(outcome, :cleanup, cleanup)
+    # Give an in-flight sync a chance to finish during ordinary teardown.
+    # The WAL pass criteria and last complete sample still refer to the run.
+    summary =
+      Map.merge(outcome, %{
+        cleanup: cleanup,
+        cleanup_started_at_unix_us: cleanup_at,
+        timeline: Timeline.snapshot(config.timeline)
+      })
+
     record(Path.join(config.logs, "summary.json"), summary)
     IO.puts(json(summary))
 
@@ -129,12 +161,13 @@ defmodule GravitonMQ.Interop.Soak do
       do: raise("soak failed: #{summary.error.source} #{summary.error.reason}")
   end
 
-  defp failed(error, counters) do
+  defp failed(error, counters, timeline) do
     started = Process.get(:soak_started)
     broker = Process.get(:soak_broker)
 
     %{
       status: :FAIL,
+      failed_at_unix_us: Timeline.now_unix_us(timeline),
       error: error,
       phase: Process.get(:soak_phase),
       elapsed_ms: if(started, do: now() - started),
@@ -203,11 +236,12 @@ defmodule GravitonMQ.Interop.Soak do
 
   # MQTT snapshots are opaque records. AMQP persists queue events.
   @slots [:append, :records, :sync, :compact, :errors]
+  defp wal_events, do: for(op <- [:append, :sync, :compact], do: [:graviton_mq, :wal, op])
+
   defp track_wal do
     id = make_ref()
     counters = Map.new([:opaque, :events], &{&1, :counters.new(length(@slots), [])})
-    events = for op <- [:append, :sync, :compact], do: [:graviton_mq, :wal, op]
-    :ok = :telemetry.attach_many(id, events, &__MODULE__.wal_event/4, counters)
+    :ok = :telemetry.attach_many(id, wal_events(), &__MODULE__.wal_event/4, counters)
     {id, counters}
   end
 
@@ -252,8 +286,8 @@ defmodule GravitonMQ.Interop.Soak do
     :ok = Supervisor.stop(broker, :normal, 5_000)
     {:ok, fresh} = broker(config)
     Process.put(:soak_broker, fresh)
-    eventually(fn -> drained?(fresh, config.address) end, now() + 5_000)
-    status = broker_status(fresh, config.address)
+    eventually(fn -> drained?(fresh, config) end, now() + 5_000)
+    status = broker_status(fresh, config)
     verify_health!(fresh)
     true = status.mqtt.sessions == 1
     status
@@ -734,7 +768,7 @@ defmodule GravitonMQ.Interop.Soak do
           if Map.fetch!(sample, field) > bound, do: Diagnostics.fail!(:resource_limit, field)
         end
 
-        status = broker_status(broker, config.address)
+        status = broker_status(broker, config)
 
         if status.mqtt.pending_deliveries > 8 or status.mqtt.prepared > 8,
           do: Diagnostics.fail!(:mqtt_status, :backlog_limit)
@@ -744,6 +778,7 @@ defmodule GravitonMQ.Interop.Soak do
 
         entry = %{
           event: :sample,
+          at_unix_us: Timeline.now_unix_us(config.timeline),
           elapsed_ms: now() - started,
           resources: sample,
           host: Diagnostics.host(),
@@ -852,21 +887,22 @@ defmodule GravitonMQ.Interop.Soak do
     end
   end
 
-  defp inspect_brokers!(broker, address) do
+  defp inspect_brokers!(broker, config) do
     Diagnostics.inspect_brokers!(
-      address,
+      config.address,
       fn -> GravitonMQ.status(broker) end,
-      fn -> GravitonMQ.amqp10_status(broker) end
+      fn -> GravitonMQ.amqp10_status(broker) end,
+      config.timeline
     )
   end
 
-  defp broker_status(broker, address) do
-    {status, _, _} = inspect_brokers!(broker, address)
+  defp broker_status(broker, config) do
+    {status, _, _} = inspect_brokers!(broker, config)
     status
   end
 
-  defp drained?(broker, address) do
-    state = broker_status(broker, address)
+  defp drained?(broker, config) do
+    state = broker_status(broker, config)
 
     state.mqtt.connections == 0 and state.mqtt.pending_deliveries == 0 and
       state.mqtt.prepared == 0 and

@@ -1,5 +1,13 @@
 # Capability and qualification matrix
 
+## [0.13.0 GitHub source release](releases/0.13.0.md)
+
+| Area | Available | Boundary |
+| --- | --- | --- |
+| [AMQP scheduling](AMQP10_BROKER.md#sharing-a-retirement-with-the-next-claim) | Committed pump hints, coalesced watcher acknowledgements, one optional follow-up claim for backlogged ordinary Links | Fresh credit and room for competing consumers required. No recovery or drain shortcut |
+| [Diagnostics](../scripts/bench/diagnostics.md) | Bounded timelines for deadlines, recalled publications, WAL stages, status and independent heartbeats | Completed events only. Coincidence alone cannot identify a device or scheduler fault |
+| [Qualification](qualification/2026-12-31-phase13.md) | Five pairs per cell, isolated controls and ten upgrade baselines | Results depend on storage, scheduling and load. No power-cut or multi-node guarantee |
+
 ## [0.12.0 GitHub source release](releases/0.12.0.md)
 
 | Area | Available | Boundary |
