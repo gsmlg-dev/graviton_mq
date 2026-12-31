@@ -97,19 +97,19 @@ two latency segments described below.
 
 ### Repeated scheduling comparison
 
-From the 0.15.0 checkout on Linux, compile each checkout separately in
+From the 0.16.0 checkout on Linux, compile each checkout separately in
 the same Mix environment. Put `TMPDIR` on the volume to measure, set
 `OUT` to a new absolute directory outside the checkouts, and run the
 [comparison](../qualification/publisher_windows.sh) on one idle host.
-The example assumes a sibling checkout of 0.14.0.
+The example assumes a sibling checkout of 0.15.0.
 
 ```sh
 export ERL_FLAGS="+S 4:4"
-for tree in ../v0.14.0 .; do
+for tree in ../v0.15.0 .; do
   (cd "$tree" && mix deps.get && mix compile --force --warnings-as-errors) || exit 1
 done
 python3 -B scripts/qualification/publisher_windows_test.py
-TMPDIR="$DATA" bash scripts/qualification/publisher_windows.sh ../v0.14.0 "$OUT" 30
+TMPDIR="$DATA" bash scripts/qualification/publisher_windows.sh ../v0.15.0 "$OUT" 30
 ```
 
 The third argument sets measurement seconds (default 120, CI uses 30).
@@ -160,9 +160,15 @@ with the following prefixes contain one JSON object each.
   heartbeat lag, query counts and maxima for all five query phases.
   Each completed status read needs a runtime query event unless it failed
   or timed out before discovery. The CSV includes both sets of timings.
-  For 0.15.0 and its controls, `registration_groups` counts durable Attach
-  commits, and `registration_records` must equal twice the publisher count.
-  These columns are blank for 0.14.0, which lacks this event.
+  Both versions and all controls require `registration_groups` to match
+  the number of timed registration commits. `registration_records` must
+  equal twice the publisher count. Each group holds up to 16 pairs.
+  The [stage breakdown](diagnostics.md#isolating-manager-scheduling-barriers)
+  adds one p99 in microseconds and one event count per observed stage to
+  JSON and CSV. All 0.16.0 builds, including controls, must report
+  `publisher_flow`, `group_wait`, `group_sync` and `capacity_rpc`.
+  Missing optional stages and stages unavailable on 0.15.0 leave blank
+  CSV cells. A measured zero is retained.
 - `CREDIT_STATUS_EVENT` includes the cell and repeat for each retained
   non-ready or slow AMQP status probe. See the [timeline guide](diagnostics.md)
   for phase overlap and sampling bounds. Count misses from `status_misses`
@@ -176,6 +182,7 @@ with the following prefixes contain one JSON object each.
   corresponding control median. Higher throughput and lower latency or
   drain ratios are better. Throughput ratios use completions over equal durations
   to avoid rate rounding. A zero denominator yields a null latency ratio.
+  Stage p99 ratios require observations on both sides.
   `paired` keeps each pair separate and `worst_pair` identifies extremes.
 - `CREDIT_FAILURE` retains failed samples. `CREDIT_INCOMPLETE` marks cells
   without a complete set of valid pairs. Such cells have no median.
@@ -215,7 +222,9 @@ compiled Queue modules before launching the first comparison.
 
 | CONTROL | Changed behavior in the copy |
 | --- | --- |
-| `strict_barriers` | Flush the current group before Manager scheduling hints and watch acknowledgements. Operational status reads still share a committed boundary |
+| `strict_status` | Flush the current group before answering a Manager scheduling hint (`:pump_status`). Keep watch acknowledgements eligible to share the commit |
+| `strict_ack` | Flush before processing a Manager watch acknowledgement (`:pump_ack`). Keep scheduling hints eligible to share the commit |
+| `strict_barriers` | Apply both changes above to test their interaction. Operational status reads can still share a committed boundary in all controls |
 | `no_followup` | Disable the optional consumer claim behind its outstanding retirement. Keep adaptive batching, ordinary claim rotation and publisher credit unchanged |
 | `no_poll` | Compile identical sources and set `GRAVITON_BENCH_STATUS_MS=0` only when running the control. Retain foreground status, drain checks and heartbeats |
 
@@ -235,8 +244,12 @@ reads in both builds. It requires at least one periodic probe on runs of
 three seconds or more with polling enabled, and zero in `no_poll`.
 A `no_followup` run with a grouped or deferred follow-up claim fails.
 
-The release and three ablation jobs can
-run on different hosts. Compare within each job only. Check file,
+The release and five control jobs can run on different hosts. Compare
+the candidate to its paired copy within each job. Compare both single
+barrier controls with the combined control by looking at the direction
+and magnitude of their paired changes. A query that forces a commit
+can also change when the next acknowledgement arrives. Adding the
+single-control improvements would ignore this interaction. Check file,
 checkpoint, directory, whole sync and injected delay distributions.
 `claim_in_group_count` and `claim_deferred_count` track successful
 follow-up deliveries and missed opportunities. Check delivery rates,
@@ -379,7 +392,7 @@ TCP. It isolates registration from connection setup and publication.
 Run this alone so no other broker contributes WAL events.
 Compile both trees with `mix compile --force --warnings-as-errors`
 as in the [release comparison](#repeated-scheduling-comparison).
-Set `BASELINE` to the 0.14.0 checkout. To reproduce the CI matrix, use a
+Set `BASELINE` to the 0.15.0 checkout. To reproduce the CI matrix, use a
 new absolute path for `ATTACH_OUT` and set `TMPDIR` to the measured volume.
 
 ```sh
@@ -429,6 +442,10 @@ separately from complete comparisons.
   complete encoded messages and confirm an empty queue with all leases
   still active. `accept_all_us` and `drained_us` start at the first send
   loop. Use the fairness profile for sustained throughput and p99.
+- Each phase keeps a separate `stage_us` map of observed operations in
+  `ATTACH_RUN` and `summary.json`. Each entry reports `count` and `p99`.
+  Check registration and first delivery separately. A stage that did
+  not run, such as enqueue during registration, has no entry.
 - Each phase has its own WAL and status counters. A background caller
   takes a public status immediately, then waits 10 ms after each response
   before polling again. The foreground verifies drain. Both count toward

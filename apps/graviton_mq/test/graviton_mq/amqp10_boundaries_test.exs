@@ -183,7 +183,21 @@ defmodule GravitonMQ.AMQP10.RuntimeBoundariesTest do
       assert is_integer(elapsed) and elapsed >= 0 and n <= 2
     end
 
-    for op <- [:credit, :publisher_grant, :group_commit, :enqueue, :claim, :transfer, :settle] do
+    for op <- [
+          :credit,
+          :publisher_grant,
+          :publisher_schedule,
+          :publisher_flow,
+          :capacity_rpc,
+          :pump_ack,
+          :group_wait,
+          :group_sync,
+          :group_commit,
+          :enqueue,
+          :claim,
+          :transfer,
+          :settle
+        ] do
       assert_receive {:stage, %{operation: ^op} = metadata, measurements}, 3_000
       assert map_size(metadata) == 1
       assert %{duration: elapsed, count: 1} = measurements

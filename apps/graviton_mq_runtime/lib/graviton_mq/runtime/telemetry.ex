@@ -62,7 +62,10 @@ defmodule GravitonMQ.Runtime.Telemetry do
 
   defp mqtt_op(_), do: :other
 
-  def stage(operation, started, count \\ 1)
+  def stage(operation, started, count \\ 1),
+    do: stage_span(operation, started, System.monotonic_time(), count)
+
+  def stage_span(operation, started, finished, count)
       when operation in [
              :claim,
              :claim_in_group,
@@ -77,6 +80,12 @@ defmodule GravitonMQ.Runtime.Telemetry do
              :retire_group_commit,
              :mixed_group_commit,
              :publisher_wait,
+             :publisher_schedule,
+             :publisher_flow,
+             :pump_ack,
+             :capacity_rpc,
+             :group_wait,
+             :group_sync,
              :publisher_grant,
              :publisher_retry,
              :publication_settle,
@@ -96,7 +105,7 @@ defmodule GravitonMQ.Runtime.Telemetry do
            ] do
     :telemetry.execute(
       [:graviton_mq, :amqp10, :stage],
-      %{duration: System.monotonic_time() - started, count: count},
+      %{duration: finished - started, count: count},
       %{operation: operation}
     )
   end

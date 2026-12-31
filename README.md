@@ -413,6 +413,13 @@ CI runs the same substantive checks with Elixir 1.18.4 and OTP 28.5.0.1.
 
 ## Releases and Hex packages
 
+[0.16.0](docs/releases/0.16.0.md) reduces repeated AMQP consumer
+capacity calls and keeps scheduling waiters separate from staged messages.
+[Stage timing](docs/TELEMETRY.md) splits successful grants and grouped
+commits. The [qualification guide](docs/qualification/2026-12-31-phase16.md)
+covers independent scheduling controls, first delivery, sustained traffic
+and TLS diagnostics.
+
 [0.15.0](docs/releases/0.15.0.md) groups fresh durable AMQP Source and
 Target registrations, protects identities while cleanup is pending and
 coalesces small queued MQTT TLS writes. The

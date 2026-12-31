@@ -7,6 +7,7 @@ defmodule GravitonMQ.MQTTBroker.TLSTest do
 
   alias GravitonMQ.MQTT.Codec.Packet
   alias GravitonMQ.MQTT.Packet.{Connack, Disconnect, Suback, Unsuback}
+  alias GravitonMQ.Runtime.HellHandoff
   alias GravitonMQ.Runtime.MQTT.Listener
   alias GravitonMQ.Runtime.Test.TLS
 
@@ -23,6 +24,15 @@ defmodule GravitonMQ.MQTTBroker.TLSTest do
   end
 
   setup_all do
+    # Keep lazy code loading out of the separate 500 ms TLS and MQTT
+    # CONNECT budgets. The cold diagnostic retains on-demand loading.
+    unless System.get_env("GRAVITON_TLS_PROBE") == "cold" do
+      TLS.ensure_ssl!()
+      apps = [:ssl, :public_key, :ex_ssl, :graviton_mq_mqtt]
+      modules = Enum.flat_map(apps, &Application.spec(&1, :modules))
+      :ok = :code.ensure_modules_loaded(modules)
+    end
+
     %{certificates: TLS.certificates!()}
   end
 
@@ -200,9 +210,11 @@ defmodule GravitonMQ.MQTTBroker.TLSTest do
   # a sensitive process (no tracing), so its own bound observes the chunks:
   # it closes on held + arriving bytes > max_packet_size + 16_384 = 16_512, so
   # every delivery of the read-ahead stays within 16 KiB + 128 bytes.
+  @tag :tls_pipeline
   test "more than 1 MiB of small packets pipelined to a suspended TLS Connection are all processed in order",
        %{certificates: certificates} do
     instance = broker(certificates, max_packet_size: 128, max_writer_packets: 100_000)
+    if System.get_env("GRAVITON_TLS_PROBE") in ["1", "cold"], do: observe_pipeline(instance)
     socket = tls_connected(port(instance), certificates, "pipeline")
     connection = connection!(instance)
     monitor = monitor!(connection)
@@ -226,10 +238,10 @@ defmodule GravitonMQ.MQTTBroker.TLSTest do
       end
 
     deadline = System.monotonic_time(:millisecond) + 15_000
-    {acks, rest} = receive_packets(socket, count, <<>>, deadline)
+    {acks, rest} = receive_packets(socket, count, <<>>, {:unsuback, deadline})
     assert Enum.all?(acks, &match?(%Unsuback{reason_codes: [0x11]}, &1))
     assert Enum.map(acks, & &1.packet_id) == Enum.to_list(1..count)
-    {[pingresp], <<>>} = receive_packets(socket, 1, rest, deadline)
+    {[pingresp], <<>>} = receive_packets(socket, 1, rest, {:pingresp, deadline})
     assert pingresp.__struct__ == GravitonMQ.MQTT.Packet.Pingresp
     assert :ok = Task.await(sender, 15_000)
     refute_received {:DOWN, ^monitor, :process, ^connection, _reason}
@@ -237,6 +249,32 @@ defmodule GravitonMQ.MQTTBroker.TLSTest do
     # The per-packet limit still applies.
     :ok = :ssl.send(socket, <<0x30, 0xFF, 0x7F>>)
     assert %Disconnect{reason_code: 0x95} = receive_packet(socket)
+  end
+
+  @tag :tls_pressure
+  test "a suspended TLS writer drains admitted PINGRESPs before closing at the write limit",
+       %{certificates: certificates} do
+    instance = broker(certificates, max_writes: 2)
+    socket = tls_connected(port(instance), certificates, "limited")
+    writer = :sys.get_state(connection!(instance)).writer
+    %{owner: owner} = status(instance)
+
+    :ok = :sys.suspend(writer)
+
+    try do
+      # Wait for the CONNACK result before charging the two PINGRESPs.
+      assert eventually(fn -> map_size(:sys.get_state(owner).machine.writes) == 0 end)
+      :ok = :ssl.send(socket, :binary.copy(<<0xC0, 0>>, 3))
+      assert eventually(fn -> status(instance).sessions == 0 end)
+      [%{closing: :write_limit, pending: pending}] = Map.values(:sys.get_state(owner).connections)
+      assert MapSet.size(pending) == 2
+    after
+      :ok = :sys.resume(writer)
+    end
+
+    assert {:ok, <<0xD0, 0, 0xD0, 0>>} = :ssl.recv(socket, 4, 2_000)
+    assert {:error, :closed} = :ssl.recv(socket, 0, 2_000)
+    assert eventually(fn -> status(instance).connections == 0 end)
   end
 
   # T7
@@ -422,6 +460,52 @@ defmodule GravitonMQ.MQTTBroker.TLSTest do
     String.contains?(printed, secret) or String.contains?(printed, prefix)
   end
 
+  # Opt-in so the telemetry callback does not change normal T6 scheduling.
+  defp observe_pipeline(instance) do
+    %{owner: owner, limits: %{max_writes: limit}} = status(instance)
+    id = make_ref()
+    peak = :atomics.new(1, [])
+
+    :ok =
+      :telemetry.attach_many(
+        id,
+        [
+          [:graviton_mq, :mqtt, :transition],
+          [:hell, :connection, :ready],
+          [:hell, :connection, :stop]
+        ],
+        &__MODULE__.observe_tls/4,
+        {owner, peak}
+      )
+
+    on_exit(fn ->
+      :telemetry.detach(id)
+      IO.puts("TLS pipeline peak_writes=#{:atomics.get(peak, 1)} max_writes=#{limit}")
+    end)
+  end
+
+  def observe_tls(_, %{writes: writes}, _, {owner, peak}) when owner == self() do
+    if writes > :atomics.get(peak, 1), do: :atomics.put(peak, 1, writes)
+    :ok
+  end
+
+  # Run this probe in isolation. Hell spans are VM-wide and may outlive a test.
+  def observe_tls([:hell, :connection, :ready], _, %{handler: HellHandoff}, _),
+    do: IO.puts("TLS server stage=ready")
+
+  def observe_tls(
+        [:hell, :connection, :stop],
+        %{duration: duration},
+        %{handler: HellHandoff} = meta,
+        _
+      ) do
+    error = if is_atom(meta[:error]), do: meta[:error] || :none, else: :other
+    elapsed = System.convert_time_unit(duration, :native, :millisecond)
+    IO.puts("TLS server stage=stop error=#{error} span_ms=#{elapsed}")
+  end
+
+  def observe_tls(_, _, _, _), do: :ok
+
   # Helpers (used by all MQTT TLS tests).
 
   defp broker(certificates, options \\ [], tls \\ []) do
@@ -464,12 +548,24 @@ defmodule GravitonMQ.MQTTBroker.TLSTest do
   end
 
   defp tls_connected(port, certificates, client_id, options \\ []) do
-    assert {:ok, socket} = TLS.connect(port, certificates, options)
+    started = System.monotonic_time(:millisecond)
+    {:ok, socket} = tls_result!(TLS.connect(port, certificates, options), :handshake, started)
     on_exit(fn -> :ssl.close(socket) end)
-    assert :ok = :ssl.send(socket, connect_packet(client_id))
-    assert %Connack{reason_code: 0} = receive_packet(socket)
+    :ok = tls_result!(:ssl.send(socket, connect_packet(client_id)), :connect_write, started)
+    assert %Connack{reason_code: 0} = receive_packet(socket, :connack)
     socket
   end
+
+  defp tls_result!(result, stage, started, pending \\ nil)
+
+  defp tls_result!({:error, reason}, stage, started, pending) do
+    elapsed = System.monotonic_time(:millisecond) - started
+    error = if is_atom(reason), do: reason, else: :transport_error
+    remaining = if pending, do: " pending=#{pending}", else: ""
+    flunk("TLS stage=#{stage} error=#{error} elapsed_ms=#{elapsed}#{remaining}")
+  end
+
+  defp tls_result!(result, _, _, _), do: result
 
   defp tcp_connected(port, client_id) do
     {:ok, socket} = :gen_tcp.connect({127, 0, 0, 1}, port, [:binary, active: false], 1_000)
@@ -490,27 +586,29 @@ defmodule GravitonMQ.MQTTBroker.TLSTest do
     assert {:ok, <<0xD0, 0>>} = :ssl.recv(socket, 2, 2_000)
   end
 
-  defp receive_packet(socket, timeout \\ 2_000) do
+  defp receive_packet(socket, stage \\ :packet) do
     {[packet], _rest} =
-      receive_packets(socket, 1, <<>>, System.monotonic_time(:millisecond) + timeout)
+      receive_packets(socket, 1, <<>>, {stage, System.monotonic_time(:millisecond) + 2_000})
 
     packet
   end
 
   # Reads exactly `count` packets; returns them in wire order plus leftovers.
-  defp receive_packets(socket, count, bytes, deadline, packets \\ [])
+  defp receive_packets(socket, count, bytes, read, packets \\ [])
 
-  defp receive_packets(_socket, 0, bytes, _deadline, packets), do: {Enum.reverse(packets), bytes}
+  defp receive_packets(_socket, 0, bytes, _read, packets), do: {Enum.reverse(packets), bytes}
 
-  defp receive_packets(socket, count, bytes, deadline, packets) do
+  defp receive_packets(socket, count, bytes, {stage, deadline} = read, packets) do
     case Packet.decode(bytes, :v5) do
       {:ok, packet, rest} ->
-        receive_packets(socket, count - 1, rest, deadline, [packet | packets])
+        receive_packets(socket, count - 1, rest, read, [packet | packets])
 
       {:more, _needed} ->
-        remaining = max(deadline - System.monotonic_time(:millisecond), 0)
-        assert {:ok, more} = :ssl.recv(socket, 0, remaining)
-        receive_packets(socket, count, bytes <> more, deadline, packets)
+        started = System.monotonic_time(:millisecond)
+        remaining = max(deadline - started, 0)
+        {:ok, more} = tls_result!(:ssl.recv(socket, 0, remaining), stage, started, count)
+
+        receive_packets(socket, count, bytes <> more, read, packets)
 
       other ->
         flunk("unexpected MQTT bytes: #{inspect(other)}")

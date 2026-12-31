@@ -55,9 +55,14 @@ def document(version, delay=0):
         row["broker"][field] = histogram(42, 6000, 8000)
     if delay:
         row["broker"]["injected_sync_us"] = histogram(42, 5100, 5900)
+    row["broker"].update(registration_group_size=dict(count=2, total=16, max=8),
+                         registration_group_commit_us=histogram(2, 6000, 8000),
+                         enqueue_us=histogram(96, 8, 11))
     if version == VERSIONS[-1]:
-        row["broker"].update(registration_group_size=dict(count=2, total=16),
-                             registration_group_commit_us=histogram(2, 6000, 8000))
+        row["broker"].update(group_wait_us=histogram(42, 5, 9),
+                             group_sync_us=histogram(42, 6100, 8050),
+                             capacity_rpc_us=histogram(3, 1, 2),
+                             publisher_flow_us=histogram(102, 2, 5))
     row["broker"]["timeline"] = timeline()
     return dict(profile="fairness", accounting_version=2, results=[row],
                 environment=dict(measure_ms=40000, warmup_ms=1000))
@@ -90,11 +95,13 @@ class MatrixTest(unittest.TestCase):
             status = dict(timeline(), misses=1)
             if cwd == VERSIONS[-1] and run.call_count != 2:
                 status.update(status_ready=20, status_unresponsive=0, misses=0)
-            cold = dict(status, attached=64, failed=0, records=128, syncs=128,
+            cold = dict(status, attached=64, failed=0, records=128, syncs=4,
+                        registration_group_size=dict(count=4, total=128, max=32),
                         gate_to_attach_us=dict(count=64))
-            if cwd == VERSIONS[-1]:
-                cold.update(syncs=4, registration_group_size=dict(count=4, total=128))
             steady = dict(status, accepted=64, delivered=64, settled=64, retired=64)
+            if cwd == VERSIONS[-1]:
+                cold.update(stage_us=dict(group_wait=dict(count=4, p99=0)))
+                steady.update(stage_us=dict(enqueue=dict(count=64, p99=25)))
             row = dict(runtime=cwd, client=cwd, publishers=64, sync_delay_ms=delay,
                        cold=cold, steady=steady)
             if run.call_count == 3:
@@ -103,6 +110,10 @@ class MatrixTest(unittest.TestCase):
                 steady["retired"] = 63
             if run.call_count == 5:
                 row["client"] = VERSIONS[0]
+            if run.call_count == 8:
+                cold["stage_us"] = dict(group_wait=dict(count=0, p99=0))
+            if run.call_count == 9:
+                steady["stage_us"] = dict(enqueue=dict(count=64, p99=-1))
             if run.call_count != 6:
                 print("ATTACH_RESULT", json.dumps(row), file=stdout)
             return SimpleNamespace(returncode=int(run.call_count == 7))
@@ -112,17 +123,50 @@ class MatrixTest(unittest.TestCase):
             rows = attach.compare({v: v for v in VERSIONS}, tmp, Path(tmp))
             self.assertEqual(len(list(Path(tmp).glob("*.log"))), 20)
         self.assertEqual(len(rows), 20)
-        self.assertEqual([i for i, r in enumerate(rows, 1) if "error" in r], [2, 3, 4, 5, 6, 7])
+        self.assertEqual([i for i, r in enumerate(rows, 1) if "error" in r], [2, 3, 4, 5, 6, 7, 8, 9])
         self.assertIn("status missed", rows[1]["error"])
         self.assertIn("registration groups", rows[2]["error"])
         self.assertIn("post-attach", rows[3]["error"])
         self.assertIn("version", rows[4]["error"])
         self.assertEqual(rows[6]["exit_code"], 1)
+        self.assertIn("invalid group_wait", rows[7]["error"])
+        self.assertIn("invalid enqueue", rows[8]["error"])
+        self.assertEqual(rows[1]["result"]["cold"]["stage_us"], dict(group_wait=dict(count=4, p99=0)))
+        for row in rows:
+            if "error" not in row and row["version"] == VERSIONS[-1]:
+                self.assertEqual(row["result"]["steady"]["stage_us"], dict(enqueue=dict(count=64, p99=25)))
         for delay in (0, 5):
             for i in range(5):
                 pair = [r["version"] for r in rows
                         if r["repeat"] == i + 1 and r["sync_delay_ms"] == delay]
                 self.assertEqual(tuple(pair), VERSIONS if (i + delay) % 2 == 0 else VERSIONS[::-1])
+
+    def test_both_versions_require_registration_pairs_and_bounded_commits(self):
+        for version in VERSIONS:
+            for bad in (None, dict(count=4, total=128, max=31), dict(count=4, total=128, max=30),
+                        dict(count=4, total=128, max=34), dict(count=5, total=128, max=32)):
+                cold = dict(attached=64, failed=0, records=128, syncs=4, gate_to_attach_us=dict(count=64),
+                            registration_group_size=bad)
+                row = dict(runtime=version, client=version, publishers=64, sync_delay_ms=0,
+                           cold=cold, steady={})
+                with self.assertRaisesRegex(ValueError, "registration groups"):
+                    attach.validate(row, version, 0)
+            for key in ("registration_group_size", "registration_group_commit_us"):
+                doc = document(version)
+                del doc["results"][0]["broker"][key]
+                with self.assertRaisesRegex(ValueError, "registration groups"):
+                    sample(doc, 8, 16, 0, version, 1, 40)
+
+    def test_attach_requires_ready_during_delivery_too(self):
+        version = VERSIONS[-1]
+        cold = dict(timeline(), status_ready=20, status_unresponsive=0, misses=0,
+                    attached=64, failed=0, records=128, syncs=4, gate_to_attach_us=dict(count=64),
+                    registration_group_size=dict(count=4, total=128, max=32))
+        steady = dict(timeline(), misses=1, accepted=64, delivered=64, settled=64, retired=64)
+        row = dict(runtime=version, client=version, publishers=64, sync_delay_ms=0,
+                   cold=cold, steady=steady)
+        with self.assertRaisesRegex(ValueError, "candidate status missed"):
+            attach.validate(row, version, 0)
 
     def test_idle_publisher_fails_either_version(self):
         for v in VERSIONS:
@@ -146,6 +190,49 @@ class MatrixTest(unittest.TestCase):
                 self.assertEqual(result["wal_sync_p50_us"], 6000)
                 self.assertEqual(result["wal_sync_max_us"], 8000)
                 self.assertEqual(result.get("injected_sync_p95_us"), 5900 if delay else None)
+
+    def test_stage_samples_required_for_candidate_and_controls_only(self):
+        previous, current = VERSIONS
+        required = ("publisher_flow", "group_wait", "group_sync", "capacity_rpc")
+        baseline = sample(document(previous), 8, 16, 0, previous, 1, 40)
+        self.assertEqual(baseline["enqueue_count"], 96)
+        self.assertEqual(baseline["enqueue_us"], 11)
+        for name in required:
+            key = name + "_us"
+            self.assertNotIn(key, baseline)
+            self.assertNotIn(name + "_count", baseline)
+            for variant in (current, "strict_ack"):
+                doc = document(current)
+                del doc["results"][0]["broker"][key]
+                with self.assertRaisesRegex(ValueError, "missing " + key):
+                    sample(doc, 8, 16, 0, variant, 1, 40, "strict_ack")
+        for malformed in (None, {}, dict(count=0, p99=1), dict(count=1, p99=-1),
+                          dict(count=1, p99=None), dict(count=True, p99=9)):
+            doc = document(current)
+            doc["results"][0]["broker"]["publisher_flow_us"] = malformed
+            with self.assertRaisesRegex(ValueError, "invalid publisher_flow_us"):
+                sample(doc, 8, 16, 0, current, 1, 40)
+
+    def test_stage_comparisons_only_when_observed_on_both_sides(self):
+        previous, current = VERSIONS
+        baseline = sample(document(previous), 8, 16, 0, previous, 1, 40)
+        doc = document(current)
+        doc["results"][0]["broker"].update(publisher_schedule_us=histogram(11, 20, 75),
+                                            pump_ack_us=histogram(10, 0, 0))
+        candidate = sample(doc, 8, 16, 0, current, 1, 40)
+        self.assertEqual(candidate["publisher_schedule_count"], 11)
+        self.assertEqual(candidate["publisher_schedule_us"], 75)
+        self.assertEqual(candidate["pump_ack_count"], 10)
+        self.assertEqual(candidate["pump_ack_us"], 0)
+        pair = (baseline, candidate)
+        ratios = comparison([aggregate([r], 1) for r in pair], [pair])
+        self.assertEqual(ratios["vs_" + previous]["enqueue_us"], 1)
+        self.assertNotIn("publisher_schedule_us", ratios["paired"][0])
+        control = sample(doc, 8, 16, 0, "strict_ack", 1, 40, "strict_ack")
+        pair = (control, dict(candidate, control="strict_ack", group_wait_us=18))
+        ratios = comparison([aggregate([r], 1) for r in pair], [pair])
+        self.assertIsNone(ratios["vs_strict_ack"]["pump_ack_us"])
+        self.assertEqual(ratios["worst_pair"]["group_wait_us"], dict(repeat=1, value=2))
 
     def test_incomplete_or_ineffective_delay_injection_fails(self):
         for version in VERSIONS:
@@ -194,7 +281,8 @@ class MatrixTest(unittest.TestCase):
                 sample(doc, 8, 16, 0, v, 1, 40)
 
     def test_control_cells_and_identity(self):
-        self.assertEqual(set(ablation.EDITS), {"strict_barriers", "no_followup", "no_poll"})
+        self.assertEqual(set(ablation.EDITS), {"strict_status", "strict_ack", "strict_barriers",
+                                               "no_followup", "no_poll"})
         for control in ablation.EDITS:
             expected = [(1, 4, 0), (1, 16, 0), (64, 4, 0), (64, 16, 5)]
             cells = matrix(PUBLISHERS, 5, control=control)
@@ -213,6 +301,20 @@ class MatrixTest(unittest.TestCase):
             matrix([64], 0, 16, "no_poll")
         with self.assertRaisesRegex(ValueError, "fixed ablation"):
             matrix([1], 10, control="strict_barriers")
+
+    def test_independent_barriers_preserve_operational_status_and_other_pump_path(self):
+        source = (ablation.ROOT / ablation.QUEUE).read_bytes()
+        for control, grouped_read, grouped_ack in (("strict_status", False, True),
+                                                   ("strict_ack", True, False),
+                                                   ("strict_barriers", False, False)):
+            changed = source
+            for before, after in ablation.EDITS[control]:
+                changed = changed.replace(before, after)
+            self.assertEqual(b"when kind in [:health, :observe, :pump_status]" in changed, grouped_read)
+            self.assertEqual(b":ets.insert_new(table, {:ack, {watcher, waiter}})" in changed, grouped_ack)
+            self.assertIn(b"when kind in [:health, :observe", changed)
+            self.assertIn(b"dispatch_now({:watch_ack, watcher}, waiter, data)", changed)
+            self.assertIn(b"defp call(:pump_status,", changed)
 
     def test_only_prescribed_edits_allowed_and_control_must_be_independent(self):
         path = ablation.QUEUE
@@ -431,8 +533,11 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual([r["status_query_count"] for r in rows], ["20", "20", "", "20"])
         for key in PHASES:
             self.assertEqual([r[key] for r in rows], ["600", "600", "", "600"])
-        self.assertEqual([r["registration_groups"] for r in rows], ["", "2", "", "2"])
-        self.assertEqual([r["registration_records"] for r in rows], ["", "16", "", "16"])
+        self.assertEqual([r["registration_groups"] for r in rows], ["2", "2", "", "2"])
+        self.assertEqual([r["registration_records"] for r in rows], ["16", "16", "", "16"])
+        self.assertEqual([r["capacity_rpc_us"] for r in rows], ["", "2", "", "2"])
+        self.assertEqual([r["capacity_rpc_count"] for r in rows], ["", "3", "", "3"])
+        self.assertEqual([r["enqueue_us"] for r in rows], ["11", "11", "", "11"])
         self.assertEqual(rows[2]["status"], "failed")
         self.assertEqual(rows[2]["wal_sync_us"], "")
         self.assertEqual(rows[3]["repeat"], "median")
@@ -446,7 +551,8 @@ class MatrixTest(unittest.TestCase):
             directory = command[-1]
             print("output from benchmark", file=stdout)
             if run_no == 1:
-                details = dict(category="released", metrics=dict(timeline=timeline()))
+                details = dict(category="released", metrics=dict(timeline=timeline(),
+                                                                  group_wait_us=histogram(7, 10, 20)))
                 doc = dict(results=[dict(reason="failure", failure=details)])
             elif run_no == 2:
                 return SimpleNamespace(returncode=-9)
@@ -467,6 +573,7 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual(len(summary["samples"]), 2)
         self.assertEqual(len(summary["failures"]), 2)
         self.assertEqual(summary["failures"][0]["status_over_750ms"], 2)
+        self.assertEqual(summary["failures"][0]["group_wait_us"], histogram(7, 10, 20))
         self.assertEqual(summary["failures"][1]["exit_code"], -9)
         self.assertEqual(len(summary["incomplete"]), 1)
         self.assertEqual(summary["medians"], [])

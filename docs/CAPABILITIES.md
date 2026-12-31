@@ -1,5 +1,13 @@
 # Capability and qualification matrix
 
+## [0.16.0 GitHub source release](releases/0.16.0.md)
+
+| Area | Available | Boundary |
+| --- | --- | --- |
+| [AMQP scheduling](AMQP10_BROKER.md#consumer-capacity-checks) | Coalesce preliminary consumer checks and isolate grouped observers from message storage | Dispatch checks fresh credit. Default publisher window remains one |
+| [Stage telemetry](TELEMETRY.md) | Separate scheduling, Flow, capacity, watch acknowledgement, group preparation and persistence | Successful grants exclude failed final attempts. Group sync includes more than the WAL sync |
+| [Qualification](qualification/2026-12-31-phase16.md) | Five scheduling controls, cold Attach and first delivery, TLS diagnostics, 13 upgrade baselines | Single node. Tail latency and filesystem performance require measurement on the target host |
+
 ## [0.15.0 GitHub source release](releases/0.15.0.md)
 
 | Area | Available | Boundary |

@@ -12,7 +12,7 @@ from statistics import median
 import ablation
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSIONS = ("0.14.0", "0.15.0")
+VERSIONS = ("0.15.0", "0.16.0")
 REPEATS = 5
 CONTROLS = ("release", *ablation.EDITS)
 CONTROL_CELLS = ((1, 4, 0), (1, 16, 0), (64, 4, 0), (64, 16, 5))
@@ -22,6 +22,9 @@ CELL = ("n", "publish_window", "sync_delay_ms", "seconds")
 LATENCIES = ("accept_latency_us", "e2e_latency_us")
 TRANSFER = ("pre_transfer_us", "post_transfer_us")
 SYNC = ("wal_sync_us", "wal_file_sync_us", "checkpoint_sync_us", "directory_sync_us")
+REQUIRED_STAGES = ("publisher_flow", "group_wait", "group_sync", "capacity_rpc")
+STAGES = REQUIRED_STAGES + ("publisher_schedule", "pump_ack", "enqueue")
+STAGE_TIMES = tuple(stage + "_us" for stage in STAGES)
 
 
 def require(condition, message):
@@ -160,6 +163,39 @@ def storage_metrics(broker, total, delay):
     return result
 
 
+def registration_metrics(groups, publishers, commits):
+    # One registration and one deadline per durable Target. Group sizes
+    # are exact record counts, bounded by 16 pairs per commit.
+    require(isinstance(groups, dict), "missing registration groups")
+    count, largest = groups.get("count"), groups.get("max")
+    require(type(count) is int and type(largest) is int and count == commits
+            and 1 <= count <= publishers and groups.get("total") == 2 * publishers
+            and 2 <= largest <= 32 and largest % 2 == 0
+            and largest + 2 * (count - 1) <= groups["total"] <= largest * count,
+            "incomplete registration groups")
+    return dict(registration_groups=count, registration_records=groups["total"])
+
+
+def validate_stage(name, histogram):
+    require(isinstance(histogram, dict) and type(histogram.get("count")) is int
+            and histogram["count"] > 0 and type(histogram.get("p99")) is int
+            and histogram["p99"] >= 0, f"invalid {name} stage histogram")
+
+
+def stage_metrics(broker, version):
+    result = {}
+    for stage in STAGES:
+        field = stage + "_us"
+        if field not in broker:
+            require(version != VERSIONS[-1] or stage not in REQUIRED_STAGES, f"missing {field}")
+            continue
+        histogram = broker[field]
+        validate_stage(field, histogram)
+        result[field] = histogram["p99"]
+        result[stage + "_count"] = histogram["count"]
+    return result
+
+
 def sample(document, n, k, delay, variant, repeat, seconds, control="release"):
     require(variant in variants(control), "wrong control")
     version = runtime(variant)
@@ -215,6 +251,7 @@ def sample(document, n, k, delay, variant, repeat, seconds, control="release"):
     result.update(timeline_metrics(broker["timeline"], variant, seconds))
     result.update(row["drain"])
     result.update(storage_metrics(broker, total, delay))
+    result.update(stage_metrics(broker, version))
     result["median_grant"] = broker["publisher_grant_size"]["p50"]
     for field in LATENCIES + TRANSFER:
         require(row[field]["count"] == starts, f"incomplete {field}")
@@ -238,12 +275,8 @@ def sample(document, n, k, delay, variant, repeat, seconds, control="release"):
     if variant == "no_followup":
         require(result["claim_in_group_count"] == result["claim_deferred_count"] == 0,
                 "unexpected follow-up claim")
-    if version == VERSIONS[-1]:
-        groups = broker.get("registration_group_size", {})
-        require(groups.get("total") == 2 * n and 1 <= groups["count"] <= n
-                and groups["count"] == broker["registration_group_commit_us"]["count"],
-                "incomplete registration groups")
-        result.update(registration_groups=groups["count"], registration_records=groups["total"])
+    result.update(registration_metrics(broker.get("registration_group_size"), n,
+                                       broker.get("registration_group_commit_us", {}).get("count")))
     result["max_pending"] = broker["pending_publications"]["max"]
     result["max_ready"] = broker["ready_count"]["max"]
     return result
@@ -253,7 +286,7 @@ def sample(document, n, k, delay, variant, repeat, seconds, control="release"):
 # belongs to its own repeat, not to a synthetic run combining all extremes.
 LOW = ("throughput", "completions", "consume_rate", "publisher_min_rate", "publisher_jain",
        "fast_jain")
-HIGH = LATENCIES + TRANSFER + (
+HIGH = LATENCIES + TRANSFER + STAGE_TIMES + (
     "publisher_max_gap_us", "drain_us", "syncs_per_publish", "writes_per_record",
     "status_misses", "status_over_750ms", "status_max_us", *PHASES,
     "broker_heartbeat_max_lag_us", "driver_heartbeat_max_lag_us", "wal_sync_us",
@@ -288,8 +321,9 @@ def aggregate(rows, repeats=REPEATS):
 def ratios(previous, current):
     # Compare counts over equal durations to avoid rounded rates.
     result = {"throughput": round(current["completions"] / previous["completions"], 6)}
-    for key in LATENCIES + TRANSFER + ("drain_us", "syncs_per_publish", "records_per_append",
-                                       "writes_per_record", "wal_sync_us"):
+    shared_stages = tuple(key for key in STAGE_TIMES if key in previous and key in current)
+    for key in LATENCIES + TRANSFER + shared_stages + (
+            "drain_us", "syncs_per_publish", "records_per_append", "writes_per_record", "wal_sync_us"):
         result[key] = round(current[key] / previous[key], 6) if previous[key] else None
     return result
 
@@ -331,6 +365,7 @@ def emit_csv(summary):
         "status_periodic_count", "status_query_count", *PHASES,
         "status_misses", "broker_heartbeat_max_lag_us", "driver_heartbeat_max_lag_us",
         "claim_in_group_count", "claim_deferred_count", "registration_groups", "registration_records",
+        *STAGE_TIMES, *(stage + "_count" for stage in STAGES),
     )
     output = StringIO()
     writer = csv.DictWriter(output, fieldnames=columns, extrasaction="ignore", lineterminator="\n")
@@ -389,8 +424,8 @@ def failure_details(document):
     summary.update({k: v for k, v in timeline.items() if k.startswith("status_")})
     summary.update({"broker_" + k: v for k, v in timeline.items() if k.startswith("heartbeat_")})
     summary.update({"driver_" + k: v for k, v in driver.items() if k.startswith("heartbeat_")})
-    for key in SYNC + ("injected_sync_us", "queue_deadline_us", "publication_recalled_us",
-                       "publication_abandoned_us"):
+    for key in SYNC + STAGE_TIMES + ("injected_sync_us", "queue_deadline_us", "publication_recalled_us",
+                                     "publication_abandoned_us"):
         if key in metrics:
             summary[key] = metrics[key]
     if row.get("reason"):

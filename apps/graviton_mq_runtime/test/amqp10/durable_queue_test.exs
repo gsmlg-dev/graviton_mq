@@ -1042,8 +1042,10 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     :atomics.put(armed, 1, 1)
     exchange = :ets.new(:exchange, [:public])
 
-    [c, health, d, status] =
-      burst(queue, exchange, [command("c"), :health, command("d"), :observe])
+    [c, health, hint, d, status] =
+      burst(queue, exchange, [command("c"), :health, :pump_status, command("d"), :observe])
+
+    assert {:known, %{free_messages: 0, free_bytes: 0, ready: 2}} = response(exchange, hint)
 
     assert {:known, {:error, :unknown_outcome}} = response(exchange, c)
     assert {:known, {:error, :unknown_outcome}} = response(exchange, d)
@@ -1107,6 +1109,98 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     :ets.delete(control, :armed)
     assert {:ok, [{_, %{encoded_content: "b"}, _}]} = Queue.claim(queue, "reader", lease, 1, 1024)
     assert_receive {:amqp10_queue_changed, ^queue}
+  end
+
+  test "observer overflow and a second pump ack close only their own prefix", context do
+    queue = open!(config(context))
+    :ok = Queue.watch(queue, self())
+    exchange = :ets.new(:exchange, [:public])
+    ack = {:pump_ack, self()}
+
+    # Use two kinds of observers to consume the same 16 slots. A full
+    # observer list still has room for exactly one acknowledgement.
+    commands =
+      [command("a"), ack] ++
+        List.duplicate(:pump_status, 15) ++
+        [
+          :observe,
+          command("b"),
+          :pump_status,
+          command("c"),
+          :pump_status,
+          ack,
+          command("d"),
+          ack,
+          command("e"),
+          :observe,
+          ack,
+          command("f")
+        ]
+
+    [a, first | rest] = burst(queue, exchange, commands)
+
+    {hints, [seen, b, overflow, c, next, second, d, barrier, e, last, third, f]} =
+      Enum.split(rest, 15)
+
+    assert {:known, {:ok, {:accepted_durable, ab}}} = response(exchange, a)
+    assert {:known, {:ok, {:accepted_durable, ^ab}}} = response(exchange, b)
+
+    for item <- [first, second, barrier, third],
+        do: assert({:known, :ok} = response(exchange, item))
+
+    for item <- [overflow | hints], do: assert({:known, %{ready: 2}} = response(exchange, item))
+    assert {:known, %{ready: 2, pending_watchers: 0}} = response(exchange, seen)
+
+    assert {:known, {:ok, {:accepted_durable, cd}}} = response(exchange, c)
+    assert {:known, {:ok, {:accepted_durable, ^cd}}} = response(exchange, d)
+    assert cd.position == ab.position + 2
+    assert {:known, %{ready: 4}} = response(exchange, next)
+
+    assert {:known, {:ok, {:accepted_durable, ef}}} = response(exchange, e)
+    assert {:known, {:ok, {:accepted_durable, ^ef}}} = response(exchange, f)
+    assert ef.position == cd.position + 2
+    assert {:known, %{ready: 6, pending_watchers: 0}} = response(exchange, last)
+    assert :ets.info(exchange, :size) == 0
+    assert %{pending_watchers: 0} = Queue.status(queue)
+  end
+
+  def collect_group(_, measurements, %{operation: op} = meta, {parent, queue})
+      when self() == queue and op in [:group_wait, :group_sync, :group_commit],
+      do: send(parent, {:timing, meta, measurements})
+
+  def collect_group(_, _, _, _), do: :ok
+
+  test "group timing ends at the sync result and exposes only counts and durations", context do
+    {queue, exchange, control, _} = pause_directory_sync(context)
+    id = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        id,
+        [:graviton_mq, :amqp10, :stage],
+        &__MODULE__.collect_group/4,
+        {self(), queue}
+      )
+
+    on_exit(fn -> :telemetry.detach(id) end)
+    [a, b] = burst(queue, exchange, [command("a"), command("b")])
+    assert_receive {:barrier, wal}, 5_000
+    refute_received {:timing, _, _}
+    :ets.delete(control, :armed)
+    send(wal, :release)
+    assert {:known, {:ok, {:accepted_durable, ref}}} = response(exchange, a)
+    assert {:known, {:ok, {:accepted_durable, ^ref}}} = response(exchange, b)
+
+    [wait, sync, total] =
+      for op <- [:group_wait, :group_sync, :group_commit] do
+        assert_receive {:timing, meta, measures}
+        assert meta == %{operation: op}
+        assert measures == %{count: 2, duration: measures.duration}
+        assert measures.duration >= 0
+        measures.duration
+      end
+
+    assert wait + sync <= total
   end
 
   test "empty claims consume group slots without appending records", context do

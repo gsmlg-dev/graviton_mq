@@ -535,6 +535,40 @@ The broker defaults remain 4,096 outstanding writes and 4 MiB, counted
 across connections. Reaching either bound can still close a connection.
 A small total byte count alone does not rule out write pressure.
 
+#### Diagnosing a TLS close under constrained scheduling
+
+Run the following from the umbrella root in separate VMs. The pipeline
+case sends 12,000 UNSUBSCRIBEs and checks every UNSUBACK in order, then
+PINGRESP, against a shared 15 s read deadline. Both runs use the same
+500 ms test budgets for the handshake and subsequent MQTT CONNECT, and
+the default broker-wide write limits. The per-writer packet limit in
+this read-ahead test is 100,000. The first run loads modules on demand.
+The second loads TLS and MQTT BEAM files in test setup, without opening
+a connection or retrying a handshake.
+
+```sh
+export ERL_FLAGS="+S 2:2 +Meamin"
+test_file=apps/graviton_mq/test/graviton_mq/mqtt_tls_test.exs
+GRAVITON_TLS_PROBE=cold mix test "$test_file" --only tls_pipeline --max-cases 1 --seed 911824
+GRAVITON_TLS_PROBE=1 mix test "$test_file" --only tls_pipeline --max-cases 1 --seed 911824
+mix test "$test_file" --only tls_pressure --max-cases 1 --seed 911824
+```
+
+Run the probe in isolation because Hell connection events are VM-wide.
+A server `stop` with `error=timeout` before `ready` identifies a handshake
+timeout even if OTP first reports `closed` on CONNECT or a CONNACK read.
+Client errors report elapsed time since starting the handshake for
+CONNECT writes, or since the last receive call began for reads. Read
+errors also report the stage and remaining packet count.
+`peak_writes` samples the test broker's outstanding writes at MQTT
+transitions. A client close alone does not identify a write limit.
+
+The separate `tls_pressure` test suspends the writer at `max_writes: 2`,
+sends three PINGREQs and checks the broker's `:write_limit` decision.
+The client must receive both admitted replies before the socket closes.
+
+### Failure and recovery boundaries
+
 Each instance has a supervised owner for the protocol aggregate, independent
 logical session records, temporary connection readers and bounded writers.
 Connection/listener failure preserves the owner. Since 2026-11-12

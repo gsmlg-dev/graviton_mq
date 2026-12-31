@@ -1567,7 +1567,10 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     route =
       case operation.kind do
         :demand ->
-          Telemetry.stage(:publisher_grant, route.waiting_since, value)
+          completed = System.monotonic_time()
+          Telemetry.stage_span(:publisher_grant, route.waiting_since, completed, value)
+          Telemetry.stage_span(:publisher_schedule, route.waiting_since, operation.started, value)
+          Telemetry.stage_span(:publisher_flow, operation.started, completed, value)
 
           %{
             route
@@ -1935,7 +1938,11 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
   end
 
   # Path 3.
-  defp answered(state, %{kind: :watch_ack}, {:known, :ok}), do: schedule(state)
+  defp answered(state, %{kind: :watch_ack, started: started}, {:known, :ok}) do
+    Telemetry.stage(:pump_ack, started)
+    schedule(state)
+  end
+
   defp answered(state, %{kind: :watch_ack} = entry, _outcome), do: fence(state, entry.queue)
 
   # Path 13: renew the watch, recover durable leases, then admit new routes.
@@ -2120,7 +2127,10 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
 
       %{phase: :active, busy: nil, queue_ref: nil, role: :sender} = route
       when route.settling == 0 or not is_nil(route.overlap) ->
-        case capacity(state, key) do
+        case sender_capacity(state, key, status, route) do
+          :collect ->
+            collect_waiter(state, route)
+
           # One optional claim behind an accepted settlement. Check fresh
           # credit here and again before sending the committed delivery.
           {:ok, %{messages: 1, bytes: bytes} = capacity}
@@ -2161,6 +2171,37 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
         {state, false}
     end
   end
+
+  # An idle ordinary consumer needs queue status before it can claim. Once
+  # one consumer has credit, its peers can join that queue's wave without
+  # polling each Connection twice. Recollect outstanding tickets so an
+  # intervening reply during a split wave cannot skip a consumer's turn.
+  # Never infer demand from a batch whose first slice has already run.
+  # Dispatch still checks actual capacity, including the latest drain token.
+  defp sender_capacity(
+         state,
+         key,
+         nil,
+         %{
+           queue: queue,
+           settling: 0,
+           overlap: nil,
+           recovery: nil,
+           pending_delivery: nil,
+           replay: []
+         } = route
+       )
+       when not is_map_key(state.status_batches, queue) and
+              (is_map_key(state.wave_waiters, queue) or is_map_key(state.status_waiters, queue)) do
+    cond do
+      MapSet.member?(state.pump_busy, elem(key, 0)) -> :busy
+      is_map_key(state.wave_waiters, queue) -> :collect
+      MapSet.member?(state.status_waiters[queue], waiter(route)) -> :collect
+      true -> capacity(state, key)
+    end
+  end
+
+  defp sender_capacity(state, key, _status, _route), do: capacity(state, key)
 
   defp full?(state, status) do
     status.free_messages < 1 or status.free_bytes < state.config.publication_budgets.message_bytes
@@ -2943,9 +2984,17 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
 
   # GenServer.call uses a process alias, so a reply after timeout is dropped.
   defp capacity(state, {connection, sid, identity}) do
-    if MapSet.member?(state.pump_busy, connection),
-      do: :busy,
-      else: {:ok, Connection.capacity(connection, sid, identity, @capacity_timeout)}
+    if MapSet.member?(state.pump_busy, connection) do
+      :busy
+    else
+      started = System.monotonic_time()
+
+      try do
+        {:ok, Connection.capacity(connection, sid, identity, @capacity_timeout)}
+      after
+        Telemetry.stage(:capacity_rpc, started)
+      end
+    end
   catch
     :exit, {:timeout, _} -> :busy
     :exit, _ -> :closed

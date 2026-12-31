@@ -6,7 +6,10 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from publisher_windows import ROOT, VERSIONS, check_builds, require, schedule, status_metrics
+from publisher_windows import (
+    ROOT, VERSIONS, check_builds, registration_metrics, require, schedule, status_metrics,
+    validate_stage,
+)
 
 N = 64
 
@@ -18,12 +21,7 @@ def validate(row, version, delay):
     require(cold["attached"] == N and cold["failed"] == 0
             and cold["gate_to_attach_us"]["count"] == N, "incomplete Attach")
     require(cold["records"] == 2 * N, "incomplete registration WAL")
-    if version == VERSIONS[-1]:
-        groups = cold["registration_group_size"]
-        require(groups["total"] == 2 * N and groups["count"] == cold["syncs"]
-                and 1 <= cold["syncs"] <= N, "incomplete registration groups")
-    else:
-        require(cold["syncs"] == 2 * N, "unexpected baseline sync count")
+    registration_metrics(cold.get("registration_group_size"), N, cold["syncs"])
     require(all(steady[key] == N for key in ("accepted", "delivered", "settled", "retired")),
             "incomplete post-attach traffic")
     for phase in (cold, steady):
@@ -33,6 +31,12 @@ def validate(row, version, delay):
         require(phase["misses"] == counts["status_misses"], "inconsistent miss count")
         if version == VERSIONS[-1]:
             require(phase["misses"] == 0, "candidate status missed")
+        # Registration and first delivery exercise different operations.
+        # Keep each phase's own observations in ATTACH_RUN and summary.json.
+        stages = phase.get("stage_us", {})
+        require(isinstance(stages, dict), "invalid stage_us")
+        for name, histogram in stages.items():
+            validate_stage(name, histogram)
 
 
 def compare(trees, data, out):

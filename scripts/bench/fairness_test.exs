@@ -785,6 +785,12 @@ defmodule GravitonMQBench.FairnessTest do
           queue_deadline: 1,
           publication_recalled: 1,
           publication_abandoned: 1,
+          publisher_schedule: 1,
+          publisher_flow: 1,
+          pump_ack: 1,
+          capacity_rpc: 1,
+          group_wait: 1,
+          group_sync: 1,
           publisher_grant: 8,
           publisher_retry: 1,
           publisher_wait: 1,
@@ -825,7 +831,8 @@ defmodule GravitonMQBench.FairnessTest do
     assert result.pump_status_size.p99 == 8
     assert result.queue_status_waiters.p99 == 64
 
-    for metric <- ~w(pump_us pump_status_us queue_status_us) do
+    for metric <-
+          ~w(pump_us pump_status_us queue_status_us publisher_schedule_us publisher_flow_us pump_ack_us capacity_rpc_us group_wait_us group_sync_us) do
       assert result[metric].p99 == 56
     end
 

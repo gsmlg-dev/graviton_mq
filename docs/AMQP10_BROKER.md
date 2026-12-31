@@ -526,7 +526,14 @@ expiry requires a sweep and a fresh hint. Public status still visits
 the owner and reports a missing response explicitly. One pending
 `:pump_ack` can wait for the same commit. The queue sends any notification,
 clears the watch and replies to the Manager, which schedules another wave.
-A second acknowledgement forces a barrier. An empty single-credit claim
+A second acknowledgement forces a barrier. The owner stores the one
+pending acknowledgement and up to 16 shared observers in separate
+private ETS rows while a group is open. Joining a group can therefore
+avoid copying committed and provisional messages. Only the queue owner
+can drain the rows. A seventeenth observer forces a barrier. Even after
+an uncertain sync the owner clears both rows. Hints then show zero free
+capacity and operational queries report storage failure. An acknowledgement
+only re-arms notifications. An empty single-credit claim
 uses a request slot without emitting a record. It sees the prefix at its
 original position even when later enqueues join the group.
 
@@ -535,6 +542,22 @@ claim, settlement or watcher notification waits for the same sync boundary.
 Uncertain writes freeze that queue. A publishing Connection closes without
 an outcome. Recovery can replay a complete prefix of a partially written
 group. Applications must reconcile uncertain outcomes.
+
+### Consumer capacity checks
+
+An idle ordinary consumer needs a committed scheduling hint before
+claiming work. When one consumer has already requested a hint in this
+wave, peers on the same queue can join without another preliminary
+Connection call. When the exact ticket already awaits a response, a
+subsequent wave can skip the duplicate probe. A partially dispatched
+batch cannot establish that a ticket still has a turn. A later wave
+retains its normal checks in that case.
+
+The Manager still rotates tickets by generation and checks the live
+Link, current credit, drain token and session capacity at dispatch.
+Zero credit alone cannot start a regular wave. Pending deliveries,
+recovery, settlement overlap and replay keep their existing checks.
+The Manager does not cache the result of a capacity call.
 
 ### Sharing a retirement with the next claim
 

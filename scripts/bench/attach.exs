@@ -143,10 +143,18 @@ defmodule GravitonMQBench.Attach do
       status = Timeline.snapshot(timeline)
       samples = Enum.filter(status.events, &(&1.kind == :amqp_status))
 
+      stage_us =
+        for key <-
+              ~w(publisher_schedule publisher_flow pump_ack group_wait group_sync capacity_rpc enqueue queue_status pump_status claim_in_group claim_deferred),
+            %{count: count, p99: p99} <- [stats[key <> "_us"]],
+            into: %{},
+            do: {key, %{count: count, p99: p99}}
+
       summary =
         status
         |> Map.drop([:events, :heartbeat_count, :heartbeat_max_lag_us])
         |> Map.merge(%{
+          stage_us: stage_us,
           misses: status.status_count - status.status_ready,
           samples: samples,
           syncs: get_in(stats, ["wal_sync_us", :count]) || 0,

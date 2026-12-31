@@ -174,6 +174,12 @@ groups and credit grants.
 | `:publisher_probe` | First soft deferral to timed probe decision under pressure |
 | `:credit` | Publisher demand command to its completion |
 | `:publisher_grant` | First eligibility through successful demand, including retries. Count is the actual number of slots |
+| `:publisher_schedule` | First eligibility through issue of the successful demand command. Includes earlier retries, pressure, other waiters and queue reads |
+| `:publisher_flow` | Issue of that final demand command through its successful completion at the Manager. Both parts of a successful grant use its actual slot count |
+| `:capacity_rpc` | One synchronous consumer capacity call including timeout or exit. Excludes skipped probes and a Connection already marked busy |
+| `:pump_ack` | Submission of a Manager watch acknowledgement through its successful reply, including any group wait |
+| `:group_wait` | First staged command through the start of persistence, including group preparation and mailbox time, for every staged group |
+| `:group_sync` | Entry to return of the persistence commit for that group, including admission checks and any compaction. Both group stages count attempted records, including registration pairs |
 | `:publisher_retry` | Demand command through retryable capacity refusal, excluding the subsequent delay |
 | `:transfer` | Send command to its resolution, potentially including remote settlement |
 | `:claim`, `:enqueue`, `:settle` | Queue request to the Manager receiving an on-time reply, including queue wait and storage work |
@@ -196,6 +202,16 @@ and WAL timings overlap. A stage sample alone does not prove success.
 Publisher wait and probe are mutually exclusive. A publisher that never
 deferred, or lost its Link before credit was selected, produces neither.
 Inspect the two with `deferred_publishers` to include waiting Links.
+For each successful grant the two parts share the same boundary. The
+`:credit` distribution also includes failed attempts. A publisher waiting
+on its previous receipt retirement has no new ticket yet. Compare the
+client's time before the first Transfer with both `:publication_retire`
+and `:publisher_schedule`. Neither a command completion nor a grant
+timestamps receipt by the peer. The two group stages use timestamps
+taken before their handlers run. Compare `:group_sync` with the narrower
+WAL sync measurement. Do not add or subtract percentiles from different
+distributions. These events have no Link, queue or peer labels.
+
 The adaptive interval overlaps the corresponding group timing. It includes
 preparation and mailbox time even if a timer never fires. Mixed groups
 emit only the mixed timing among the commit operations. The other group timings count

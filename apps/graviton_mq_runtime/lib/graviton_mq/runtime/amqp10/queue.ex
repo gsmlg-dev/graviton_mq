@@ -118,7 +118,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
         table = :ets.new(__MODULE__, [:set, :private])
         # Leases were released first so their deadlines count towards the
         # initial sweep, including time spent offline.
-        data = data |> expire_due() |> arm_expiry()
+        data = data |> Map.put(:table, table) |> expire_due() |> arm_expiry()
 
         if data.storage_failure do
           Persistence.close(data.persistence)
@@ -177,7 +177,30 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     end)
   end
 
-  defp execute(message, waiter, state) do
+  # While a group is open only its owner can cross the barrier. Keep these
+  # bounded waiters in separate private rows, so joining a commit copies
+  # neither the committed queue nor the provisional messages and events.
+  defp execute(message, waiter, %{group_marker: marker} = state) do
+    if is_reference(marker) and join_group(message, waiter, state.table) do
+      {:noreply, state}
+    else
+      execute_now(message, waiter, state)
+    end
+  end
+
+  defp join_group({:pump_ack, watcher}, waiter, table),
+    do: :ets.insert_new(table, {:ack, {watcher, waiter}})
+
+  defp join_group(kind, waiter, table) when kind in [:health, :observe, :pump_status] do
+    observers = :ets.lookup_element(table, :observers, 2, [])
+
+    length(observers) < @max_observers and
+      :ets.insert(table, {:observers, [{kind, waiter} | observers]})
+  end
+
+  defp join_group(_, _, _), do: false
+
+  defp execute_now(message, waiter, state) do
     data = :ets.lookup_element(state.table, :state, 2)
     next = dispatch(message, waiter, data)
     {:noreply, save(state, next)}
@@ -224,22 +247,10 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     end
   end
 
-  # A Manager wakeup only needs to know that it should run another wave.
-  # Keep the notification pending until the shared prefix commits, then
-  # acknowledge it before another transition can send a fresh notification.
-  defp dispatch({:pump_ack, watcher}, waiter, %{group: %{ack: nil} = group} = data) do
-    %{data | group: %{group | ack: {watcher, waiter}}}
-  end
-
+  # Only one Manager wakeup can wait for this prefix. A second must see
+  # the completed acknowledgement, even if it comes from another watcher.
   defp dispatch({:pump_ack, watcher}, waiter, data),
     do: dispatch_now({:watch_ack, watcher}, waiter, data)
-
-  # Scheduling hints and operational polls can include later writes from
-  # this group. Direct :status and :watch_ack calls remain FIFO barriers.
-  defp dispatch(kind, waiter, %{group: %{observers: observers} = group} = data)
-       when kind in [:health, :observe, :pump_status] and length(observers) < @max_observers do
-    %{data | group: %{group | observers: [{kind, waiter} | observers]}}
-  end
 
   defp dispatch(:health, waiter, data) do
     data = flush(data)
@@ -294,9 +305,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
 
   defp health(data), do: %{storage: if(data.storage_failure, do: :failed, else: :ready)}
 
-  defp complete_observers(data, %{observers: []}), do: data
+  defp complete_observers(data, []), do: data
 
-  defp complete_observers(data, %{observers: observers}) do
+  defp complete_observers(data, [{:observers, observers}]) do
     # Run expiry once before both snapshots. Health alone never starts a sweep.
     data =
       if Enum.any?(observers, fn {k, _} -> k != :health end), do: expire_due(data), else: data
@@ -330,8 +341,6 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
                marker: make_ref(),
                adaptive: kind != :registration and adaptive?(data),
                events: [],
-               observers: [],
-               ack: nil,
                waiters: [],
                remaining: min(@group_bytes, Persistence.group_budget(data.persistence, pending))
              },
@@ -342,8 +351,6 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
         kind: if(data.group && data.group.kind != kind, do: :mixed, else: kind),
         marker: group.marker,
         adaptive: group.adaptive,
-        observers: group.observers,
-        ack: group.ack,
         machine: next,
         events: prepend_events(event, group.events),
         waiters: [{waiter, started, result} | group.waiters],
@@ -476,11 +483,20 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     events = Enum.reverse(group.events)
     [{_, first, _} | _] = waiters = Enum.reverse(group.waiters)
 
+    count = length(events)
+    sync_started = System.monotonic_time()
+    result = Persistence.commit(data.persistence, events, data.machine, group.machine)
+    synced = System.monotonic_time()
+
+    # Capture both boundaries before invoking synchronous telemetry handlers.
+    GravitonMQ.Runtime.Telemetry.stage_span(:group_wait, first, sync_started, count)
+    GravitonMQ.Runtime.Telemetry.stage_span(:group_sync, sync_started, synced, count)
+
     if group.adaptive,
-      do: GravitonMQ.Runtime.Telemetry.stage(:adaptive_group, first, length(events))
+      do: GravitonMQ.Runtime.Telemetry.stage_span(:adaptive_group, first, sync_started, count)
 
     next =
-      case Persistence.commit(data.persistence, events, data.machine, group.machine) do
+      case result do
         {:ok, p} ->
           next = committed(data, p, group.machine)
           if group.kind == :registration, do: attach_group(next, waiters), else: next
@@ -499,7 +515,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
         :mixed -> :mixed_group_commit
       end
 
-    GravitonMQ.Runtime.Telemetry.stage(stage, first, length(events))
+    GravitonMQ.Runtime.Telemetry.stage(stage, first, count)
 
     for {waiter, started, prepared} <- waiters do
       result =
@@ -531,17 +547,17 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     next = notify(%{next | group: nil})
 
     next =
-      case group.ack do
-        nil ->
+      case :ets.take(data.table, :ack) do
+        [] ->
           next
 
-        {watcher, {from, _, _} = waiter} ->
+        [{:ack, {watcher, {from, _, _} = waiter}}] ->
           {:reply, result, next} = call({:watch_ack, watcher}, from, next)
           reply(waiter, result)
           next
       end
 
-    complete_observers(next, group)
+    complete_observers(next, :ets.take(data.table, :observers))
   end
 
   defp attach_group(data, waiters) do

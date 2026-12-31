@@ -1,7 +1,7 @@
 # Diagnosing AMQP fairness failures
 
 Run the [fairness driver](README.md) from the current tree against both
-compiled versions. Both 0.14.0 and 0.15.0 report the public call, WAL
+compiled versions. Both 0.15.0 and 0.16.0 report the public call, WAL
 completions and detailed query phases. Use the same host, volume,
 scheduler settings and sampling interval for both sides of a comparison.
 
@@ -50,13 +50,45 @@ Use the [concurrent Attach probe](README.md#concurrent-durable-target-attach)
 to reproduce an early miss. It takes separate snapshots during registration
 and after all Attach operations finish. Compare `cold.misses` with
 `steady.misses`, and read `samples` in the corresponding phase.
-Each successful Target registration adds two WAL records. A 0.14.0 run
-normally needs two syncs per Target. On 0.15.0, compare `cold.syncs`
+Each successful Target registration adds two WAL records. Both versions
+batch adjacent registrations. Compare `cold.syncs`
 with `cold.registration_group_size.count` and inspect the number of records
 in each group. Setup, including ordinary receiver registration, occurs
 before the cold counters start. The probe polls at a fixed 10 ms after
 each result. The fairness poll settings below only affect the fairness
 driver.
+
+## Isolating Manager scheduling barriers
+
+Use the [paired controls](README.md#isolating-scheduling-and-polling-costs)
+on the same candidate commit. If `strict_status` helps, inspect the
+pre-Transfer wait alongside the queue status and commit histograms.
+If `strict_ack` helps, check the interval between scheduling waves
+and the consumer claim counts. Check both against `strict_barriers`
+for a combined effect. Track registration time, first-batch drain and
+sustained p99 separately. A scheduling hint can serve many Links, so
+its p99 cannot be subtracted from a per-publication p99.
+
+The fairness comparison reports a p99 in microseconds (`<stage>_us`)
+and sample count (`<stage>_count`) for each observed stage. The Attach
+probe groups the same measurements by phase under `stage_us`. Counts
+measure completed observations. One grant can cover multiple messages
+and one commit can cover multiple queue requests.
+
+| Stage | Interval |
+| --- | --- |
+| `publisher_schedule` | Time from eligibility until the Manager requests a successful grant |
+| `publisher_flow` | Grant request through completion of the demand RPC |
+| `pump_ack` | Time from sending a watch acknowledgement to receiving a successful queue reply |
+| `group_wait` | First staged request in a group to the start of its commit |
+| `group_sync` | Time inside the persistence commit, including work beyond the WAL file sync |
+| `capacity_rpc` | Time spent querying capacity on a remote Connection |
+| `enqueue` | Queue publication request through its reply |
+
+Compare scheduling and Flow separately when grants slow down. Compare
+group wait and commit separately when enqueue time grows. Even two
+adjacent stages can have their largest values on different requests.
+Adding their p99s does not recover the p99 of the whole operation.
 
 ## Reading the probes
 
