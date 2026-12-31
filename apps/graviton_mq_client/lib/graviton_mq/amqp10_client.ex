@@ -142,6 +142,14 @@ defmodule GravitonMQ.AMQP10Client do
   @doc """
   Send authoritative, already encoded format-zero message bytes.
 
+  The optional client setting `publication_window: {:fixed, k} | {:adaptive, k}`
+  limits new sends per sender Link, including queued and unsettled operations
+  (1..65_536). The default adds no limit. Adaptive admission accounts for
+  credit, Session and writer headroom and recent Accepted completions. The
+  first send may queue even at zero credit. On `{:error, :backpressure}` keep
+  the message and its original deadline and retry after progress. Other
+  operation, recovery and byte limits still apply.
+
   On a resumable sender supply a fresh `:delivery_tag` for each logical
   publication as an AMQP binary up to 32 bytes. Keep tags unique across
   reconnects and restarts while recovery is possible, even after local
@@ -153,7 +161,7 @@ defmodule GravitonMQ.AMQP10Client do
   An interrupted send may be `:unknown`. No publication is automatically retried.
   """
   def send_message(client, session, link_identity, encoded_message, options \\ []),
-    do: command(client, {:session, session, {:send, link_identity, encoded_message, options}})
+    do: publish(client, :normal, session, link_identity, encoded_message, options)
 
   @doc """
   Like `send_message/5`, with no queueing before the first Transfer.
@@ -170,7 +178,18 @@ defmodule GravitonMQ.AMQP10Client do
   that has already reached the owner.
   """
   def try_send_message(client, session, link_identity, encoded_message, options \\ []),
-    do: GenServer.call(client, {:try_send, session, link_identity, encoded_message, options})
+    do: publish(client, :immediate, session, link_identity, encoded_message, options)
+
+  defp publish(client, mode, sid, link, raw, opts),
+    do: GenServer.call(client, {:publish, mode, sid, link, raw, opts, System.monotonic_time()})
+
+  @doc """
+  Inspect new sends on an attached sender Link. Returns `{:ok, snapshot}`
+  or `{:error, :unknown_sender}`. Ages and completion intervals are in
+  microseconds. The window is advisory and reserves no capacity.
+  """
+  def publication_status(client, session, link),
+    do: GenServer.call(client, {:publication_status, session, link})
 
   @doc """
   Resume one unsettled publication on a restored sender.

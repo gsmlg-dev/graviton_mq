@@ -12,15 +12,24 @@ from statistics import median
 import ablation
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSIONS = ("0.15.0", "0.16.0")
+VERSIONS = ("0.16.0", "0.17.0")
 REPEATS = 5
 CONTROLS = ("release", *ablation.EDITS)
 CONTROL_CELLS = ((1, 4, 0), (1, 16, 0), (64, 4, 0), (64, 16, 5))
+ADAPTIVE_CELLS = ((1, 4, 0), (1, 16, 0), (64, 1, 0), (64, 4, 0), (64, 16, 0), (64, 16, 5))
 PUBLISHERS = (64, 1)
 WINDOWS = (16, 1, 4)
 CELL = ("n", "publish_window", "sync_delay_ms", "seconds")
 LATENCIES = ("accept_latency_us", "e2e_latency_us")
 TRANSFER = ("pre_transfer_us", "post_transfer_us")
+ADMISSION = ("admission_wait_us", "admitted_to_transfer_us")
+COUNTERS = ("submission_attempts", "backpressure_count", "deferred_submissions",
+            "admission_timeouts", "max_client_inflight")
+CLIENT_STAGES = ("total_us", "admission_us", "queue_us", "credit_us", "fifo_us",
+                 "session_us", "writer_us", "settlement_us")
+CLIENT_TIMES = tuple("client_" + stage for stage in CLIENT_STAGES)
+DRAIN = ("last_accept_us", "last_arrival_us", "arrival_after_accept_us", "settle_and_poll_us",
+         "slow_inflight_at_cutoff", "slow_arrivals_after_cutoff")
 SYNC = ("wal_sync_us", "wal_file_sync_us", "checkpoint_sync_us", "directory_sync_us")
 REQUIRED_STAGES = ("publisher_flow", "group_wait", "group_sync", "capacity_rpc")
 STAGES = REQUIRED_STAGES + ("publisher_schedule", "pump_ack", "enqueue")
@@ -33,6 +42,9 @@ def require(condition, message):
 
 
 def variants(control):
+    # Ratios are always treatment / baseline. Only this treatment opts in.
+    if control == "adaptive":
+        return VERSIONS[-1], control
     return VERSIONS if control == "release" else (control, VERSIONS[-1])
 
 
@@ -44,7 +56,8 @@ def matrix(counts, sync_delay_ms, window=None, control="release"):
     if control != "release":
         require(control in ablation.EDITS, "unknown control")
         require(sync_delay_ms in (0, 5), "fixed ablation delays")
-        selected = [(n, k, d) for n, k, d in CONTROL_CELLS
+        workloads = ADAPTIVE_CELLS if control == "adaptive" else CONTROL_CELLS
+        selected = [(n, k, d) for n, k, d in workloads
                     if n in counts and (window is None or k == window) and d <= sync_delay_ms]
         require(selected, "unsupported ablation workload")
         return selected
@@ -182,18 +195,77 @@ def validate_stage(name, histogram):
             and histogram["p99"] >= 0, f"invalid {name} stage histogram")
 
 
-def stage_metrics(broker, version):
+def stage_metrics(broker):
     result = {}
     for stage in STAGES:
         field = stage + "_us"
         if field not in broker:
-            require(version != VERSIONS[-1] or stage not in REQUIRED_STAGES, f"missing {field}")
+            require(stage not in REQUIRED_STAGES, f"missing {field}")
             continue
         histogram = broker[field]
         validate_stage(field, histogram)
         result[field] = histogram["p99"]
         result[stage + "_count"] = histogram["count"]
     return result
+
+
+def admission_metrics(row, variant, starts, total):
+    adaptive = variant == "adaptive"
+    require(row.get("adaptive") is adaptive, "wrong admission policy")
+    require(all(type(row.get(k)) is int and row[k] >= 0 for k in COUNTERS),
+            "invalid admission counters")
+    rejected, deferred = row["backpressure_count"], row["deferred_submissions"]
+    require(row["submission_attempts"] == total + rejected
+            and deferred <= min(total, rejected) and bool(deferred) == bool(rejected)
+            and (adaptive or rejected == 0), "inconsistent admission retries")
+    require(row["admission_timeouts"] == 0, "admission timeout")
+    for key in COUNTERS:
+        values = [sender.get(key) for sender in row["publishers"]]
+        reduce = max if key == "max_client_inflight" else sum
+        require(all(type(v) is int and v >= 0 for v in values) and reduce(values) == row[key],
+                f"inconsistent publisher {key}")
+    depth, occupied = row.get("mean_client_inflight"), row.get("mean_inflight")
+    peak, k, n = row["max_client_inflight"], row["publish_window"], row["n"]
+    require(type(depth) in (float, int) and type(occupied) in (float, int)
+            and 1 <= peak <= k and 0 <= depth <= n * peak and depth <= occupied <= n * k,
+            "invalid publisher depth")
+    result = {key: row[key] for key in COUNTERS}
+    result.update(mean_client_inflight=depth)
+    # The driver times the original start through any retry and drain. Client
+    # events instead cover all accepted submissions, including the warm-up.
+    for field in LATENCIES + TRANSFER + ADMISSION:
+        validate_stage(field, row.get(field))
+        require(row[field]["count"] == starts, f"incomplete {field}")
+        result[field] = row[field]["p99"]
+    require(all(result[key] <= result["pre_transfer_us"] for key in ADMISSION)
+            and all(result[key] <= result["accept_latency_us"] for key in TRANSFER),
+            "inconsistent submission latency")
+    if runtime(variant) == VERSIONS[-1]:
+        client = row.get("client_publication")
+        require(isinstance(client, dict), "missing client publication metrics")
+        for key in CLIENT_STAGES:
+            validate_stage("client_" + key, client.get(key))
+            require(client[key]["count"] == total, f"incomplete client_{key}")
+            result["client_" + key] = client[key]["p99"]
+        require(all(result[key] <= result["client_total_us"] for key in CLIENT_TIMES)
+                and all(result["client_" + key] <= result["client_queue_us"] for key in
+                        ("credit_us", "fifo_us", "session_us", "writer_us")),
+                "inconsistent client publication latency")
+    return result
+
+
+def drain_metrics(row, slow_total):
+    drain = row.get("drain")
+    require(isinstance(drain, dict) and all(type(drain.get(k)) is int and drain[k] >= 0 for k in DRAIN),
+            "invalid drain measurements")
+    pending = drain["slow_inflight_at_cutoff"]
+    require(pending <= row["credit"] and pending + drain["slow_arrivals_after_cutoff"] <= slow_total,
+            "invalid slow receiver counts")
+    accept, arrival = drain["last_accept_us"], drain["last_arrival_us"]
+    require(drain["arrival_after_accept_us"] == max(0, arrival - accept)
+            and drain["settle_and_poll_us"] == max(0, row["drain_us"] - max(accept, arrival)),
+            "inconsistent drain measurements")
+    return {key: drain[key] for key in DRAIN}
 
 
 def sample(document, n, k, delay, variant, repeat, seconds, control="release"):
@@ -205,8 +277,8 @@ def sample(document, n, k, delay, variant, repeat, seconds, control="release"):
     require(env["measure_ms"] == seconds * 1000 and env["warmup_ms"] == 1000,
             "wrong measurement window")
     row, = document["results"]
-    expected = dict(runtime_version=version, n=n, publish_window=k, sync_delay_ms=delay,
-                    credit=1, payload_bytes=256,
+    expected = dict(runtime_version=version, client_version=version, n=n, publish_window=k,
+                    sync_delay_ms=delay, credit=1, payload_bytes=256,
                     durable_target=True, publish_timeout_ms=180000, status="passed", duplicates=0)
     for key, value in expected.items():
         require(row[key] == value, f"expected {key}={value}, got {row[key]}")
@@ -241,7 +313,8 @@ def sample(document, n, k, delay, variant, repeat, seconds, control="release"):
     require(abs(completed / seconds - row["throughput"]) <= 0.050001, "incorrect throughput")
 
     result = {key: row[key] for key in (
-        "runtime_version", "n", "publish_window", "sync_delay_ms", "published", "throughput",
+        "runtime_version", "client_version", "adaptive", "n", "publish_window", "sync_delay_ms",
+        "published", "delivered", "duplicates", "throughput",
         "consume_rate", "publisher_min_rate", "publisher_jain", "idle_publishers", "fast_jain",
         "publisher_max_gap_us", "drain_us", "mean_inflight"
     )}
@@ -249,13 +322,11 @@ def sample(document, n, k, delay, variant, repeat, seconds, control="release"):
                   control=control, variant=variant)
     require("timeline" in broker, "missing timeline")
     result.update(timeline_metrics(broker["timeline"], variant, seconds))
-    result.update(row["drain"])
+    result.update(drain_metrics(row, receivers[0]["total"]))
+    result.update(admission_metrics(row, variant, starts, total))
     result.update(storage_metrics(broker, total, delay))
-    result.update(stage_metrics(broker, version))
+    result.update(stage_metrics(broker))
     result["median_grant"] = broker["publisher_grant_size"]["p50"]
-    for field in LATENCIES + TRANSFER:
-        require(row[field]["count"] == starts, f"incomplete {field}")
-        result[field] = row[field]["p99"]
     for field in ("publisher_grant_us", "publication_retire_us", "queue_us",
                   "mixed_group_commit_us"):
         if field in broker:
@@ -286,7 +357,8 @@ def sample(document, n, k, delay, variant, repeat, seconds, control="release"):
 # belongs to its own repeat, not to a synthetic run combining all extremes.
 LOW = ("throughput", "completions", "consume_rate", "publisher_min_rate", "publisher_jain",
        "fast_jain")
-HIGH = LATENCIES + TRANSFER + STAGE_TIMES + (
+HIGH = LATENCIES + TRANSFER + ADMISSION + CLIENT_TIMES + STAGE_TIMES + (
+    "backpressure_count", "deferred_submissions", "admission_timeouts",
     "publisher_max_gap_us", "drain_us", "syncs_per_publish", "writes_per_record",
     "status_misses", "status_over_750ms", "status_max_us", *PHASES,
     "broker_heartbeat_max_lag_us", "driver_heartbeat_max_lag_us", "wal_sync_us",
@@ -306,7 +378,7 @@ def worst(rows):
 
 def aggregate(rows, repeats=REPEATS):
     require(sorted(r["repeat"] for r in rows) == list(range(1, repeats + 1)), "incomplete repeats")
-    identity = ("runtime_version", "control", "variant") + CELL
+    identity = ("runtime_version", "client_version", "adaptive", "control", "variant") + CELL
     require(all(len({r[key] for r in rows}) == 1 for key in identity), "mixed benchmark cells")
     result = {key: rows[0][key] for key in identity}
     for key in rows[0]:
@@ -321,8 +393,10 @@ def aggregate(rows, repeats=REPEATS):
 def ratios(previous, current):
     # Compare counts over equal durations to avoid rounded rates.
     result = {"throughput": round(current["completions"] / previous["completions"], 6)}
-    shared_stages = tuple(key for key in STAGE_TIMES if key in previous and key in current)
-    for key in LATENCIES + TRANSFER + shared_stages + (
+    shared_stages = tuple(key for key in STAGE_TIMES + CLIENT_TIMES
+                          if key in previous and key in current)
+    for key in LATENCIES + TRANSFER + ADMISSION + shared_stages + (
+            "mean_inflight", "mean_client_inflight", "max_client_inflight",
             "drain_us", "syncs_per_publish", "records_per_append", "writes_per_record", "wal_sync_us"):
         result[key] = round(current[key] / previous[key], 6) if previous[key] else None
     return result
@@ -358,7 +432,10 @@ def emit(kind, record):
 def emit_csv(summary):
     columns = (
         "control", "variant", "n", "publish_window", "sync_delay_ms", "repeat", "status",
-        "seconds", "completions", "throughput", "consume_rate", *LATENCIES, *TRANSFER,
+        "runtime_version", "client_version", "adaptive", "seconds", "published", "delivered",
+        "duplicates", "starts", "completions",
+        "throughput", "consume_rate", *LATENCIES, *TRANSFER, *ADMISSION,
+        *COUNTERS, "mean_inflight", "mean_client_inflight", *CLIENT_TIMES, *DRAIN,
         "publisher_jain", "publisher_max_gap_us", "drain_us", "syncs_per_publish",
         "writes_per_record", "wal_sync_p50_us", "wal_sync_us", "injected_sync_us",
         "status_count", "status_max_us", "status_over_750ms", "status_interval_ms",
@@ -381,8 +458,21 @@ def emit_csv(summary):
         print("CREDIT_CSV", line)
 
 
+def drain_groups(group):
+    # A remaining 200 ms consumer sleep can dominate drain. Retain both
+    # strata and their repeat IDs without dropping either from comparisons.
+    identity = {key: group[0][key] for key in CELL + ("control", "variant")}
+    for pending in (0, 1):
+        matching = [s for s in group if s["slow_inflight_at_cutoff"] == pending]
+        if matching:
+            medians = {key: median(s[key] for s in matching)
+                       for key in ("drain_us", *DRAIN) if key != "slow_inflight_at_cutoff"}
+            yield dict(identity, slow_inflight_at_cutoff=pending,
+                       repeats=[s["repeat"] for s in matching], medians=medians)
+
+
 def report(samples, failures, cells, control, repeats):
-    medians, comparisons, incomplete = [], [], []
+    medians, comparisons, incomplete, drains = [], [], [], []
     for n, k, delay in cells:
         cell = [s for s in samples if (s["n"], s["publish_window"], s["sync_delay_ms"]) ==
                 (n, k, delay)]
@@ -399,11 +489,15 @@ def report(samples, failures, cells, control, repeats):
         for group in summaries:
             emit("MEDIAN", group)
         medians.extend(summaries)
+        for group in groups:
+            for record in drain_groups(group):
+                drains.append(record)
+                emit("DRAIN", record)
         comparisons.append(comparison(summaries, zip(*groups)))
         emit("COMPARISON", comparisons[-1])
 
     return dict(control=control, repeats=repeats, samples=samples, failures=failures,
-                medians=medians, comparisons=comparisons, incomplete=incomplete)
+                medians=medians, comparisons=comparisons, incomplete=incomplete, drains=drains)
 
 
 def failure_details(document):
@@ -421,6 +515,9 @@ def failure_details(document):
     timeline = mapping(metrics.get("timeline"))
     driver = mapping(timeline.get("driver")) or mapping(details.get("driver"))
     summary = {key: details[key] for key in ("category", "elapsed_us", "at_unix_us") if key in details}
+    for key in COUNTERS + ("adaptive", "mean_client_inflight", "mean_inflight", "drain"):
+        if key in row:
+            summary[key] = row[key]
     summary.update({k: v for k, v in timeline.items() if k.startswith("status_")})
     summary.update({"broker_" + k: v for k, v in timeline.items() if k.startswith("heartbeat_")})
     summary.update({"driver_" + k: v for k, v in driver.items() if k.startswith("heartbeat_")})
@@ -459,6 +556,7 @@ def measure(args, trees, cells):
                 "--publish-window", str(k), "--publish-timeout", "180", "--duration", str(args.seconds),
                 "--consumers", "4", "--credit", "1", "--slow-ms", "200",
                 "--sync-delay-ms", str(delay),
+                *(["--adaptive"] if variant == "adaptive" else []),
                 "--data-dir", args.data.resolve(), "--out", directory,
             ]
             directory.mkdir()
@@ -485,14 +583,18 @@ def measure(args, trees, cells):
 def check_builds(trees):
     # MIX_BUILD_PATH and symlinks can point distinct source trees at the same
     # compiled module. Resolve it with exactly the Mix options used for a run.
+    modules = ("GravitonMQ.Runtime.AMQP10.Queue", "GravitonMQ.Client.AMQP10")
     command = ["mix", "run", "--no-compile", "--no-start", "-e",
-               'IO.puts("BENCH_QUEUE=" <> List.to_string(:code.which(GravitonMQ.Runtime.AMQP10.Queue)))']
+               f'for mod <- [{", ".join(modules)}], '
+               'do: IO.puts("BENCH_BEAM=" <> List.to_string(:code.which(mod)))']
     beams = []
     for tree in trees.values():
         lines = subprocess.check_output(command, cwd=tree, text=True).splitlines()
-        path, = [line.removeprefix("BENCH_QUEUE=") for line in lines if line.startswith("BENCH_QUEUE=")]
-        beams.append(Path(path))
-    require(not beams[0].samefile(beams[1]), "use separately compiled benchmark builds")
+        paths = [Path(line.removeprefix("BENCH_BEAM=")) for line in lines
+                 if line.startswith("BENCH_BEAM=")]
+        require(len(paths) == len(modules), "missing benchmark modules")
+        beams.append(paths)
+    require(all(not a.samefile(b) for a, b in zip(*beams)), "use separately compiled benchmark builds")
 
 
 def main():

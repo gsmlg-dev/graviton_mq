@@ -219,13 +219,21 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
 
   def send_capacity(%SessionState{}, _identity, _ctx), do: %{messages: 0, bytes: 0}
 
+  @doc false
+  def outgoing_frames(%SessionState{phase: :active} = state) do
+    peer =
+      state.remote_incoming_window -
+        Serial.distance(state.remote_next_incoming_id, state.next_outgoing_id)
+
+    max(0, min(state.outgoing_window, peer))
+  end
+
+  def outgoing_frames(%SessionState{}), do: 0
+
   defp do_send_capacity(state, identity, ctx) do
     with {:ok, %Link{phase: :attached, role: :sender} = link} <-
            Map.fetch(state.links_by_identity, identity),
-         true <- link.credit > 0 and state.outgoing_window > 0,
-         true <-
-           state.remote_incoming_window >
-             Serial.distance(state.remote_next_incoming_id, state.next_outgoing_id),
+         true <- link.credit > 0 and outgoing_frames(state) > 0,
          true <- map_size(state.operations) < state.options.max_pending,
          true <- map_size(state.outgoing_by_id) < state.options.max_outgoing_deliveries,
          true <- map_size(state.writes) < state.options.max_writes,
@@ -2577,7 +2585,23 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
     }
 
   defp reserve_write(state, action, size, ctx) do
-    receipt = {Map.get(ctx, :generation, 0), {state.incarnation, state.next_receipt}}
+    token = {state.incarnation, state.next_receipt}
+    # A later Transfer in this same flush can close the Session and erase
+    # outgoing_by_id before the owner sees the earlier frame. Keep the
+    # operation reference in its opaque write receipt through that boundary.
+    token =
+      case action do
+        {:transfer, id} ->
+          case state.outgoing_by_id[id].op do
+            ref when is_reference(ref) -> {:transfer, token, ref}
+            _ -> token
+          end
+
+        _ ->
+          token
+      end
+
+    receipt = {Map.get(ctx, :generation, 0), token}
 
     {%{
        state
@@ -2707,11 +2731,7 @@ defmodule GravitonMQ.AMQP10.SessionEngine do
   defp next_data(%{phase: phase}, _) when phase != :active, do: :none
 
   defp next_data(state, budget) do
-    available =
-      state.remote_incoming_window -
-        Serial.distance(state.remote_next_incoming_id, state.next_outgoing_id)
-
-    if budget.frames <= 0 or budget.bytes <= 8 or state.outgoing_window <= 0 or available <= 0 do
+    if budget.frames <= 0 or budget.bytes <= 8 or outgoing_frames(state) == 0 do
       :none
     else
       candidate =

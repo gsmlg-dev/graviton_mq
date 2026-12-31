@@ -90,6 +90,60 @@ rules. Checkpoint and socket writes can still take time. Later fragments
 may wait for more Session window. Use `send_message/5` to allow bounded
 queueing before the first Transfer and `resume_message/6` for recovery.
 
+#### Per-sender publication window
+
+Set `publication_window` on the client at startup. The setting applies
+independently to every attached sender, shared across all callers.
+It covers new `send_message/5` and `try_send_message/5` requests through
+their terminal operation result. A queued message consumes a slot. So does
+a fragmented or unsettled send. The setting does not change negotiated
+credit, the broker's durable Target limit (default one), or the existing
+limits for `resume_message/6`. Explicit recovery can make progress even if
+new work is blocked.
+
+| Setting | Admission |
+| --- | --- |
+| `:default` | Existing operation, byte, delivery and recovery limits only |
+| `{:fixed, k}` | At most k outstanding new sends per Link |
+| `{:adaptive, k}` | At most k, with new starts limited by current Link credit, Session frames and writer headroom |
+
+Both limits accept integers from 1 through 65,536. Stricter limits still
+apply. This range is a configuration bound. The durable Target supports
+up to 16 outstanding deliveries. The optional check happens after local
+tag, recovery ID and owner capacity checks and before the protocol engine
+validates the full message. A refused message can still fail validation
+when retried.
+
+In adaptive mode an idle Link can queue one ordinary send even at zero
+credit. An immediate send always needs an actual first Transfer. Otherwise,
+add the number already started to the smallest of available credit, local
+and peer Session frames, and writer slots. The writer estimate respects
+control reserves and the Session write cap, allowing 64 bytes per potential
+start. It cannot predict actual fragment sizes. When credit alone runs
+out, allow one waiting send if the last Accepted completion was within
+10 ms and the estimated interval is at most 10 ms. The second Accepted
+completion sets the first estimate. Later gaps contribute one eighth of
+the updated average. Another outcome resets the estimate. Clamp the result
+between one and k. A smaller window never cancels previously admitted work.
+
+Both APIs return `{:error, :backpressure}` when the window is full. Bound
+the caller's backlog as well. For example, retain one deferred publication,
+wait for an outstanding completion, then retry the same bytes and identifiers
+with the time remaining from the original submission. A refusal has no
+completion of its own. Avoid retry loops on unknown outcomes.
+
+`publication_status(client, session, link)` returns `{:ok, snapshot}` on an
+active sender or `{:error, :unknown_sender}` otherwise. The snapshot includes
+`setting`, `window` (nil for the default), `credit`, `session_frames`,
+`writer_frames`, `pending`, `queued`, `unsettled`, `oldest_pending_us`,
+`oldest_wait_us`, `waiting_on`, `refusals` and `completion_interval_us`.
+Pending equals queued plus started but unfinished. Ages start at admission
+and are zero for an empty population. The waiting reason is nil without a
+queued head. Refusals count both backpressure paths. History ends at Link
+teardown or suspension, Session loss or Connection loss. No status call
+reserves a slot. Query sparingly as ages scan the client's live sends.
+See [telemetry](TELEMETRY.md) for the exact timing boundaries.
+
 ### Receiving deliveries
 
 The observer receives:

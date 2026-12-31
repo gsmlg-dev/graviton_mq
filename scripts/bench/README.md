@@ -28,7 +28,8 @@ the same idle volume.
 | `--publishers` | 64 | 1–64 | Independent connections sending durable messages |
 | `--durable-target` | off | flag | Request a durable Target with receiver-settle-mode second |
 | `--publish-window` | 1 | 1–16 | Pending client sends per Link. Values over one require `--durable-target` |
-| `--publish-timeout` | 60 | 1–3600 | Per-send deadline in seconds, including the wait for credit. Requires `--durable-target` |
+| `--adaptive` | off | flag | Opt into adaptive client admission up to the requested window. Requires `--durable-target` and client 0.17.0 or newer |
+| `--publish-timeout` | 60 | 1–3600 | Per-offer deadline in seconds, including local retries and the wait for credit. Requires `--durable-target` |
 | `--sync-delay-ms` | 0 | 0–1000 | Sleep before each WAL file sync. Requires `--durable-target`. Zero leaves the storage path untouched |
 | `--consumers` | 4 | 1–16 | Competing receivers |
 | `--credit` | 1 | 1–64 | Slots per receiver, replenished in batches of min(16, credit) after local settlement completion |
@@ -60,9 +61,10 @@ benchmark() {
 benchmark ordinary
 benchmark durable-one --durable-target --publish-window 1
 benchmark durable-sixteen --durable-target --publish-window 16
+benchmark adaptive-sixteen --durable-target --publish-window 16 --adaptive
 ```
 
-All three runs send durable messages to a local durable queue. The
+All four runs send durable messages to a local durable queue. The
 ordinary sender uses receiver-settle-mode first. A durable Target requests
 120 s recovery, uses unique binary tags per Link and finishes each send
 after the final sender Disposition write. The client keeps only volatile
@@ -75,7 +77,15 @@ sample window. A run with no measured starts or completions fails.
 
 The generator correlates completions by operation reference and refills
 one slot per acceptance. The requested window includes sends waiting for
-credit. To check actual queue concurrency, inspect
+credit. With `--adaptive`, a local `:backpressure` refusal returns no
+operation reference. The worker keeps one deferred offer per publisher,
+waits for an outstanding completion, then retries that same offer with
+its original sequence, tag, payload, start time and remaining timeout.
+It finishes deferred offers even after cutoff. No admitted operation is
+resubmitted. A refusal with no pending sends, a refusal on a fixed window
+or a timeout fails the run.
+
+To check actual queue concurrency, inspect
 `broker.pending_publications.max` with one sender. The queue samples cover
 all Links in the multi-publisher case. Inspect `broker.publication_settle_us`
 for the broker's settlement round trip and `broker.publication_retire_us`
@@ -87,29 +97,34 @@ Publishers keep their durable Links attached until the queue has no
 messages, claims or pending receipts. The driver checks that all publisher
 leases remain active and that settlement and retirement counts both match
 the total number of publishes, including warmup and drain. The last
-`drained_queue` status and `runtime_version` appear in each successful
-fairness result. For comparisons, run this same script by absolute path
-from a compiled 0.9.0 checkout, keeping storage and timing options fixed.
+`drained_queue` status, `client_version` and `runtime_version` appear in
+each successful durable fairness result. With client 0.17.0 the driver also
+reads each sender's `publication_status/3` after timing drain and before
+closing Links. It checks the configured policy, zero pending, queued
+and unsettled operations, and the local refusal count.
+
+For comparisons, run this same script by absolute path from a compiled
+0.9.0 checkout, keeping storage and timing options fixed.
 Version 0.8.0 works with window one. That version has no
 per-receipt stage events, so the two receipt event count checks are omitted.
 Clients 0.8.0 and 0.9.0 also lack first-Transfer timing and omit the
-two latency segments described below.
+latency segments described below.
 
 ### Repeated scheduling comparison
 
-From the 0.16.0 checkout on Linux, compile each checkout separately in
+From the 0.17.0 checkout on Linux, compile each checkout separately in
 the same Mix environment. Put `TMPDIR` on the volume to measure, set
 `OUT` to a new absolute directory outside the checkouts, and run the
 [comparison](../qualification/publisher_windows.sh) on one idle host.
-The example assumes a sibling checkout of 0.15.0.
+The example assumes a sibling checkout of 0.16.0.
 
 ```sh
 export ERL_FLAGS="+S 4:4"
-for tree in ../v0.15.0 .; do
+for tree in ../v0.16.0 .; do
   (cd "$tree" && mix deps.get && mix compile --force --warnings-as-errors) || exit 1
 done
 python3 -B scripts/qualification/publisher_windows_test.py
-TMPDIR="$DATA" bash scripts/qualification/publisher_windows.sh ../v0.15.0 "$OUT" 30
+TMPDIR="$DATA" bash scripts/qualification/publisher_windows.sh ../v0.16.0 "$OUT" 30
 ```
 
 The third argument sets measurement seconds (default 120, CI uses 30).
@@ -120,7 +135,8 @@ Each run uses the current driver, a fresh broker and data directory,
 four receivers with one credit each, one receiver delayed by 200 ms,
 one second of warmup and a 180-second send deadline.
 
-The default matrix measures 64 publishers at windows 1, 4 and 16, and
+The release matrix keeps both clients on fixed windows. It measures
+64 publishers at windows 1, 4 and 16, and
 one publisher at windows 4 and 16. Each workload runs on the native
 storage path and then with an added 5 ms per WAL file sync. Set
 `--sync-delay-ms` on the comparison to substitute a different delay in
@@ -165,10 +181,12 @@ with the following prefixes contain one JSON object each.
   equal twice the publisher count. Each group holds up to 16 pairs.
   The [stage breakdown](diagnostics.md#isolating-manager-scheduling-barriers)
   adds one p99 in microseconds and one event count per observed stage to
-  JSON and CSV. All 0.16.0 builds, including controls, must report
+  JSON and CSV. Both releases and all controls must report
   `publisher_flow`, `group_wait`, `group_sync` and `capacity_rpc`.
-  Missing optional stages and stages unavailable on 0.15.0 leave blank
-  CSV cells. A measured zero is retained.
+  Missing optional stages and client events unavailable on 0.16.0 leave
+  blank CSV cells. A measured zero is retained. See the [admission
+  measurements](diagnostics.md#diagnosing-admission-pressure) for the
+  difference between timed offers and client events.
 - `CREDIT_STATUS_EVENT` includes the cell and repeat for each retained
   non-ready or slow AMQP status probe. See the [timeline guide](diagnostics.md)
   for phase overlap and sampling bounds. Count misses from `status_misses`
@@ -178,8 +196,12 @@ with the following prefixes contain one JSON object each.
   its median across runs, the lowest sender Jain index and highest idle
   count. `worst` names the repeat responsible for each extreme. Report
   per-run p99s alongside the median of p99s.
-- `CREDIT_COMPARISON` (`comparisons`) divides the current median by the
-  corresponding control median. Higher throughput and lower latency or
+- `CREDIT_DRAIN` (`drains`) groups each complete cell and variant by
+  `slow_inflight_at_cutoff`. Each entry retains repeat IDs and medians of
+  the drain components and `slow_arrivals_after_cutoff`. The full comparison
+  includes both groups.
+- `CREDIT_COMPARISON` (`comparisons`) divides each treatment median by its
+  paired baseline median. Higher throughput and lower latency or
   drain ratios are better. Throughput ratios use completions over equal durations
   to avoid rate rounding. A zero denominator yields a null latency ratio.
   Stage p99 ratios require observations on both sides.
@@ -218,10 +240,11 @@ Set `CONTROL` to a row below, `COPY` to the new checkout and `OUT` to a
 fresh absolute path. The preparation script checks that the compiler
 inputs match the candidate, then applies only the selected change. The
 runner checks the inputs again and verifies that Mix resolves distinct
-compiled Queue modules before launching the first comparison.
+compiled Queue and AMQP client modules before launching the first comparison.
 
-| CONTROL | Changed behavior in the copy |
+| CONTROL | Change relative to the fixed candidate |
 | --- | --- |
+| `adaptive` | Compile identical sources. Run the copy with fixed admission and the main checkout with `--adaptive` |
 | `strict_status` | Flush the current group before answering a Manager scheduling hint (`:pump_status`). Keep watch acknowledgements eligible to share the commit |
 | `strict_ack` | Flush before processing a Manager watch acknowledgement (`:pump_ack`). Keep scheduling hints eligible to share the commit |
 | `strict_barriers` | Apply both changes above to test their interaction. Operational status reads can still share a committed boundary in all controls |
@@ -234,9 +257,18 @@ python3 -B scripts/qualification/ablation.py "$CONTROL" "$COPY"
 TMPDIR="$DATA" bash scripts/qualification/publisher_windows.sh "$COPY" "$OUT" 30 --control "$CONTROL"
 ```
 
-Each control runs five alternating pairs on native storage at 1×4, 1×16
-and 64×4 (publishers × window), plus 64×16 with a 5 ms sync delay. That
-makes 40 measurements per control. Pass `--sync-delay-ms 0` to select
+For 0.17.0, release CI runs three independent jobs. Each comparison
+alternates the leading variant over five pairs per cell on the same host
+and volume. Dimensions below are publishers × requested window.
+
+| Job | Native storage | Added 5 ms per sync | Runs | Ratio numerator / denominator |
+| --- | --- | --- | ---: | --- |
+| `release` | 1×4, 1×16, 64×1, 64×4, 64×16 | Same five cells | 100 | 0.17.0 fixed / 0.16.0 fixed |
+| `adaptive` | 1×4, 1×16, 64×1, 64×4, 64×16 | 64×16 | 60 | 0.17.0 adaptive / 0.17.0 fixed |
+| `strict_status` | 1×4, 1×16, 64×4 | 64×16 | 40 | 0.17.0 fixed / 0.17.0 strict scheduling hint |
+
+The remaining controls are available for local diagnosis with the same
+cells as `strict_status`. Pass `--sync-delay-ms 0` to select
 only native workloads, or append `--repeats 1` for a short wiring check.
 The runner pins the poll interval to 1,000 ms everywhere except the
 `no_poll` control. It verifies the reported interval and foreground
@@ -244,7 +276,7 @@ reads in both builds. It requires at least one periodic probe on runs of
 three seconds or more with polling enabled, and zero in `no_poll`.
 A `no_followup` run with a grouped or deferred follow-up claim fails.
 
-The release and five control jobs can run on different hosts. Compare
+Different jobs can run on different hosts. Compare
 the candidate to its paired copy within each job. Compare both single
 barrier controls with the combined control by looking at the direction
 and magnitude of their paired changes. A query that forces a commit
@@ -261,7 +293,9 @@ See the [timeline guide](diagnostics.md) for probe settings, a controlled
 queue pause and how to correlate the two VMs. The first failure remains in `reason`. A run that fails before cleanup
 also records `failure.category`. For an unsuccessful durable publication
 the category identifies `released`, `rejected`, `modified`, `unknown`
-or `publication_error`. When the operation is still tracked, `elapsed_us`
+or `publication_error`. A deadline before admission yields
+`admission_timeout`. A local refusal outside the permitted retry path
+yields `unexpected_backpressure`. When the operation is still tracked, `elapsed_us`
 measures the time since submission, including time waiting for credit.
 Other failures are classified as `worker` or `benchmark`.
 
@@ -315,17 +349,26 @@ Successful runs send no diagnostic requests.
   driver observes acceptance, including the final settlement write.
   The two intervals add up per request. Their p99s need not add up.
   One synchronous Telemetry handler routes timestamps by client process.
-  Each client sends on one FIFO Link without retries, so the driver pairs
-  first Transfers in submission order and outcomes by operation reference.
+  Each client sends on one FIFO Link. Only admitted operations have a
+  reference. The driver pairs first Transfers in admission order and
+  outcomes by operation reference.
   Both distributions must cover every measured start, including sends
   that complete during drain. Missing timestamps fail the run.
-- `mean_inflight` measures the average number of pending client sends
+- `admission_wait_us` covers the original offer start through the start
+  of the successful submission call, including preparation and any local
+  retries. `admitted_to_transfer_us` covers that call start through the
+  first Transfer. These split `pre_transfer_us` per measured offer.
+  `accept_latency_us` and `e2e_latency_us` both start at the original offer.
+- `mean_inflight` measures the average number of pending offers
   per sender or across the whole run. Each request contributes its time
   from start to completion clipped to the sample window, even if started
   during warmup. Divide their sum by the window duration. This includes
   time waiting for credit. `mean_accept_us` averages the full elapsed
   times of measured starts, including drain. These two means use direct
-  timestamps, independent of histogram binning.
+  timestamps, independent of histogram binning. `mean_client_inflight`
+  uses the same clipping from the start of the successful submission call,
+  excluding any wait to retry. `max_client_inflight` is the largest
+  number of admitted operations awaiting outcomes on any one publisher.
 - Only this profile uses bounded histograms. All distribution statistics
   (including max) are **upper bounds** using nearest ranks. Bins are exact
   through 127 units, then 64 per doubling, with less than 1.563% rounding
@@ -339,7 +382,10 @@ Successful runs send no diagnostic requests.
   clamped at zero. Add only `last_accept_us`, `arrival_after_accept_us`
   and `settle_and_poll_us` to get the total. The last component includes
   polling (50 ms retry interval), scheduling and settlement. It cannot
-  isolate storage latency.
+  isolate storage latency. `slow_inflight_at_cutoff` counts deliveries
+  observed by delayed receivers before cutoff whose local settlement
+  was still outstanding. `slow_arrivals_after_cutoff` counts their arrivals
+  at or after cutoff. These include sends started during warmup.
 - The `broker` section aggregates [Telemetry](../../docs/TELEMETRY.md)
   through final drain, including startup and warmup. Durations are in
   microseconds. WAL file, checkpoint and directory sync each contribute
@@ -392,7 +438,7 @@ TCP. It isolates registration from connection setup and publication.
 Run this alone so no other broker contributes WAL events.
 Compile both trees with `mix compile --force --warnings-as-errors`
 as in the [release comparison](#repeated-scheduling-comparison).
-Set `BASELINE` to the 0.15.0 checkout. To reproduce the CI matrix, use a
+Set `BASELINE` to the 0.16.0 checkout. To reproduce the CI matrix, use a
 new absolute path for `ATTACH_OUT` and set `TMPDIR` to the measured volume.
 
 ```sh

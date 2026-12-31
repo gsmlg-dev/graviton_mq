@@ -8,7 +8,7 @@ defmodule GravitonMQ.Client.AMQP10 do
   alias GravitonMQ.AMQP10.Codec.{Error, Performative, Stream}
   alias GravitonMQ.AMQP10.Codec.Frame, as: FrameCodec
   alias GravitonMQ.AMQP10.SASL.{Machine, Plain}
-  alias GravitonMQ.Client.AMQP10.{Checkpoint, Config, Intent, Reconnect}
+  alias GravitonMQ.Client.AMQP10.{Checkpoint, Config, Intent, PublicationWindow, Reconnect}
   alias GravitonMQ.Client.{Transport, WebSocket}
 
   def start_link(options) do
@@ -36,6 +36,7 @@ defmodule GravitonMQ.Client.AMQP10 do
       binding: nil,
       saved: nil,
       publications: %{},
+      window: %PublicationWindow{},
       config: config,
       endpoint: endpoint,
       stream: stream,
@@ -162,8 +163,25 @@ defmodule GravitonMQ.Client.AMQP10 do
   defp call({:command, command}, {caller, _tag}, state),
     do: host_command(state, caller, command, :normal)
 
-  defp call({:try_send, sid, link, raw, opts}, {caller, _tag}, state),
-    do: host_command(state, caller, {:session, sid, {:send, link, raw, opts}}, :immediate)
+  defp call({:publish, mode, sid, link, raw, opts, submitted}, {caller, _}, state)
+       when mode in [:normal, :immediate] and is_integer(submitted) do
+    # Monotonic clocks from different BEAM nodes cannot be subtracted.
+    submitted =
+      if node(caller) == node(),
+        do: min(submitted, System.monotonic_time()),
+        else: System.monotonic_time()
+
+    host_command(
+      state,
+      caller,
+      {:session, sid, {:send, link, raw, opts}},
+      {mode, {sid, link}, submitted}
+    )
+  end
+
+  defp call({:publication_status, sid, link}, _from, state) do
+    {:reply, PublicationWindow.status(state, {sid, link}, System.monotonic_time()), state}
+  end
 
   defp call(_request, _from, state), do: {:reply, {:error, :unsupported_command}, state}
 
@@ -423,32 +441,57 @@ defmodule GravitonMQ.Client.AMQP10 do
   # operation: `%{caller: pid, declare: declaration | nil}` for the host,
   # `%{caller: :restore, item: key}` for restoration.
   defp admit(state, command, owner, mode \\ :normal) do
-    if map_size(state.operations) >= state.config.max_operations do
-      {:error, :operation_limit, state}
-    else
-      reference = make_ref()
-      before = state.endpoint.phase
-      event = {:command, reference, command}
-      {endpoint, effects, link_locks} = transition(state, event, mode)
+    cond do
+      map_size(state.operations) >= state.config.max_operations ->
+        {:error, :operation_limit, state}
 
-      rejected =
-        Enum.find_value(effects, fn
-          {:operation, ^reference, {:error, reason}} -> reason
-          _ -> nil
-        end)
+      is_tuple(mode) and PublicationWindow.full?(state, elem(mode, 1), System.monotonic_time()) ->
+        {:error, :backpressure, refuse(state, mode, :window)}
 
-      state = track_close(%{state | endpoint: endpoint, link_locks: link_locks}, before, event)
+      true ->
+        reference = make_ref()
+        before = state.endpoint.phase
+        event = {:command, reference, command}
+        {endpoint, effects, link_locks} = transition(state, event, admission_mode(mode))
 
-      if rejected do
-        {:error, rejected, execute(state, effects)}
-      else
-        # Make a retraction or publication marker durable before the first
-        # corresponding frame can leave the process.
-        state = prepare(state, command, owner)
-        state = %{state | operations: Map.put(state.operations, reference, owner)}
-        {:ok, reference, execute(state, effects)}
-      end
+        rejected =
+          Enum.find_value(effects, fn
+            {:operation, ^reference, {:error, reason}} -> reason
+            _ -> nil
+          end)
+
+        state = track_close(%{state | endpoint: endpoint, link_locks: link_locks}, before, event)
+
+        if rejected do
+          state = if rejected == :backpressure, do: refuse(state, mode, :not_ready), else: state
+          {:error, rejected, execute(state, effects)}
+        else
+          # Make a retraction or publication marker durable before the first
+          # corresponding frame can leave the process.
+          state = prepare(state, command, owner)
+          state = track_publication(state, mode, reference)
+          state = %{state | operations: Map.put(state.operations, reference, owner)}
+          {:ok, reference, execute(state, effects)}
+        end
     end
+  end
+
+  defp admission_mode({mode, _, _}), do: mode
+  defp admission_mode(:normal), do: :normal
+
+  defp refuse(state, {_, key, _}, reason) do
+    :telemetry.execute([:graviton_mq, :amqp10, :client_backpressure], %{count: 1}, %{
+      reason: reason
+    })
+
+    %{state | window: PublicationWindow.refused(state.window, key)}
+  end
+
+  defp track_publication(state, :normal, _ref), do: state
+
+  defp track_publication(state, {_, key, submitted}, ref) do
+    window = PublicationWindow.admit(state.window, key, ref, submitted, System.monotonic_time())
+    %{state | window: window}
   end
 
   defp prepare(state, _command, %{declare: {:replace_session, old, new}}),
@@ -872,7 +915,47 @@ defmodule GravitonMQ.Client.AMQP10 do
   defp sasl_effect({:close, reason}, state), do: step(state, {:transport_down, reason})
   defp sasl_effect(_informational, state), do: state
 
-  defp execute(state, effects), do: Enum.reduce(effects, state, &effect/2)
+  defp execute(state, effects) do
+    state = Enum.reduce(effects, state, &effect/2)
+
+    if map_size(state.window.waiting) == 0 do
+      state
+    else
+      %{
+        state
+        | window: PublicationWindow.refresh(state.window, state.endpoint, System.monotonic_time())
+      }
+    end
+  end
+
+  defp first_transfer(state, id) do
+    now = System.monotonic_time()
+
+    :telemetry.execute(
+      [:graviton_mq, :amqp10, :client_transfer],
+      %{monotonic_time: now, count: 1},
+      %{}
+    )
+
+    case state.endpoint.writes[id] do
+      %{owner: {:session, _, {_, {:transfer, _, ref}}}} ->
+        %{state | window: PublicationWindow.transfer(state.window, ref, now)}
+
+      _ ->
+        state
+    end
+  end
+
+  defp finish_publication(state, ref, result) do
+    case PublicationWindow.finish(state.window, ref, result, System.monotonic_time()) do
+      {_, nil} ->
+        state
+
+      {window, {measurements, metadata}} ->
+        :telemetry.execute([:graviton_mq, :amqp10, :client_publication], measurements, metadata)
+        %{state | window: window}
+    end
+  end
 
   defp effect({:send_header, generation, id, bytes}, state),
     do: write(state, generation, id, {:ok, bytes})
@@ -880,17 +963,17 @@ defmodule GravitonMQ.Client.AMQP10 do
   defp effect({:send_frame, generation, id, channel, pdu, payload}, state) do
     # Timestamp only the first fragment, after credit and both windows
     # allow emission. A write or settlement can still fail afterwards.
-    case pdu do
-      %GravitonMQ.AMQP10.Performative.Transfer{delivery_id: %Value{}, aborted: nil} ->
-        :telemetry.execute(
-          [:graviton_mq, :amqp10, :client_transfer],
-          %{monotonic_time: System.monotonic_time(), count: 1},
-          %{}
-        )
+    state =
+      case pdu do
+        %GravitonMQ.AMQP10.Performative.Transfer{
+          delivery_id: %Value{},
+          aborted: nil
+        } ->
+          first_transfer(state, id)
 
-      _ ->
-        :ok
-    end
+        _ ->
+          state
+      end
 
     write(state, generation, id, encode_frame(state, channel, pdu, payload))
   end
@@ -916,6 +999,7 @@ defmodule GravitonMQ.Client.AMQP10 do
           |> complete_publication(owner.recovery_id, result)
 
         state = save_changes(state, next)
+        state = finish_publication(state, reference, result)
         send(caller, {:graviton_mq, self(), {:operation, reference, result}})
         schedule_restore(%{state | operations: operations})
     end
@@ -953,6 +1037,7 @@ defmodule GravitonMQ.Client.AMQP10 do
 
   defp effect({:event, event}, state) do
     state = save_changes(state, observe(state, event))
+    state = %{state | window: PublicationWindow.forget(state.window, event)}
     notify(state, event)
     state
   end
@@ -1070,7 +1155,7 @@ defmodule GravitonMQ.Client.AMQP10 do
     for {caller, reference} <- Enum.reverse(state.host_closes),
         do: send(caller, {:graviton_mq, self(), {:operation, reference, {:ok, :closed}}})
 
-    state = %{state | lost: nil, host_closes: []}
+    state = %{state | lost: nil, host_closes: [], window: %PublicationWindow{}}
 
     cond do
       Reconnect.classify(reason, state.close_cause) == :stop ->
@@ -1384,9 +1469,17 @@ defmodule GravitonMQ.Client.AMQP10 do
         state = state |> cancel_retry() |> close_socket() |> Map.put(:storage_failed, true)
         notify(state, {:storage_error, reason})
 
-        for {ref, %{caller: caller}} <- state.operations, is_pid(caller) do
-          send(caller, {:graviton_mq, self(), {:operation, ref, {:unknown, :storage_error}}})
-        end
+        state =
+          Enum.reduce(state.operations, state, fn
+            {ref, %{caller: caller}}, acc when is_pid(caller) ->
+              result = {:unknown, :storage_error}
+              acc = finish_publication(acc, ref, result)
+              send(caller, {:graviton_mq, self(), {:operation, ref, result}})
+              acc
+
+            _, acc ->
+              acc
+          end)
 
         if context == :call,
           do: {:stop, :normal, {:error, {:persistence, reason}}, state},

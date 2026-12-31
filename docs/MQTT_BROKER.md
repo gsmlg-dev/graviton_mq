@@ -551,6 +551,7 @@ export ERL_FLAGS="+S 2:2 +Meamin"
 test_file=apps/graviton_mq/test/graviton_mq/mqtt_tls_test.exs
 GRAVITON_TLS_PROBE=cold mix test "$test_file" --only tls_pipeline --max-cases 1 --seed 911824
 GRAVITON_TLS_PROBE=1 mix test "$test_file" --only tls_pipeline --max-cases 1 --seed 911824
+mix test "$test_file" --only tls_connect_deadline --max-cases 1 --seed 911824
 mix test "$test_file" --only tls_pressure --max-cases 1 --seed 911824
 ```
 
@@ -562,6 +563,13 @@ CONNECT writes, or since the last receive call began for reads. Read
 errors also report the stage and remaining packet count.
 `peak_writes` samples the test broker's outstanding writes at MQTT
 transitions. A client close alone does not identify a write limit.
+
+The `tls_connect_deadline` case completes TLS but deliberately withholds
+MQTT CONNECT. The test follows the instance owner's `connection_open`
+and `connection_down` events through socket closure. It checks that no
+authentication, session or write occurred. This isolates the MQTT
+deadline from the listener's handshake deadline without inferring the
+stage from elapsed time.
 
 The separate `tls_pressure` test suspends the writer at `max_writes: 2`,
 sends three PINGREQs and checks the broker's `:write_limit` decision.

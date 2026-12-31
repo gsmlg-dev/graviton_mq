@@ -21,6 +21,7 @@ defmodule GravitonMQ.Client.AMQP10.Config do
           :connect_timeout,
           :send_timeout,
           :max_operations,
+          :publication_window,
           :max_input_frames_per_turn,
           :max_input_bytes,
           :sasl,
@@ -57,6 +58,7 @@ defmodule GravitonMQ.Client.AMQP10.Config do
       name: Keyword.get(options, :name),
       connect_timeout: Keyword.get(options, :connect_timeout, 2_000),
       send_timeout: Keyword.get(options, :send_timeout, 1_000),
+      publication_window: Keyword.get(options, :publication_window, :default),
       max_operations: Keyword.get(options, :max_operations, 64),
       max_input_bytes: Keyword.get(options, :max_input_bytes, 1_048_576),
       max_input_frames_per_turn: Keyword.get(options, :max_input_frames_per_turn, 32),
@@ -79,6 +81,7 @@ defmodule GravitonMQ.Client.AMQP10.Config do
         is_binary(container_id) and container_id != "" and String.valid?(container_id) and
         is_pid(config.observer) and valid_name?(config.name) and
         is_integer(frame_size) and frame_size in 512..16_777_216 and
+        valid_window?(config.publication_window) and
         is_integer(config.max_operations) and config.max_operations in 1..65_536 and
         is_integer(config.max_input_bytes) and config.max_input_bytes in 65_536..16_777_216 and
         config.max_input_bytes >= frame_size and
@@ -115,6 +118,10 @@ defmodule GravitonMQ.Client.AMQP10.Config do
       {:error, :invalid_options}
     end
   end
+
+  defp valid_window?(:default), do: true
+  defp valid_window?({mode, k}) when mode in [:adaptive, :fixed] and k in 1..65_536, do: true
+  defp valid_window?(_), do: false
 
   # Normalized forms: :none | {:anonymous, trace | nil} |
   # {:plain, username, password | (-> password), authzid | nil}. The

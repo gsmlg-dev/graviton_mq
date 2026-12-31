@@ -1,13 +1,13 @@
 # mix run --no-start scripts/bench/fairness_test.exs
-Code.require_file("fairness.exs", __DIR__)
-Code.require_file("observation.exs", __DIR__)
+Code.require_file("publications.exs", __DIR__)
 {:ok, _} = Application.ensure_all_started(:telemetry)
 ExUnit.start()
 
 defmodule GravitonMQBench.FairnessTest do
   use ExUnit.Case
   alias GravitonMQ.AMQP10.Outcome
-  alias GravitonMQBench.{Fairness, Histogram, Observation, Timeline, TransferTiming}
+  alias GravitonMQBench.{Fairness, Histogram, Observation, Publications, Timeline, TransferTiming}
+  alias GravitonMQBench.Publications.PublicationFailure
 
   test "publisher failures retain definitive outcomes across peer detach" do
     for {outcome, category} <- [
@@ -579,6 +579,7 @@ defmodule GravitonMQBench.FairnessTest do
       total: 0,
       arrival_tail_us: 0,
       completed: 0,
+      completed_before_end: 0,
       in_window: 0,
       unique_before_end: 0,
       last: 10,
@@ -589,15 +590,23 @@ defmodule GravitonMQBench.FairnessTest do
     row =
       state
       |> Fairness.arrived({0, 1}, 1, 2)
+      |> Fairness.completed(5)
       |> Fairness.arrived({0, 2}, 9, 10)
+      |> Fairness.completed(11)
       |> Fairness.arrived({0, 3}, 10, 13)
       |> Fairness.arrived({0, 4}, 19, 20)
+      |> Fairness.completed(20)
       |> Fairness.report()
 
     assert row.max_gap_us == 7
     assert row.total == 4
     assert row.in_window == 2
     assert row.unique_before_end == 3
+    assert row.completed == 1 and row.completed_before_end == 2
+    slow = %{row | index: 0, slow_ms: 200}
+    drain = Fairness.drain([row, slow], [%{accept_tail_us: 0}], 100)
+    assert drain.slow_inflight_at_cutoff == 1
+    assert drain.slow_arrivals_after_cutoff == 1
     assert Histogram.summary(row.e2e).count == 2
     assert Fairness.jain([5, 5]) == 1.0
     assert Fairness.jain([5, 0]) == 0.5
@@ -620,6 +629,179 @@ defmodule GravitonMQBench.FairnessTest do
       completed_after_window: 0,
       accept_tail_us: 0
     }
+  end
+
+  test "adaptive mode is opt-in for durable senders" do
+    refute Fairness.options(durable_target: true).adaptive
+    assert Fairness.options(durable_target: true, adaptive: true).adaptive
+    assert_raise RuntimeError, ~r/--adaptive/, fn -> Fairness.options(adaptive: true) end
+  end
+
+  defp run_publisher(publish, opts, table) do
+    Process.put(:time, 1)
+    state = Map.merge(sender(0, 0, 0), %{publish: publish, padding: <<>>})
+    Publications.run(state, self(), opts, table, fn -> Process.get(:time) end)
+  end
+
+  defp accepted(ref),
+    do: send(self(), {:graviton_mq, self(), {:operation, ref, {:ok, %Outcome.Accepted{}}}})
+
+  test "backpressure retries a single immutable offer only on completion, even past cutoff" do
+    publish = fn payload, seq ->
+      send(self(), {:encoded, seq})
+      tag = make_ref()
+
+      fn timeout ->
+        send(self(), {:attempt, seq, payload, tag, timeout})
+
+        case {seq, Process.get(:time)} do
+          {1, 1} ->
+            send(self(), {:bench_transfer, self(), 18})
+            Process.put(:time, 20)
+            {:ok, :first}
+
+          {2, 20} ->
+            send(self(), {:bench_transfer, self(), 25})
+            Process.put(:time, 50)
+            {:ok, :second}
+
+          {3, 50} ->
+            accepted(:second)
+            Process.put(:time, 500)
+            {:error, :backpressure}
+
+          {3, 500} ->
+            refute_received {:graviton_mq, _, _}
+            accepted(:first)
+            Process.put(:time, 2550)
+            {:error, :backpressure}
+
+          {3, 2550} ->
+            refute_received {:graviton_mq, _, _}
+            send(self(), {:bench_transfer, self(), 2552})
+            accepted(:third)
+            Process.put(:time, 2600)
+            {:ok, :third}
+        end
+      end
+    end
+
+    opts = %{adaptive: true, publish_window: 4, publish_timeout_ms: 5}
+    result = TransferTiming.with_observer("0.16.0", &run_publisher(publish, opts, &1))
+    assert result.count == 3 and result.offered == 2 and result.measured == 1
+    assert result.completed_after_window == 2
+    assert_received {:encoded, 3}
+    refute_received {:encoded, 3}
+    payload = <<0::16, 3::32, 50::signed-64>>
+    assert_received {:attempt, 3, ^payload, tag, 5}
+    assert_received {:attempt, 3, ^payload, ^tag, 5}
+    assert_received {:attempt, 3, ^payload, ^tag, 3}
+
+    rows = [%{index: 0, slow_ms: 0, in_window: 2, e2e: %{50 => 2}}]
+    summary = Fairness.summary(rows, [result], %{0 => %{50 => 2}}, 1)
+    assert summary.submission_attempts == 5 and summary.backpressure_count == 2
+    assert summary.deferred_submissions == 1 and summary.admission_timeouts == 0
+    assert summary.accept_latency_us.p99 == Histogram.upper(2550)
+    assert summary.pre_transfer_us.p99 == Histogram.upper(2502)
+    assert summary.admission_wait_us.p99 == Histogram.upper(2500)
+    assert summary.admitted_to_transfer_us.p99 == 5
+    assert summary.max_client_inflight == 2
+    assert summary.mean_client_inflight == 1.48
+    assert summary.mean_inflight == 2.44
+    refute Map.has_key?(summary, :client_publication)
+
+    drained = %{setting: {:adaptive, 4}, pending: 0, queued: 0, unsettled: 0, refusals: 2}
+    assert :ok = Publications.verify_drained!(opts, result, drained)
+
+    for {field, value} <- [setting: :default, pending: 1, queued: 1, unsettled: 1, refusals: 1] do
+      assert_raise RuntimeError, ~r/does not reconcile/, fn ->
+        Publications.verify_drained!(opts, result, Map.put(drained, field, value))
+      end
+    end
+  end
+
+  test "unrecoverable refusal and expired admission budget fail without spinning" do
+    opts = %{adaptive: true, publish_window: 2, publish_timeout_ms: 1}
+    refuse = fn _, _ -> fn _ -> {:error, :backpressure} end end
+
+    assert %{category: :unexpected_backpressure} =
+             assert_raise(PublicationFailure, fn -> run_publisher(refuse, opts, nil) end)
+
+    publish = fn
+      _, 1 ->
+        fn _ -> {:ok, :first} end
+
+      _, 2 ->
+        fn _ ->
+          send(self(), :refused)
+          accepted(:first)
+          Process.put(:time, 1001)
+          {:error, :backpressure}
+        end
+    end
+
+    assert %{category: :admission_timeout, elapsed_us: 1000} =
+             assert_raise(PublicationFailure, fn -> run_publisher(publish, opts, nil) end)
+
+    assert_received :refused
+    refute_received :refused
+
+    assert %{category: :unexpected_backpressure} =
+             assert_raise(PublicationFailure, fn ->
+               run_publisher(publish, %{opts | adaptive: false}, nil)
+             end)
+  end
+
+  test "client publication telemetry covers warmup and drain separately from measured starts" do
+    event = [:graviton_mq, :amqp10, :client_publication]
+    native = fn n -> System.convert_time_unit(n, :microsecond, :native) end
+
+    times = %{
+      count: 1,
+      duration: native.(30),
+      admission_duration: native.(3),
+      queue_duration: native.(17),
+      fifo_duration: native.(5),
+      credit_duration: native.(9),
+      session_duration: native.(2),
+      writer_duration: native.(1),
+      settlement_duration: native.(10)
+    }
+
+    publish = fn _, seq ->
+      fn _ ->
+        at = Process.get(:time) + 20
+
+        :telemetry.execute(
+          [:graviton_mq, :amqp10, :client_transfer],
+          %{count: 1, monotonic_time: native.(at)},
+          %{}
+        )
+
+        :telemetry.execute(event, times, %{outcome: :accepted})
+        accepted(seq)
+        Process.put(:time, if(seq == 1, do: 31, else: 1100))
+        {:ok, seq}
+      end
+    end
+
+    opts = %{adaptive: false, publish_window: 1, publish_timeout_ms: 5}
+    row = TransferTiming.with_observer("0.17.0", &run_publisher(publish, opts, &1))
+    assert :telemetry.list_handlers(event) == []
+    assert row.count == 2 and row.offered == 1
+    summary = TransferTiming.summary([row])
+    assert summary.pre_transfer_us.count == 1
+    stages = summary.client_publication
+    assert Enum.all?(stages, fn {_, h} -> h.count == 2 end)
+    assert stages.total_us.p99 == 30 and stages.admission_us.p99 == 3
+    assert stages.queue_us.p99 == 17 and stages.fifo_us.p99 == 5 and stages.credit_us.p99 == 9
+
+    assert stages.session_us.p99 == 2 and stages.writer_us.p99 == 1 and
+             stages.settlement_us.p99 == 10
+
+    assert_raise RuntimeError, ~r/publication samples/, fn ->
+      TransferTiming.summary([%{row | count: 3}])
+    end
   end
 
   test "publisher gaps count window edges and latency follows offers through drain" do

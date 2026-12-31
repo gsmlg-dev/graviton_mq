@@ -19,8 +19,9 @@ EDITS = {
     # Only the consumer's optional claim reads the adaptive scheduling hint.
     # The queue still uses the same adaptive WAL policy and credit budgets.
     "no_followup": ((b"|> Map.put(:adaptive, adaptive?(state))", b"|> Map.put(:adaptive, false)"),),
-    # Identical, independently compiled sources. Only the probe interval
-    # supplied at launch differs (see publisher_windows.py).
+    # Identical, independently compiled sources. Only the selected benchmark
+    # option differs (admission policy or periodic status polling).
+    "adaptive": (),
     "no_poll": (),
 }
 

@@ -5,16 +5,35 @@ defmodule GravitonMQBench.TransferTiming do
   @moduledoc false
   alias GravitonMQBench.Histogram
 
-  @event [:graviton_mq, :amqp10, :client_transfer]
+  @transfer [:graviton_mq, :amqp10, :client_transfer]
+  @publication [:graviton_mq, :amqp10, :client_publication]
+  @durations [
+    total_us: :duration,
+    admission_us: :admission_duration,
+    queue_us: :queue_duration,
+    fifo_us: :fifo_duration,
+    credit_us: :credit_duration,
+    session_us: :session_duration,
+    writer_us: :writer_duration,
+    settlement_us: :settlement_duration
+  ]
+  @stages [
+    pre_transfer_us: :pre,
+    post_transfer_us: :post,
+    admission_wait_us: :wait,
+    admitted_to_transfer_us: :admitted
+  ]
 
   def with_observer(version, run) do
     if Version.match?(version, ">= 0.10.0") do
       {:ok, _} = Application.ensure_all_started(:telemetry)
       table = :ets.new(__MODULE__, [:public, read_concurrency: true])
-      :ok = :telemetry.attach(__MODULE__, @event, &__MODULE__.handle_transfer/4, table)
+      publication? = Version.match?(version, ">= 0.17.0")
+      events = if publication?, do: [@transfer, @publication], else: [@transfer]
+      :ok = :telemetry.attach_many(__MODULE__, events, &__MODULE__.observe/4, table)
 
       try do
-        run.(table)
+        run.({table, publication?})
       after
         :telemetry.detach(__MODULE__)
         :ets.delete(table)
@@ -26,28 +45,57 @@ defmodule GravitonMQBench.TransferTiming do
 
   # One synchronous handler for all clients. Notifications and outcomes
   # from a given client arrive in send order at the same publisher worker.
-  def handle_transfer(@event, %{monotonic_time: time, count: 1}, _metadata, table) do
-    case :ets.lookup(table, self()) do
-      [{_, worker}] ->
-        send(
-          worker,
-          {:bench_transfer, self(), System.convert_time_unit(time, :native, :microsecond)}
-        )
+  def observe(@transfer, %{monotonic_time: time, count: 1}, _metadata, table) do
+    notify(
+      table,
+      {:bench_transfer, self(), System.convert_time_unit(time, :native, :microsecond)}
+    )
+  end
 
-      [] ->
-        :ok
+  def observe(@publication, %{count: 1} = times, %{outcome: :accepted}, table),
+    do: notify(table, {:bench_publication, self(), times})
+
+  # Preserve the original error classification on a failed operation.
+  def observe(@publication, _, _, _), do: :ok
+
+  defp notify(table, event) do
+    case :ets.lookup(table, self()) do
+      [{_, worker}] -> send(worker, event)
+      [] -> :ok
     end
   end
 
   def register(nil, _client), do: nil
 
-  def register(table, client) do
+  def register({table, publication?}, client) do
     true = :ets.insert_new(table, {client, self()})
-    %{waiting: :queue.new(), sent: %{}, pre: %{}, post: %{}}
+
+    %{
+      waiting: :queue.new(),
+      sent: %{},
+      pre: %{},
+      post: %{},
+      wait: %{},
+      admitted: %{},
+      publication: if(publication?, do: Map.new(@durations, fn {key, _} -> {key, %{}} end))
+    }
   end
 
-  # One FIFO sender Link per client, no retries. The worker reads its
-  # mailbox only after recording the ref, even for an immediate Transfer.
+  # Client events contain no identifiers. Aggregate the whole run, including
+  # warmup and drain, separately from the measured-start Transfer samples.
+  def publication(timing, times) do
+    histograms =
+      Enum.reduce(@durations, timing.publication, fn {key, measurement}, acc ->
+        us = System.convert_time_unit(Map.fetch!(times, measurement), :native, :microsecond)
+        Map.update!(acc, key, &Histogram.add(&1, us))
+      end)
+
+    %{timing | publication: histograms}
+  end
+
+  # Only admitted operations have a ref and produce a Transfer. One FIFO
+  # sender Link per client, no retries after admission. The worker reads
+  # its mailbox only after recording the ref, even on an immediate Transfer.
   def enqueue(nil, _ref), do: nil
   def enqueue(timing, ref), do: %{timing | waiting: :queue.in(ref, timing.waiting)}
 
@@ -61,18 +109,23 @@ defmodule GravitonMQBench.TransferTiming do
     end
   end
 
-  def complete(nil, _ref, _started, _finished, _window_start), do: nil
+  def complete(timing, ref, started, finished, window_start),
+    do: complete(timing, ref, started, started, finished, window_start)
 
-  def complete(timing, ref, started, finished, window_start) do
+  def complete(nil, _ref, _started, _admitted, _finished, _window_start), do: nil
+
+  def complete(timing, ref, started, admitted, finished, window_start) do
     {at, sent} = Map.pop(timing.sent, ref)
 
-    unless at && started <= at && at <= finished,
+    unless at && started <= admitted && admitted <= at && at <= finished,
       do: raise("missing or invalid Transfer timestamp")
 
     if started >= window_start do
       %{
         timing
         | sent: sent,
+          wait: Histogram.add(timing.wait, admitted - started),
+          admitted: Histogram.add(timing.admitted, at - admitted),
           pre: Histogram.add(timing.pre, at - started),
           post: Histogram.add(timing.post, finished - at)
       }
@@ -83,23 +136,41 @@ defmodule GravitonMQBench.TransferTiming do
 
   def summary(publishers) do
     if Enum.any?(publishers, &Map.get(&1, :timing)) do
-      {pre, post} =
-        Enum.reduce(publishers, {%{}, %{}}, fn row, {pre, post} ->
-          timing = row.timing
+      Enum.each(publishers, fn row ->
+        timing = row.timing
 
-          unless :queue.is_empty(timing.waiting) and map_size(timing.sent) == 0 and
-                   Enum.sum(Map.values(timing.pre)) == row.offered and
-                   Enum.sum(Map.values(timing.post)) == row.offered do
-            raise "publisher #{row.index} Transfer samples do not match measured starts"
-          end
+        unless :queue.is_empty(timing.waiting) and map_size(timing.sent) == 0 and
+                 Enum.all?(@stages, fn {_, key} -> count(timing[key]) == row.offered end) do
+          raise "publisher #{row.index} Transfer samples do not match measured starts"
+        end
 
-          {Histogram.merge(pre, timing.pre), Histogram.merge(post, timing.post)}
-        end)
+        if timing.publication &&
+             Enum.any?(timing.publication, fn {_, bins} -> count(bins) != row.count end) do
+          raise "publisher #{row.index} client publication samples do not match total sends"
+        end
+      end)
 
-      %{pre_transfer_us: Histogram.summary(pre), post_transfer_us: Histogram.summary(post)}
+      stages = Map.new(@stages, fn {key, field} -> {key, merge(publishers, [field])} end)
+
+      if hd(publishers).timing.publication do
+        client =
+          Map.new(@durations, fn {key, _} -> {key, merge(publishers, [:publication, key])} end)
+
+        Map.put(stages, :client_publication, client)
+      else
+        stages
+      end
     else
       %{}
     end
+  end
+
+  defp count(bins), do: Enum.sum(Map.values(bins))
+
+  defp merge(publishers, path) do
+    publishers
+    |> Enum.reduce(%{}, &Histogram.merge(get_in(&1.timing, path), &2))
+    |> Histogram.summary()
   end
 end
 
@@ -110,6 +181,7 @@ defmodule GravitonMQBench.Fairness do
   def options(options) do
     publishers = Keyword.get(options, :publishers, 64)
     durable = Keyword.get(options, :durable_target, false)
+    adaptive = Keyword.get(options, :adaptive, false)
     window = Keyword.get(options, :publish_window, 1)
     timeout = Keyword.get(options, :publish_timeout, 60)
     sync_delay = Keyword.get(options, :sync_delay_ms, 0)
@@ -120,6 +192,7 @@ defmodule GravitonMQBench.Fairness do
 
     unless publishers in 1..64, do: raise("--publishers must be in 1..64")
     unless window in 1..16, do: raise("--publish-window must be in 1..16")
+    if adaptive and not durable, do: raise("--adaptive requires --durable-target")
     if window > 1 and not durable, do: raise("--publish-window > 1 requires --durable-target")
     unless timeout in 1..3_600, do: raise("--publish-timeout must be in 1..3600 seconds")
 
@@ -141,6 +214,7 @@ defmodule GravitonMQBench.Fairness do
     %{
       ns: [publishers],
       durable_target: durable,
+      adaptive: adaptive,
       publish_window: window,
       publish_timeout_ms: timeout * 1000,
       sync_delay_ms: sync_delay,
@@ -319,11 +393,40 @@ defmodule GravitonMQBench.Fairness do
       accept_latency_us: Histogram.summary(row.samples),
       e2e_latency_us: Histogram.summary(arrivals)
     }
+    |> Map.merge(admission_summary([row], ms))
     |> Map.merge(TransferTiming.summary([row]))
   end
 
+  defp admission_summary([%{admission: _} | _] = publishers, ms) do
+    %{
+      submission_attempts: Enum.sum_by(publishers, & &1.admission.attempts),
+      backpressure_count: Enum.sum_by(publishers, & &1.admission.rejections),
+      deferred_submissions: Enum.sum_by(publishers, & &1.admission.deferred),
+      # A timeout fails the whole run. Do not summarize partial results.
+      admission_timeouts: 0,
+      max_client_inflight: Enum.max(Enum.map(publishers, & &1.admission.peak)),
+      mean_client_inflight:
+        Float.round(Enum.sum_by(publishers, & &1.admission.occupancy_us) / (ms * 1000), 4)
+    }
+  end
+
+  defp admission_summary(_, _), do: %{}
+
   defp mean_accept(_elapsed, 0), do: nil
   defp mean_accept(elapsed, n), do: Float.round(elapsed / n, 1)
+
+  # Count warmup settlements as well so messages spanning cutoff can be
+  # distinguished from those first seen during drain.
+  def completed(state, at) do
+    %{
+      state
+      | completed:
+          state.completed +
+            if(Stats.in_window?(at, state.window_start, state.window_end), do: 1, else: 0),
+        completed_before_end:
+          state.completed_before_end + if(at < state.window_end, do: 1, else: 0)
+    }
+  end
 
   def report(state) do
     %{
@@ -334,6 +437,7 @@ defmodule GravitonMQBench.Fairness do
       in_window: state.in_window,
       unique_before_end: state.unique_before_end,
       completed: state.completed,
+      completed_before_end: state.completed_before_end,
       e2e: state.e2e,
       max_gap_us: max(state.max_gap, state.window_end - state.last)
     }
@@ -344,8 +448,12 @@ defmodule GravitonMQBench.Fairness do
   def drain(rows, publishers, elapsed) do
     accept = Enum.max(Enum.map(publishers, & &1.accept_tail_us))
     arrival = Enum.max(Enum.map(rows, & &1.arrival_tail_us))
+    slow = for %{slow_ms: delay} = row <- rows, delay > 0, do: row
 
     %{
+      slow_inflight_at_cutoff:
+        Enum.sum_by(slow, &(&1.unique_before_end - &1.completed_before_end)),
+      slow_arrivals_after_cutoff: Enum.sum_by(slow, &(&1.total - &1.unique_before_end)),
       last_accept_us: accept,
       last_arrival_us: arrival,
       arrival_after_accept_us: max(0, arrival - accept),
@@ -406,6 +514,7 @@ defmodule GravitonMQBench.Fairness do
           |> Map.put(:e2e_latency_us, Histogram.summary(row.e2e))
         end)
     }
+    |> Map.merge(admission_summary(publishers, ms))
     |> Map.merge(TransferTiming.summary(publishers))
   end
 end

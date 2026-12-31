@@ -653,6 +653,49 @@ defmodule GravitonMQ.AMQP10.Endpoint do
     interpret_session(%{state | connection: connection}, id, effects)
   end
 
+  # Allow a conservative 64 bytes for a fresh format-zero Transfer start
+  # (frame header, performative, uint fields, 32-byte tag and one byte).
+  # The engine still checks the actual fragment, byte and operation budgets.
+  @start_bytes 64
+  @doc false
+  def publication_capacity(%{phase: :active} = state, sid, identity) do
+    with %{phase: :active} <- state.session_controls[sid],
+         %{phase: :active} = session <- state.connection.sessions_by_identity[sid],
+         %{phase: :attached, role: :sender, credit: credit} <- session.links_by_identity[identity] do
+      %{
+        credit: credit,
+        session_frames: SessionEngine.outgoing_frames(session),
+        writer_frames:
+          min(
+            data_frames(state),
+            min(
+              div(data_bytes(state), @start_bytes),
+              max(0, session.options.max_writes - map_size(session.writes))
+            )
+          )
+      }
+    else
+      _ -> nil
+    end
+  end
+
+  def publication_capacity(_, _, _), do: nil
+
+  defp data_frames(state),
+    do:
+      max(
+        0,
+        state.options.max_write_frames - state.options.control_reserve_frames -
+          map_size(state.writes)
+      )
+
+  defp data_bytes(state),
+    do:
+      max(
+        0,
+        state.options.max_write_bytes - state.options.control_reserve_bytes - state.write_bytes
+      )
+
   defp session_context(state, session) do
     %{
       now_ms: state.now_ms,
@@ -663,17 +706,8 @@ defmodule GravitonMQ.AMQP10.Endpoint do
       max_data_frame_bytes: state.options.max_write_bytes - state.options.control_reserve_bytes,
       max_handle: Map.get(session, :remote_handle_max, 0xFFFF_FFFF),
       occupied_link_names: occupied_link_names(state, session.id),
-      write_frames:
-        max(
-          0,
-          state.options.max_write_frames - state.options.control_reserve_frames -
-            map_size(state.writes)
-        ),
-      write_bytes:
-        max(
-          0,
-          state.options.max_write_bytes - state.options.control_reserve_bytes - state.write_bytes
-        ),
+      write_frames: data_frames(state),
+      write_bytes: data_bytes(state),
       control_frames: max(0, state.options.max_write_frames - 1 - map_size(state.writes)),
       control_bytes: max(0, state.options.max_write_bytes - 512 - state.write_bytes)
     }

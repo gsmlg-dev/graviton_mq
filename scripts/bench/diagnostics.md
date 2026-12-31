@@ -1,7 +1,7 @@
 # Diagnosing AMQP fairness failures
 
 Run the [fairness driver](README.md) from the current tree against both
-compiled versions. Both 0.15.0 and 0.16.0 report the public call, WAL
+compiled versions. Both 0.16.0 and 0.17.0 report the public call, WAL
 completions and detailed query phases. Use the same host, volume,
 scheduler settings and sampling interval for both sides of a comparison.
 
@@ -43,6 +43,45 @@ then a queue deadline after about five seconds, a publication abandoned
 on the fence, and a Released outcome. The driver still had most of its
 180 s send budget. Raising that budget would leave the independent queue
 deadline unchanged.
+
+## Diagnosing admission pressure
+
+Use the [paired controls](README.md#isolating-scheduling-and-polling-costs)
+with `CONTROL=adaptive`. Both builds must report runtime and client
+version 0.17.0 and run with periodic status probes enabled. The
+`adaptive` variant alone opts in. Read its ratios against the fixed
+variant in `vs_0.17.0`. Compare the same cell and repeat before
+interpreting a change in throughput, latency or fairness.
+
+1. Verify the whole-run ledger. `submission_attempts` includes warmup
+   and retries through drain. It must equal `published + backpressure_count`.
+   `deferred_submissions` counts distinct offers refused at least once.
+   The fixed window allows no refusals. All successful runs require
+   `admission_timeouts = 0`, equal send and delivery counts, zero duplicates,
+   complete settlement and retirement evidence and an empty queue. Inspect
+   `CREDIT_FAILURE` for `admission_timeout` and `unexpected_backpressure`.
+   A failed run leaves its cell incomplete.
+2. Compare `starts`, `completions`, `publisher_jain` and `publisher_max_gap_us`.
+   Both `accept_latency_us` and `e2e_latency_us` retain the initial offer
+   time, including for deferred operations completed after cutoff.
+   If `admitted_to_transfer_us` falls while `admission_wait_us` rises,
+   inspect the full `pre_transfer_us` and acceptance distributions.
+   A queue can move into the caller. Check both `mean_inflight` and
+   `mean_client_inflight` across all publishers alongside the per-publisher
+   peak `max_client_inflight`.
+3. In 0.17.0, `client_publication` covers every successful client operation,
+   including warmup and drain. Each histogram count must equal `published`.
+   The comparison exports its p99s with a `client_` prefix. Inspect
+   `total_us`, `admission_us`, `queue_us` and `settlement_us`. Break
+   `queue_us` down by `fifo_us`, `credit_us`, `session_us` and `writer_us`.
+   Client timings exclude earlier local refusals. Use the driver's
+   measured-start histograms for the full cost. Percentiles of individual
+   stages need not add up to the percentile of the whole operation.
+4. Check `CREDIT_DRAIN` for the repeat IDs with and without an outstanding
+   slow delivery at cutoff. A slow receiver may receive more during drain.
+   Read `slow_arrivals_after_cutoff`, `last_accept_us`, `last_arrival_us`
+   and `settle_and_poll_us` together. A subgroup can contain a single run.
+   Keep all repeats in the main comparison.
 
 ## Distinguishing registration from traffic
 

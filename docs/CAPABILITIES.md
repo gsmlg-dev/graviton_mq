@@ -1,5 +1,13 @@
 # Capability and qualification matrix
 
+## [0.17.0 GitHub source release](releases/0.17.0.md)
+
+| Area | Available | Boundary |
+| --- | --- | --- |
+| [AMQP sender](AMQP10_CLIENT.md#publisher-backpressure) | Optional fixed or adaptive admission per Link across ordinary and immediate sends | Defaults unchanged. No automatic retry or replay. Explicit recovery keeps its existing limits |
+| [Client timing](TELEMETRY.md) | Per-Link depth and ages, accepted attempts split by admission, FIFO, credit, Session, writer and settlement | Client events cover admitted operations. The host owns retry time |
+| [Qualification](qualification/2026-12-31-phase17.md) | Independent admission and pump controls, slow receiver drain split, MQTT TLS deadline checks, 14 upgrade baselines | Single node. A faster pipeline can still leave work queued in the caller |
+
 ## [0.16.0 GitHub source release](releases/0.16.0.md)
 
 | Area | Available | Boundary |

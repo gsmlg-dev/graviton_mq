@@ -11,8 +11,9 @@ from unittest.mock import patch
 import ablation
 import attach
 from publisher_windows import (
-    LATENCIES, PHASES, PUBLISHERS, SYNC, TRANSFER, VERSIONS, aggregate, comparison, emit_csv,
-    check_builds, emit_status_events, matrix, measure, report, sample, schedule, variants,
+    ADMISSION, CLIENT_STAGES, LATENCIES, PHASES, PUBLISHERS, SYNC, TRANSFER, VERSIONS,
+    aggregate, comparison, emit_csv,
+    check_builds, emit_status_events, failure_details, matrix, measure, report, sample, schedule, variants,
 )
 
 
@@ -30,14 +31,25 @@ def histogram(count, p50, p99):
     return dict(count=count, p50=p50, p95=p99, p99=p99, p999=p99, max=p99)
 
 
-def document(version, delay=0):
+def document(version, delay=0, adaptive=False):
     # Starts cover both in-window outcomes and operations that finish during drain.
-    row = dict(runtime_version=version, n=8, publish_window=16, sync_delay_ms=delay, durable_target=True,
+    row = dict(runtime_version=version, client_version=version, n=8, publish_window=16,
+               sync_delay_ms=delay, durable_target=True, adaptive=adaptive,
+               submission_attempts=112 if adaptive else 96, backpressure_count=16 if adaptive else 0,
+               deferred_submissions=8 if adaptive else 0, admission_timeouts=0,
+               max_client_inflight=4, mean_client_inflight=6 if adaptive else 8,
                publish_timeout_ms=180000, credit=1, payload_bytes=256, status="passed",
                duplicates=0, published=96, delivered=96, throughput=2, consume_rate=2,
                publisher_min_rate=0.3, publisher_jain=1, idle_publishers=0, fast_jain=1,
-               publisher_max_gap_us=10, mean_inflight=8, drain_us=120, drain={})
-    row["publishers"] = [dict(index=i, total=12, offered=11, in_window=10) for i in range(8)]
+               publisher_max_gap_us=10, mean_inflight=8, drain_us=120,
+               drain=dict(last_accept_us=90, last_arrival_us=100, arrival_after_accept_us=10,
+                          settle_and_poll_us=20, slow_inflight_at_cutoff=1, slow_arrivals_after_cutoff=2))
+    row["publishers"] = [dict(index=i, total=12, offered=11, in_window=10,
+                              submission_attempts=14 if adaptive else 12,
+                              backpressure_count=2 if adaptive else 0,
+                              deferred_submissions=1 if adaptive else 0,
+                              admission_timeouts=0, max_client_inflight=4)
+                         for i in range(8)]
     row["receivers"] = [dict(index=i, total=24, slow_ms=200 if i == 0 else 0, in_window=20)
                         for i in range(4)]
     row["drained_queue"] = dict(storage="ready", publishers=8, ready=0, messages=0,
@@ -49,7 +61,7 @@ def document(version, delay=0):
                          wal_append_us=histogram(41, 6, 10), wal_wait_us=histogram(41, 1, 3),
                          publisher_grant_size=dict(p50=1),
                          append_write_calls=dict(count=41, total=400 if delay else 41))
-    for field in LATENCIES + TRANSFER:
+    for field in LATENCIES + TRANSFER + ADMISSION:
         row[field] = dict(count=88, p99=100)
     for field in SYNC:
         row["broker"][field] = histogram(42, 6000, 8000)
@@ -58,11 +70,12 @@ def document(version, delay=0):
     row["broker"].update(registration_group_size=dict(count=2, total=16, max=8),
                          registration_group_commit_us=histogram(2, 6000, 8000),
                          enqueue_us=histogram(96, 8, 11))
+    row["broker"].update(group_wait_us=histogram(42, 5, 9),
+                         group_sync_us=histogram(42, 6100, 8050),
+                         capacity_rpc_us=histogram(3, 1, 2),
+                         publisher_flow_us=histogram(102, 2, 5))
     if version == VERSIONS[-1]:
-        row["broker"].update(group_wait_us=histogram(42, 5, 9),
-                             group_sync_us=histogram(42, 6100, 8050),
-                             capacity_rpc_us=histogram(3, 1, 2),
-                             publisher_flow_us=histogram(102, 2, 5))
+        row["client_publication"] = {key: histogram(96, 10, 30) for key in CLIENT_STAGES}
     row["broker"]["timeline"] = timeline()
     return dict(profile="fairness", accounting_version=2, results=[row],
                 environment=dict(measure_ms=40000, warmup_ms=1000))
@@ -191,7 +204,7 @@ class MatrixTest(unittest.TestCase):
                 self.assertEqual(result["wal_sync_max_us"], 8000)
                 self.assertEqual(result.get("injected_sync_p95_us"), 5900 if delay else None)
 
-    def test_stage_samples_required_for_candidate_and_controls_only(self):
+    def test_stage_samples_required_for_both_releases_and_controls(self):
         previous, current = VERSIONS
         required = ("publisher_flow", "group_wait", "group_sync", "capacity_rpc")
         baseline = sample(document(previous), 8, 16, 0, previous, 1, 40)
@@ -199,13 +212,13 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual(baseline["enqueue_us"], 11)
         for name in required:
             key = name + "_us"
-            self.assertNotIn(key, baseline)
-            self.assertNotIn(name + "_count", baseline)
-            for variant in (current, "strict_ack"):
-                doc = document(current)
+            self.assertIn(key, baseline)
+            self.assertIn(name + "_count", baseline)
+            for variant in (previous, current, "strict_ack"):
+                doc = document(variant if variant in VERSIONS else current)
                 del doc["results"][0]["broker"][key]
                 with self.assertRaisesRegex(ValueError, "missing " + key):
-                    sample(doc, 8, 16, 0, variant, 1, 40, "strict_ack")
+                    sample(doc, 8, 16, 0, variant, 1, 40, "strict_ack" if variant == "strict_ack" else "release")
         for malformed in (None, {}, dict(count=0, p99=1), dict(count=1, p99=-1),
                           dict(count=1, p99=None), dict(count=True, p99=9)):
             doc = document(current)
@@ -282,16 +295,19 @@ class MatrixTest(unittest.TestCase):
 
     def test_control_cells_and_identity(self):
         self.assertEqual(set(ablation.EDITS), {"strict_status", "strict_ack", "strict_barriers",
-                                               "no_followup", "no_poll"})
+                                               "no_followup", "no_poll", "adaptive"})
         for control in ablation.EDITS:
             expected = [(1, 4, 0), (1, 16, 0), (64, 4, 0), (64, 16, 5)]
+            if control == "adaptive":
+                expected = [(1, 4, 0), (1, 16, 0), (64, 1, 0), (64, 4, 0), (64, 16, 0), (64, 16, 5)]
             cells = matrix(PUBLISHERS, 5, control=control)
             self.assertEqual(cells, expected)
             self.assertEqual(matrix(PUBLISHERS, 0, control=control), expected[:-1])
             self.assertEqual(matrix([1], 0, 4, control), [(1, 4, 0)])
             runs = list(schedule(cells, control))
-            self.assertEqual(len(runs), 40)
-            self.assertEqual([r[3] for r in runs[:2]], [control, VERSIONS[-1]])
+            self.assertEqual(len(runs), 60 if control == "adaptive" else 40)
+            pair = [VERSIONS[-1], control] if control == "adaptive" else [control, VERSIONS[-1]]
+            self.assertEqual([r[3] for r in runs[:2]], pair)
             for index in range(0, len(runs), 2):
                 _, _, _, variant, repeat = runs[index]
                 self.assertNotEqual(variant, runs[index + 1][3])
@@ -301,6 +317,86 @@ class MatrixTest(unittest.TestCase):
             matrix([64], 0, 16, "no_poll")
         with self.assertRaisesRegex(ValueError, "fixed ablation"):
             matrix([1], 10, control="strict_barriers")
+
+    def test_admission_and_drain_evidence_is_required(self):
+        version = VERSIONS[-1]
+        for mutate in (
+            lambda r: r.update(client_version=VERSIONS[0]),
+            lambda r: r.update(adaptive=False),
+            lambda r: r.update(submission_attempts=96),
+            lambda r: r.update(deferred_submissions=17),
+            lambda r: r.update(deferred_submissions=0),
+            lambda r: r.update(admission_timeouts=1),
+            lambda r: r["publishers"][0].update(backpressure_count=1),
+            lambda r: r.update(max_client_inflight=17),
+            lambda r: r.update(mean_client_inflight=9),
+            lambda r: r.update(mean_inflight=129),
+            lambda r: r.update(mean_client_inflight=float("nan")),
+            lambda r: r["admission_wait_us"].update(count=87),
+            lambda r: r["admitted_to_transfer_us"].update(p99=101),
+            lambda r: r["accept_latency_us"].update(p99=99),
+            lambda r: r.pop("client_publication"),
+            lambda r: r["client_publication"]["queue_us"].update(count=88),
+            lambda r: r["client_publication"]["session_us"].update(p99=31),
+            lambda r: r["client_publication"]["total_us"].update(p99=29),
+            lambda r: r["drain"].update(slow_inflight_at_cutoff=2),
+            lambda r: r["drain"].update(slow_arrivals_after_cutoff=24),
+            lambda r: r["drain"].pop("slow_arrivals_after_cutoff"),
+            lambda r: r["drain"].update(settle_and_poll_us=5),
+        ):
+            doc = document(version, adaptive=True)
+            mutate(doc["results"][0])
+            with self.assertRaises(ValueError):
+                sample(doc, 8, 16, 0, "adaptive", 1, 40, "adaptive")
+        for version in VERSIONS:
+            doc = document(version, adaptive=True)
+            with self.assertRaisesRegex(ValueError, "admission policy"):
+                sample(doc, 8, 16, 0, version, 1, 40)
+            doc["results"][0]["adaptive"] = False
+            with self.assertRaisesRegex(ValueError, "admission retries"):
+                sample(doc, 8, 16, 0, version, 1, 40)
+
+    def test_admission_failure_keeps_reason_and_elapsed_time(self):
+        for category in ("admission_timeout", "unexpected_backpressure"):
+            failure = dict(category=category, elapsed_us=181000000)
+            doc = dict(results=[dict(adaptive=True, failure=failure, reason="failed offer")])
+            self.assertEqual(failure_details(doc), dict(failure, adaptive=True, reason="failed offer"))
+
+    @patch("sys.stdout", new_callable=StringIO)
+    @patch("publisher_windows.subprocess.run")
+    def test_adaptive_opt_in_direction_and_drain_groups(self, run, out):
+        version, control = variants("adaptive")
+
+        def fake_run(command, cwd, env, stdout, stderr):
+            self.assertEqual("--adaptive" in command, cwd == control)
+            self.assertEqual(env["GRAVITON_BENCH_STATUS_MS"], "1000")
+            doc = document(version, adaptive=cwd == control)
+            row = doc["results"][0]
+            if cwd == control:
+                row["accept_latency_us"]["p99"] = 150
+            if command[-1].name.endswith("r2"):
+                row["drain"].update(slow_inflight_at_cutoff=0, settle_and_poll_us=0)
+                row["drain_us"] = 100
+            (command[-1] / "results.json").write_text(json.dumps(doc))
+            return SimpleNamespace(returncode=0)
+
+        run.side_effect = fake_run
+        with tempfile.TemporaryDirectory() as tmp:
+            args = SimpleNamespace(control=control, seconds=40, data=Path(tmp), out=Path(tmp),
+                                   repeats=2)
+            summary = measure(args, {control: control, version: version}, [(8, 16, 0)])
+        self.assertEqual(summary["failures"], [])
+        self.assertEqual([call.kwargs["cwd"] for call in run.call_args_list],
+                         [version, control, control, version])
+        ratios = summary["comparisons"][0]["vs_" + version]
+        self.assertEqual(ratios["accept_latency_us"], 1.5)
+        self.assertEqual(ratios["mean_client_inflight"], .75)
+        self.assertEqual([m["backpressure_count"] for m in summary["medians"]], [0, 16])
+        self.assertEqual([m["drain_us"] for m in summary["medians"]], [110, 110])
+        self.assertEqual([(d["variant"], d["slow_inflight_at_cutoff"], d["repeats"],
+                           d["medians"]["drain_us"]) for d in summary["drains"]],
+                         [(version, 0, [2], 100), (version, 1, [1], 120),
+                          (control, 0, [2], 100), (control, 1, [1], 120)])
 
     def test_independent_barriers_preserve_operational_status_and_other_pump_path(self):
         source = (ablation.ROOT / ablation.QUEUE).read_bytes()
@@ -332,7 +428,7 @@ class MatrixTest(unittest.TestCase):
                 for before, after in edits:
                     expected = expected.replace(before, after)
                 self.assertEqual((tree / path).read_bytes(), expected)
-                self.assertEqual(expected == source, control == "no_poll")
+                self.assertEqual(expected == source, control in ("no_poll", "adaptive"))
                 ablation.check(control, tree, root=root)
                 with self.assertRaisesRegex(ValueError, "separate"):
                     ablation.check(control, root, prepare=True, root=root)
@@ -355,12 +451,18 @@ class MatrixTest(unittest.TestCase):
             a, b = Path(tmp) / "a.beam", Path(tmp) / "b.beam"
             a.touch()
             b.symlink_to(a)
-            lookup.side_effect = [f"BENCH_QUEUE={path}" for path in (a, b, a, b)]
+            def beams(queue, client):
+                return f"BENCH_BEAM={queue}\nBENCH_BEAM={client}"
+
+            lookup.side_effect = [beams(a, a), beams(b, b), beams(a, a), beams(b, a),
+                                  beams(a, a), beams(b, b)]
             trees = dict(zip(VERSIONS, ("a", "b")))
             with self.assertRaisesRegex(ValueError, "separately compiled"):
                 check_builds(trees)
             b.unlink()
             b.touch()
+            with self.assertRaisesRegex(ValueError, "separately compiled"):
+                check_builds(trees)
             check_builds(trees)
 
     def test_no_followup_requires_zero_claim_attempts_and_keeps_write_coalescing(self):
@@ -508,14 +610,14 @@ class MatrixTest(unittest.TestCase):
             delay = 5
             samples = []
             for variant in variants(control):
-                doc = document(VERSIONS[-1], delay)
+                doc = document(VERSIONS[-1], delay, adaptive=variant == "adaptive")
                 if variant == "no_poll":
                     doc["results"][0]["broker"]["timeline"].update(
                         status_interval_ms=0, status_periodic_count=0)
                 samples.append(sample(doc, 8, 16, delay, variant, 1, 40, control))
             summary = report(samples, [], [(8, 16, delay)], control, 1)
-            self.assertEqual([s["variant"] for s in summary["medians"]], [control, VERSIONS[-1]])
-            self.assertEqual(summary["comparisons"][0]["vs_" + control]["throughput"], 1)
+            self.assertEqual([s["variant"] for s in summary["medians"]], list(variants(control)))
+            self.assertEqual(summary["comparisons"][0]["vs_" + variants(control)[0]]["throughput"], 1)
 
     @patch("sys.stdout", new_callable=StringIO)
     def test_compact_csv_reports_absent_and_present_claims_and_failed_runs(self, out):
@@ -535,8 +637,11 @@ class MatrixTest(unittest.TestCase):
             self.assertEqual([r[key] for r in rows], ["600", "600", "", "600"])
         self.assertEqual([r["registration_groups"] for r in rows], ["2", "2", "", "2"])
         self.assertEqual([r["registration_records"] for r in rows], ["16", "16", "", "16"])
-        self.assertEqual([r["capacity_rpc_us"] for r in rows], ["", "2", "", "2"])
-        self.assertEqual([r["capacity_rpc_count"] for r in rows], ["", "3", "", "3"])
+        self.assertEqual([r["capacity_rpc_us"] for r in rows], ["2", "2", "", "2"])
+        self.assertEqual([r["capacity_rpc_count"] for r in rows], ["3", "3", "", "3"])
+        self.assertEqual([r["client_credit_us"] for r in rows], ["", "30", "", "30"])
+        self.assertEqual([r["backpressure_count"] for r in rows], ["0", "0", "", "0"])
+        self.assertEqual([r["slow_inflight_at_cutoff"] for r in rows], ["1", "1", "", "1"])
         self.assertEqual([r["enqueue_us"] for r in rows], ["11", "11", "", "11"])
         self.assertEqual(rows[2]["status"], "failed")
         self.assertEqual(rows[2]["wal_sync_us"], "")

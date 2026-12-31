@@ -413,6 +413,13 @@ CI runs the same substantive checks with Elixir 1.18.4 and OTP 28.5.0.1.
 
 ## Releases and Hex packages
 
+[0.17.0](docs/releases/0.17.0.md) adds optional per-sender
+[publication windows](docs/AMQP10_CLIENT.md#publisher-backpressure) and
+[client wait measurements](docs/TELEMETRY.md). The default client policy
+and the broker's single outstanding durable publication per Link are unchanged.
+The [qualification guide](docs/qualification/2026-12-31-phase17.md) compares
+fixed and adaptive submission from the initial business request through drain.
+
 [0.16.0](docs/releases/0.16.0.md) reduces repeated AMQP consumer
 capacity calls and keeps scheduling waiters separate from staged messages.
 [Stage timing](docs/TELEMETRY.md) splits successful grants and grouped

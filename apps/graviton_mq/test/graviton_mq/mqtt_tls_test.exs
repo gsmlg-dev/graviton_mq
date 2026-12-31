@@ -154,6 +154,46 @@ defmodule GravitonMQ.MQTTBroker.TLSTest do
     refute_received {:peer, _client_id, _peer}
   end
 
+  @tag :tls_connect_deadline
+  test "a silent MQTT peer after TLS reaches the owner but never creates a session or a write",
+       %{certificates: certificates} do
+    instance = broker(certificates, auth: {Policy, observer: self()})
+    %{owner: owner} = status(instance)
+    id = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        id,
+        [:graviton_mq, :mqtt, :transition],
+        &__MODULE__.observe_connect/4,
+        {owner, self()}
+      )
+
+    on_exit(fn -> :telemetry.detach(id) end)
+    assert {:ok, socket} = TLS.connect(port(instance), certificates)
+    on_exit(fn -> :ssl.close(socket) end)
+
+    # Hell starts the MQTT Connection only after a successful server
+    # handshake. Send no CONNECT and verify the owner's transition order.
+    for {expected, active} <- [connection_open: 1, connection_down: 0] do
+      assert_receive {:owner_step, operation, connections, sessions, writes}, 2_000
+      assert {operation, connections, sessions, writes} == {expected, active, 0, 0}
+    end
+
+    assert {:error, :closed} = :ssl.recv(socket, 0, 2_000)
+    assert %{owner: ^owner, connections: 0, sessions: 0} = status(instance)
+    refute_received {:owner_step, :control, _, _, _}
+    refute_received {:owner_step, :write_result, _, _, _}
+    refute_received {:peer, _, _}
+  end
+
+  def observe_connect(_, counts, %{operation: operation}, {owner, observer})
+      when owner == self() and operation != :tick do
+    send(observer, {:owner_step, operation, counts.connections, counts.sessions, counts.writes})
+  end
+
+  def observe_connect(_, _, _, _), do: :ok
+
   # T5
   test "a Writer blocked by a non-reading TLS peer does not stop the peer's DISCONNECT",
        %{certificates: certificates} do

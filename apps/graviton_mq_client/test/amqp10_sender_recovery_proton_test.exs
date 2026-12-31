@@ -30,8 +30,12 @@ defmodule GravitonMQ.AMQP10Client.SenderRecoveryProtonTest do
     end
   end
 
-  defp recover_fragment(publish) do
-    {peer, client, link} = sender!(false)
+  test "an adaptive window starts fresh before explicit Proton fragment recovery" do
+    recover_fragment(&Client.send_message/5, {:adaptive, 4})
+  end
+
+  defp recover_fragment(publish, window \\ :default) do
+    {peer, client, link} = sender!(false, window)
     tag = Value.binary("tag-one")
     body = :binary.copy("0123456789", 128)
     {:ok, raw} = Message.encode_sections([{:data, Value.binary(body)}])
@@ -42,6 +46,9 @@ defmodule GravitonMQ.AMQP10Client.SenderRecoveryProtonTest do
                     {:sender_recovery, 1, ^link, %{resumable: [^tag], unknown: []}}},
                    5_000,
                    PeerProcess.snapshot(peer).output
+
+    assert {:ok, %{setting: ^window, pending: 0, completion_interval_us: nil, refusals: 0}} =
+             Client.publication_status(client, 1, link)
 
     assert {:ok, replay} = Client.resume_message(client, 1, link, tag, raw)
 
@@ -92,7 +99,7 @@ defmodule GravitonMQ.AMQP10Client.SenderRecoveryProtonTest do
     assert await(peer, :finished) =~ "16 publications settled"
   end
 
-  defp sender!(durable) do
+  defp sender!(durable, window \\ :default) do
     python = System.fetch_env!("GRAVITON_PROTON_PYTHON")
     args = if durable, do: [@peer, "batch"], else: [@peer]
     peer = start_supervised!({PeerProcess, executable: python, args: args})
@@ -104,6 +111,7 @@ defmodule GravitonMQ.AMQP10Client.SenderRecoveryProtonTest do
          container_id: "sender",
          host: "127.0.0.1",
          port: port,
+         publication_window: window,
          reconnect: [max_attempts: 1, delay: 10]}
       )
 

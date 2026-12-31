@@ -20,6 +20,8 @@ client IDs, topics, reason strings, payloads or raw exception details.
 | `[:amqp10, :status]` | connections, links, suspended_links, waiting_publishers, deferred_publishers, publication_slots, operations, queue_requests, queue_fences, queues, unavailable, unresponsive, storage_failures, consumers, publishers, pending_publications, accepted_publications, partial_publications, publication_bytes, oldest_publication_ms, messages, ready, inflight, bytes | empty |
 | `[:amqp10, :status_query]` | duration, manager_duration, submission_duration, collection_duration, queue_wait_duration, barrier_duration, queries, started, completed, unresponsive | empty |
 | `[:amqp10, :transition]` | duration, count | operation, phase |
+| `[:amqp10, :client_backpressure]` | count | reason (`window`, `not_ready`) |
+| `[:amqp10, :client_publication]` | count, duration, admission_duration, queue_duration, fifo_duration, credit_duration, session_duration, writer_duration, settlement_duration | outcome (`accepted`, `other`, `error`, `unknown`) |
 | `[:amqp10, :client_transfer]` | monotonic_time, count | empty |
 | `[:amqp10, :stage]` | duration, count | operation |
 | `[:amqp10, :queue]` | duration, messages, ready, inflight, bytes, pending_publications | status |
@@ -89,6 +91,36 @@ non-aborted Transfer of a send, after Link credit and Session windows
 permit it. The timestamp is local BEAM monotonic time in native units.
 Use it only with the same VM's timestamps. Continuations are excluded.
 A resumed send can produce a new sample. A write can still fail.
+
+The client emits `client_publication` just before notifying the caller of
+each completed new send, including an interrupted send and a storage
+failure after admission. `accepted` denotes a successful Accepted result.
+Other successful outcomes use `other`. Failures use the result envelope
+(`error` or `unknown`). No resumed send, refusal or rejected command adds a
+completion sample. A killed process cannot emit a final observation.
+
+- `duration` starts at the admitted API attempt and ends after the completion
+  checkpoint. For callers on another node it starts at owner receipt.
+  `admission_duration` includes mailbox, validation and initial checkpoint
+  work. A retry starts another API attempt. Retain a separate application
+  timestamp to include previous refusals and the caller's waiting time.
+- `queue_duration` runs from admission to the first Transfer event. Charge
+  time behind an earlier new send on the same Link to `fifo_duration`.
+  At the head, attribute the observed interval to missing Link credit
+  first, then a closed Session window. Other local delay, including effect
+  processing, fragment scheduling and writer constraints, contributes to
+  `writer_duration`. This residual cannot isolate socket blocking.
+- `settlement_duration` covers everything after that first Transfer event,
+  including encoding, subsequent fragments, transport and settlement. If
+  no first frame is emitted, queue time ends at completion and settlement
+  time is zero. The three major intervals sum to the total. The four queue
+  components sum to queue time. These identities hold per sample before
+  unit conversion. Percentiles of separate distributions need not add up.
+
+`client_backpressure` counts explicit refusals from the optional Link
+window (`window`) or an immediate send that would have queued
+(`not_ready`). Neither event carries a Link identifier or message content.
+Inspect individual Links via [publication status](AMQP10_CLIENT.md#publisher-backpressure).
 
 `publishers` counts durable Target leases. `pending_publications` counts
 records, including parked ones. It is the sum of `accepted_publications`

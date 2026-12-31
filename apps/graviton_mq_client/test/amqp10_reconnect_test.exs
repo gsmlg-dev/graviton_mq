@@ -485,6 +485,222 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
     end
   end
 
+  describe "publication window" do
+    test "settings are opt-in and bounded" do
+      opts = [container_id: "c", observer: self()]
+      assert {:ok, %{publication_window: :default}} = Config.build(opts)
+
+      for mode <- [:fixed, :adaptive], k <- [1, 65_536] do
+        assert {:ok, _} = Config.build(Keyword.put(opts, :publication_window, {mode, k}))
+      end
+
+      for bad <- [true, 1, {:fixed, 0}, {:adaptive, 1.5}, {:adaptive, 65_537}, {:other, 1}] do
+        assert {:error, :invalid_options} =
+                 Config.build(Keyword.put(opts, :publication_window, bad))
+      end
+    end
+
+    @tag :tmp_dir
+    test "zero credit admits one, refuses without durable side effects and retries the same ID",
+         %{tmp_dir: dir} do
+      {_, client, socket, link} =
+        resumable_sender!(true, publication_window: {:adaptive, 4}, persistence: [directory: dir])
+
+      watch_publications(client)
+      assert {:error, :unknown_sender} = Client.publication_status(client, 2, link)
+      assert {:ok, a} = Client.send_message(client, 1, link, "a", delivery_tag: Value.binary("a"))
+
+      assert {:ok, %{pending: 1, queued: 1, unsettled: 0, window: 1, waiting_on: :credit}} =
+               Client.publication_status(client, 1, link)
+
+      path = Path.join(dir, "checkpoint")
+      saved = File.read!(path)
+      timers = :sys.get_state(client).timers
+      opts = [delivery_tag: Value.binary("b"), recovery_id: "retry"]
+      assert {:error, :backpressure} = Client.send_message(client, 1, link, "b", opts)
+      assert_receive {:client_backpressure, %{count: 1}, %{reason: :window}}
+      assert File.read!(path) == saved
+      assert :sys.get_state(client).timers == timers
+      assert {:error, :unknown_publication} = Client.ack_publication(client, "retry")
+      :ok = :gen_tcp.send(socket, grant(2))
+      assert {%Transfer{delivery_id: first}, "a"} = recv_transfer!(socket)
+      assert %Flow{handle: nil} = recv_pdu!(socket)
+      assert {:ok, b} = Client.send_message(client, 1, link, "b", opts)
+      assert {%Transfer{delivery_id: second}, "b"} = recv_transfer!(socket)
+
+      assert {:ok, %{pending: 2, queued: 0, unsettled: 2, refusals: 1}} =
+               Client.publication_status(client, 1, link)
+
+      for {id, op} <- [{second, b}, {first, a}] do
+        confirm_sender!(socket, id)
+        m = completed!(:accepted)
+        if op == a, do: assert(m.credit_duration > 0)
+        if op == b, do: assert(m.credit_duration == 0)
+        assert_receive {:graviton_mq, ^client, {:operation, ^op, {:ok, %Accepted{}}}}, 1_000
+      end
+
+      assert :ok = Client.ack_publication(client, "retry")
+
+      assert {:ok,
+              %{
+                pending: 0,
+                oldest_wait_us: 0,
+                oldest_pending_us: 0,
+                completion_interval_us: interval
+              }} = Client.publication_status(client, 1, link)
+
+      assert is_integer(interval)
+      refute_received {:client_publication, _, _}
+    end
+
+    test "the FIFO head switches from credit to Session wait, then both settle" do
+      {_, client, socket, link} = resumable_sender!(true, publication_window: {:fixed, 2})
+      watch_publications(client)
+
+      send_one = fn tag ->
+        Client.send_message(client, 1, link, tag, delivery_tag: Value.binary(tag))
+      end
+
+      assert {:ok, a} = send_one.("a")
+      assert {:ok, b} = send_one.("b")
+      assert {:error, :backpressure} = send_one.("c")
+      :ok = :gen_tcp.send(socket, grant(3, 0))
+      await_credit!(client, link, 3)
+
+      assert {:ok, %{waiting_on: :session, oldest_wait_us: age, queued: 2, session_frames: 0}} =
+               Client.publication_status(client, 1, link)
+
+      assert age > 0
+      :ok = :gen_tcp.send(socket, grant(3, 2))
+      assert {%Transfer{delivery_id: first}, "a"} = recv_transfer!(socket)
+      assert {%Transfer{delivery_id: second}, "b"} = recv_transfer!(socket)
+      assert {:error, :backpressure} = send_one.("c")
+      assert %Flow{handle: nil} = recv_pdu!(socket)
+      confirm_sender!(socket, first)
+      m = completed!(:accepted)
+      assert m.credit_duration > 0 and m.session_duration > 0 and m.fifo_duration == 0
+      assert_receive {:graviton_mq, ^client, {:operation, ^a, {:ok, %Accepted{}}}}, 1_000
+      confirm_sender!(socket, second)
+      m = completed!(:accepted)
+      assert m.fifo_duration > 0 and m.credit_duration == 0
+      assert_receive {:graviton_mq, ^client, {:operation, ^b, {:ok, %Accepted{}}}}, 1_000
+
+      assert {:ok, %{window: 2, pending: 0, refusals: 2}} =
+               Client.publication_status(client, 1, link)
+    end
+
+    test "non-head cancellation preserves the head, then transport loss clears both clocks" do
+      {_, client, socket, link} =
+        resumable_sender!(true, publication_window: {:fixed, 2}, reconnect: [])
+
+      watch_publications(client)
+      assert {:ok, a} = Client.send_message(client, 1, link, "a", delivery_tag: Value.binary("a"))
+
+      assert {:ok, b} =
+               Client.send_message(client, 1, link, "b",
+                 delivery_tag: Value.binary("b"),
+                 timeout: 40
+               )
+
+      assert_receive {:graviton_mq, ^client, {:operation, ^b, {:error, _}}}, 2_000
+      m = completed!(:error)
+      assert m.fifo_duration == m.queue_duration and m.settlement_duration == 0
+      assert {:ok, %{queued: 1, waiting_on: :credit}} = Client.publication_status(client, 1, link)
+      :ok = :gen_tcp.close(socket)
+      assert_receive {:graviton_mq, ^client, {:operation, ^a, {:error, _}}}, 2_000
+      assert completed!(:error).credit_duration > 0
+      assert_receive {:graviton_mq, ^client, {:disconnected, _}}, 1_000
+      assert :sys.get_state(client).window == %GravitonMQ.Client.AMQP10.PublicationWindow{}
+    end
+
+    test "a later fragment limit in the same flush preserves the first emission" do
+      {_, client, socket, link} =
+        resumable_sender!(true,
+          publication_window: {:fixed, 2},
+          session_options: [max_fragments: 1]
+        )
+
+      watch_publications(client)
+      assert {:ok, a} = Client.send_message(client, 1, link, "a", delivery_tag: Value.binary("a"))
+
+      assert {:ok, b} =
+               Client.send_message(client, 1, link, :binary.copy("b", 512),
+                 delivery_tag: Value.binary("b")
+               )
+
+      :ok = :gen_tcp.send(socket, grant(2))
+      assert {%Transfer{}, "a"} = recv_transfer!(socket)
+      assert_receive {:graviton_mq, ^client, {:operation, ^a, {:unknown, :transfer_limit}}}, 2_000
+      assert_receive {:graviton_mq, ^client, {:operation, ^b, {:error, :transfer_limit}}}, 2_000
+      assert_receive {:client_publication, emitted, %{outcome: :unknown}}
+      assert_receive {:client_publication, queued, %{outcome: :error}}
+      assert emitted.settlement_duration > 0 and queued.settlement_duration == 0
+      assert {:error, :unknown_sender} = Client.publication_status(client, 1, link)
+    end
+
+    test "a full window cannot mask Connection close" do
+      {listener, client} = client!(publication_window: {:fixed, 1})
+      socket = handshake!(listener, client)
+      session!(client, socket, 1)
+      link = sender!(client, socket, 0, "first", 9)
+      assert {:ok, _} = Client.send_message(client, 1, link, "queued")
+      assert {:error, :backpressure} = Client.send_message(client, 1, link, "blocked")
+      assert {:ok, _} = Client.close(client)
+      assert %Close{} = recv_pdu!(socket)
+      assert {:error, :unknown_sender} = Client.publication_status(client, 1, link)
+      assert {:error, :not_connected} = Client.send_message(client, 1, link, "closed")
+    end
+
+    test "independent Links admit separately, even behind a closed writer" do
+      {listener, client} =
+        client!(
+          publication_window: {:adaptive, 4},
+          max_write_bytes: 1033,
+          control_reserve_bytes: 1024
+        )
+
+      socket = handshake!(listener, client)
+      session!(client, socket, 1)
+      one = sender!(client, socket, 0, "first", 9)
+      two = sender!(client, socket, 0, "other", 10)
+      :ok = :gen_tcp.send(socket, grant(4))
+      await_credit!(client, one, 4)
+      assert {:ok, _} = Client.send_message(client, 1, one, "one")
+      assert {:error, :backpressure} = Client.send_message(client, 1, one, "blocked")
+      assert {:ok, _} = Client.send_message(client, 1, two, "two")
+
+      assert {:ok, %{waiting_on: :writer, writer_frames: 0, refusals: 1}} =
+               Client.publication_status(client, 1, one)
+
+      assert {:ok, %{waiting_on: :credit, refusals: 0}} =
+               Client.publication_status(client, 1, two)
+    end
+  end
+
+  defp watch_publications(client) do
+    id = make_ref()
+    events = for e <- [:client_publication, :client_backpressure], do: [:graviton_mq, :amqp10, e]
+    :ok = :telemetry.attach_many(id, events, &__MODULE__.publication_event/4, {self(), client})
+    on_exit(fn -> :telemetry.detach(id) end)
+  end
+
+  def publication_event([_, _, event], measurements, metadata, {test, client}) do
+    if self() == client, do: send(test, {event, measurements, metadata})
+  end
+
+  defp completed!(outcome) do
+    assert_receive {:client_publication, m, meta}, 2_000
+    assert meta == %{outcome: outcome}
+    assert m.count == 1 and map_size(m) == 9
+    assert Enum.all?(Map.values(m), &(is_integer(&1) and &1 >= 0))
+    assert m.duration == m.admission_duration + m.queue_duration + m.settlement_duration
+
+    assert m.queue_duration ==
+             m.fifo_duration + m.credit_duration + m.session_duration + m.writer_duration
+
+    m
+  end
+
   describe "immediate sender admission" do
     @tag :tmp_dir
     test "no credit leaves no send, timer, tag or checkpoint record and retry can settle", %{
@@ -1680,6 +1896,8 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
       session!(client, socket, 1)
       sender = sender!(client, socket, 0, "s", 9)
       monitor = Process.monitor(client)
+      watch_publications(client)
+      assert {:ok, held} = Client.send_message(client, 1, sender, "held")
 
       :sys.replace_state(client, fn state ->
         Process.put(:fail_directory_sync, true)
@@ -1690,7 +1908,13 @@ defmodule GravitonMQ.AMQP10Client.ReconnectTest do
                Client.send_message(client, 1, sender, "never emitted", recovery_id: "attempt")
 
       assert_receive {:graviton_mq, ^client, {:storage_error, {:unknown, :eio}}}, 5_000
+
+      assert_receive {:graviton_mq, ^client, {:operation, ^held, {:unknown, :storage_error}}},
+                     5_000
+
+      assert completed!(:unknown).settlement_duration == 0
       assert_receive {:DOWN, ^monitor, :process, ^client, :normal}, 5_000
+      refute_received {:client_publication, _, _}
       assert {:error, :closed} = :gen_tcp.recv(socket, 0, 1_000)
 
       next = restart_client!(listener, dir)
