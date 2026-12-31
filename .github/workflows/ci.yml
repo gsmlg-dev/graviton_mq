@@ -79,6 +79,8 @@ jobs:
     strategy:
       matrix:
         include:
+          - version: 0.14.0
+            sha: 37bb8fed09312ddfc1698438b82783a4e077c914
           - version: 0.13.0
             sha: 0fc63724333dc024e1380f5f3e8f2ce1dd229b78
           - version: 0.12.0
@@ -217,7 +219,7 @@ jobs:
   publisher-comparison:
     if: >-
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
-      startsWith(github.event.head_commit.message, 'release(source): v0.14.0')
+      startsWith(github.event.head_commit.message, 'release(source): v0.15.0')
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
@@ -233,7 +235,7 @@ jobs:
           persist-credentials: false
       - uses: actions/checkout@v7
         with:
-          ref: ${{ matrix.control == 'release' && '0fc63724333dc024e1380f5f3e8f2ce1dd229b78' || github.sha }}
+          ref: ${{ matrix.control == 'release' && '37bb8fed09312ddfc1698438b82783a4e077c914' || github.sha }}
           path: .credit-baseline
           persist-credentials: false
       - uses: erlef/setup-beam@v1
@@ -248,6 +250,19 @@ jobs:
           (cd .credit-baseline && mix deps.get && mix compile --force --warnings-as-errors)
           mix deps.get
           mix compile --force --warnings-as-errors
+      - name: Compare concurrent durable Target registration and post-attach traffic
+        if: matrix.control == 'release'
+        run: python3 -B scripts/qualification/attach.py .credit-baseline "$RUNNER_TEMP/attach"
+        env:
+          TMPDIR: ${{ runner.temp }}
+      - name: Preserve registration probes
+        if: always() && matrix.control == 'release'
+        uses: actions/upload-artifact@v4
+        with:
+          name: durable-target-attach
+          path: |
+            ${{ runner.temp }}/attach/*.log
+            ${{ runner.temp }}/attach/summary.json
       - name: Compare native sync and delayed sync on one filesystem
         run: bash scripts/qualification/publisher_windows.sh .credit-baseline "$RUNNER_TEMP/publisher-windows" 30 --control "$CONTROL"
         env:
@@ -270,7 +285,7 @@ jobs:
       needs.interoperability.result == 'success' &&
       (needs.publisher-comparison.result == 'success' ||
        (needs.publisher-comparison.result == 'skipped' &&
-        !startsWith(github.event.head_commit.message, 'release(source): v0.14.0'))) &&
+        !startsWith(github.event.head_commit.message, 'release(source): v0.15.0'))) &&
       github.repository == 'gsmlg-dev/graviton_mq' &&
       github.event_name == 'push' && github.ref == 'refs/heads/main' &&
       startsWith(github.event.head_commit.message, 'release(source): v')

@@ -126,6 +126,19 @@ defmodule GravitonMQ.Runtime.AMQP10.Persistence do
   # group_budget/2 reserves only existing leases and claims. Every newly
   # staged claim needs its own crash release. Do not spend the space freed
   # by retires until the whole group is durable.
+  #
+  # Either prefix of a fresh registration must be recoverable. Reserve a
+  # crash deadline and a later disconnect for each pair, including the
+  # first lease on an empty queue. Small records use exact single admission.
+  def group_cost(persistence, [_, _] = events, :registration) do
+    with true <- persistence.max_record_bytes >= @release_bound,
+         {:ok, size} <- measure(events, persistence.max_record_bytes) do
+      {:ok, size + 2 * @release_bound}
+    else
+      _ -> :single
+    end
+  end
+
   def group_cost(persistence, event, kind) do
     with {:ok, size} <- WAL.Codec.measure(event, :events, persistence.max_record_bytes) do
       {:ok, size + if(kind == :claim, do: @release_bound, else: 0)}

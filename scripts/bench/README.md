@@ -97,19 +97,19 @@ two latency segments described below.
 
 ### Repeated scheduling comparison
 
-From the 0.14.0 checkout on Linux, compile each checkout separately in
+From the 0.15.0 checkout on Linux, compile each checkout separately in
 the same Mix environment. Put `TMPDIR` on the volume to measure, set
 `OUT` to a new absolute directory outside the checkouts, and run the
 [comparison](../qualification/publisher_windows.sh) on one idle host.
-The example assumes a sibling checkout of 0.13.0.
+The example assumes a sibling checkout of 0.14.0.
 
 ```sh
 export ERL_FLAGS="+S 4:4"
-for tree in ../v0.13.0 .; do
+for tree in ../v0.14.0 .; do
   (cd "$tree" && mix deps.get && mix compile --force --warnings-as-errors) || exit 1
 done
 python3 -B scripts/qualification/publisher_windows_test.py
-TMPDIR="$DATA" bash scripts/qualification/publisher_windows.sh ../v0.13.0 "$OUT" 30
+TMPDIR="$DATA" bash scripts/qualification/publisher_windows.sh ../v0.14.0 "$OUT" 30
 ```
 
 The third argument sets measurement seconds (default 120, CI uses 30).
@@ -156,9 +156,13 @@ with the following prefixes contain one JSON object each.
   give the number, median and p99 of elapsed sleeps on delayed runs.
   Timer resolution and scheduling can affect those durations. The sleeps
   are included in both `wal_file_sync_us` and `wal_sync_us`.
-  Both versions report status counts, outcomes, periodic probe counts and
-  heartbeat lag. The candidate also reports query counts and per-phase
-  maxima. Missing baseline phase timings are blank in the CSV.
+  Both versions report status counts, outcomes, periodic probe counts,
+  heartbeat lag, query counts and maxima for all five query phases.
+  Each completed status read needs a runtime query event unless it failed
+  or timed out before discovery. The CSV includes both sets of timings.
+  For 0.15.0 and its controls, `registration_groups` counts durable Attach
+  commits, and `registration_records` must equal twice the publisher count.
+  These columns are blank for 0.14.0, which lacks this event.
 - `CREDIT_STATUS_EVENT` includes the cell and repeat for each retained
   non-ready or slow AMQP status probe. See the [timeline guide](diagnostics.md)
   for phase overlap and sampling bounds. Count misses from `status_misses`
@@ -366,3 +370,70 @@ enough for one window of 16 KiB bodies plus protocol overhead. Production
 defaults are unchanged. Use the same benchmark scripts for both versions
 when comparing results. A disconnect or an unsuccessful acknowledgement
 still fails the run.
+
+## Concurrent durable Target Attach
+
+Use a dedicated Linux VM for the script and a private writable volume.
+This probe runs the broker and clients in the same BEAM over loopback
+TCP. It isolates registration from connection setup and publication.
+Run this alone so no other broker contributes WAL events.
+Compile both trees with `mix compile --force --warnings-as-errors`
+as in the [release comparison](#repeated-scheduling-comparison).
+Set `BASELINE` to the 0.14.0 checkout. To reproduce the CI matrix, use a
+new absolute path for `ATTACH_OUT` and set `TMPDIR` to the measured volume.
+
+```sh
+TMPDIR="$DATA" python3 -B scripts/qualification/attach.py "$BASELINE" "$ATTACH_OUT"
+```
+
+The driver runs five alternating pairs per delay with 64 publishers.
+Each `ATTACH_RUN` log line and the corresponding entry in `summary.json`
+identify the release, delay, repeat, exit code and raw log. The CI artifact
+`durable-target-attach` retains all 20 logs and the summary. Both versions
+must complete the workload and supply the five status phase counters.
+A missing status reply fails the candidate. The comparison retains
+baseline misses for diagnosis. To check a single pair per delay:
+
+```sh
+driver="$PWD/scripts/bench/attach.exs"
+for delay in 0 5; do
+  (cd "$BASELINE" && mix run --no-compile --no-start "$driver" \
+    --publishers 64 --data-dir "$DATA" --sync-delay-ms "$delay")
+  mix run --no-compile --no-start "$driver" --publishers 64 \
+    --data-dir "$DATA" --sync-delay-ms "$delay" --require-ready
+done
+```
+
+The default is 64 publishers (range 1–64)
+and native synchronization. A delay of 5 ms sleeps before every WAL
+file sync and enables individual writes. Each run creates and removes
+a fresh subdirectory under `--data-dir` (default system temp directory).
+
+The `ATTACH_RESULT` JSON line identifies both application versions.
+Read the exit status too. Any failed Attach, missing acceptance,
+unexpected delivery, missing receipt retirement, incomplete drain or
+failed close fails the run. A partial Attach result skips publication.
+A process or setup failure can leave no result. Preserve failed runs
+separately from complete comparisons.
+
+- **Cold** begins after attaching four ordinary receivers and opening
+  one Session per publisher. A common start signal releases all sender
+  tasks. Each requests a fresh recoverable Target for 120 seconds.
+  `gate_to_attach_us` measures the gate to each successful client Attach
+  result. Its maximum is the time to the final success. No publications
+  occur here. Count two appended records per Target. Since 0.15.0,
+  `registration_group_size` reports exact records per group. Its total
+  must equal twice the Target count and each group must match one sync.
+- **Steady** uses exactly those attached Links. Send one durable message
+  per Target, await all acceptances, settle all deliveries, compare the
+  complete encoded messages and confirm an empty queue with all leases
+  still active. `accept_all_us` and `drained_us` start at the first send
+  loop. Use the fairness profile for sustained throughput and p99.
+- Each phase has its own WAL and status counters. A background caller
+  takes a public status immediately, then waits 10 ms after each response
+  before polling again. The foreground verifies drain. Both count toward
+  `status_count`. `misses` counts every non-ready result. Successful
+  reads above 750 ms remain separate from a missing queue reply.
+  `--require-ready` fails on any miss in either phase. The `samples` field
+  contains peaks and recent anomalies from the [timeline](diagnostics.md).
+  `elapsed_us` also includes instrumentation and verification overhead.

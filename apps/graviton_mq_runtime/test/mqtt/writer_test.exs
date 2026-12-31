@@ -1,9 +1,14 @@
+Code.require_file("../support/tls.exs", __DIR__)
+
 defmodule GravitonMQ.Runtime.MQTT.WriterTest do
   use ExUnit.Case, async: true
   import ExUnit.CaptureLog
 
   alias GravitonMQ.Runtime.MQTT.Writer
 
+  alias GravitonMQ.Runtime.Test.TLS
+
+  @compile {:no_warn_undefined, :ssl}
   @moduletag timeout: 10_000
 
   setup do
@@ -41,6 +46,66 @@ defmodule GravitonMQ.Runtime.MQTT.WriterTest do
     assert_receive {:mqtt_write, 17, 3, :reused, :ok}
     assert {:ok, "again"} = :gen_tcp.recv(context.peer, 5, 1_000)
     refute_receive {:mqtt_write, _, _, :overflow, _}, 20
+  end
+
+  test "TLS coalesces only queued small packets and preserves per-packet credits and order",
+       context do
+    {socket, peer} = TLS.server_pair!(TLS.certificates!())
+    on_exit(fn -> :ssl.close(peer) end)
+
+    {writer, handle} =
+      writer!(context, transport: :tls, socket: socket, max_packets: 36, max_bytes: 583)
+
+    assert {:ok, [send_oct: before]} = SSL.getstat(socket, [:send_oct])
+    # A full group, a partial group, one standalone packet, and the tail.
+    packets = for id <- 1..36, do: if(id == 35, do: :binary.copy("x", 513), else: <<id::16>>)
+    wire = IO.iodata_to_binary(packets)
+
+    suspended(writer, fn ->
+      for {packet, id} <- Enum.with_index(packets, 1) do
+        assert :ok = Writer.enqueue(handle, id, packet)
+      end
+
+      assert [{:credits, 36, 583}] = :ets.lookup(handle.table, :credits)
+      assert {:error, :writer_full} = Writer.enqueue(handle, :overflow, "x")
+      refute_received {:mqtt_write, _, _, _, _}
+    end)
+
+    for id <- 1..36 do
+      assert_receive {:mqtt_write, 17, 3, sent, :ok}
+      assert sent == id
+    end
+
+    assert {:ok, ^wire} = :ssl.recv(peer, byte_size(wire), 2_000)
+    # TLS 1.3 records use a 5-byte header, 1-byte inner type and a 16-byte tag.
+    assert {:ok, [send_oct: sent]} = SSL.getstat(socket, [:send_oct])
+    assert sent - before == byte_size(wire) + 4 * 22
+    assert [{:credits, 0, 0}] = :ets.lookup(handle.table, :credits)
+
+    assert :ok = Writer.enqueue(handle, :isolated, "ping")
+    assert_receive {:mqtt_write, 17, 3, :isolated, :ok}
+    assert {:ok, "ping"} = :ssl.recv(peer, 4, 2_000)
+  end
+
+  test "a failed TLS group resolves every admitted member without success", context do
+    {socket, peer} = TLS.server_pair!(TLS.certificates!())
+    on_exit(fn -> :ssl.close(peer) end)
+    {writer, handle} = writer!(context, transport: :tls, socket: socket)
+    monitor = Process.monitor(writer)
+    :ok = SSL.close(socket)
+
+    suspended(writer, fn ->
+      for id <- 1..3, do: assert(:ok = Writer.enqueue(handle, id, <<id>>))
+    end)
+
+    for id <- 1..3 do
+      assert_receive {:mqtt_write, 17, 3, sent, {:error, _reason}}
+      assert sent == id
+    end
+
+    assert_receive {:DOWN, ^monitor, :process, ^writer, {:shutdown, :socket_write_failed}}
+    refute_received {:mqtt_write, _, _, _, :ok}
+    assert :undefined == :ets.info(handle.table)
   end
 
   test "byte admission rejects oversize and aggregate overflow without consuming credits",

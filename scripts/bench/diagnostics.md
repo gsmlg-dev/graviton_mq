@@ -1,10 +1,9 @@
 # Diagnosing AMQP fairness failures
 
 Run the [fairness driver](README.md) from the current tree against both
-compiled versions. The driver records the public call and WAL completions
-on both 0.13.0 and 0.14.0. Detailed query phases require a 0.14.0 broker.
-Use the same host, volume, scheduler settings and sampling interval for
-both sides of a comparison.
+compiled versions. Both 0.14.0 and 0.15.0 report the public call, WAL
+completions and detailed query phases. Use the same host, volume,
+scheduler settings and sampling interval for both sides of a comparison.
 
 ```sh
 GRAVITON_BENCH_STATUS_MS=1000 mix run --no-compile --no-start scripts/bench/run.exs \
@@ -44,6 +43,20 @@ then a queue deadline after about five seconds, a publication abandoned
 on the fence, and a Released outcome. The driver still had most of its
 180 s send budget. Raising that budget would leave the independent queue
 deadline unchanged.
+
+## Distinguishing registration from traffic
+
+Use the [concurrent Attach probe](README.md#concurrent-durable-target-attach)
+to reproduce an early miss. It takes separate snapshots during registration
+and after all Attach operations finish. Compare `cold.misses` with
+`steady.misses`, and read `samples` in the corresponding phase.
+Each successful Target registration adds two WAL records. A 0.14.0 run
+normally needs two syncs per Target. On 0.15.0, compare `cold.syncs`
+with `cold.registration_group_size.count` and inspect the number of records
+in each group. Setup, including ordinary receiver registration, occurs
+before the cold counters start. The probe polls at a fixed 10 ms after
+each result. The fairness poll settings below only affect the fairness
+driver.
 
 ## Reading the probes
 

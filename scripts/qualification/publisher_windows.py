@@ -12,7 +12,7 @@ from statistics import median
 import ablation
 
 ROOT = Path(__file__).resolve().parents[2]
-VERSIONS = ("0.13.0", "0.14.0")
+VERSIONS = ("0.14.0", "0.15.0")
 REPEATS = 5
 CONTROLS = ("release", *ablation.EDITS)
 CONTROL_CELLS = ((1, 4, 0), (1, 16, 0), (64, 4, 0), (64, 16, 5))
@@ -72,22 +72,32 @@ def poll_interval(variant):
     return 0 if variant == "no_poll" else 1000
 
 
+def status_metrics(timeline):
+    fields = STATUS + PHASES + ("status_count", "status_max_us", "status_over_750ms",
+                                "status_periodic_count", "status_query_count")
+    require(all(key in timeline for key in fields), "missing status metrics")
+    counts = {key: timeline[key] for key in fields}
+    require(all(type(v) is int and v >= 0 for v in counts.values()), "invalid timeline")
+    require(counts["status_count"] == sum(counts[key] for key in STATUS)
+            and counts["status_ready"] > 0, "incomplete status timeline")
+    require(counts["status_over_750ms"] <= counts["status_count"], "invalid status overruns")
+    # Either build may fail before Manager discovery and report no query for that call.
+    optional = counts["status_timeout"] + counts["status_error"]
+    require(counts["status_count"] - optional <= counts["status_query_count"]
+            <= counts["status_count"], "incomplete status query phases")
+    # A slow status can still be ready. Count it separately from failed probes.
+    counts["status_misses"] = counts["status_count"] - counts["status_ready"]
+    return counts
+
+
 def timeline_metrics(timeline, variant, seconds):
-    counts = {key: timeline[key] for key in STATUS + (
-        "status_count", "status_max_us", "status_over_750ms", "status_interval_ms",
-        "status_periodic_count", "status_query_count")}
-    if runtime(variant) == VERSIONS[-1]:
-        counts.update({key: timeline[key] for key in PHASES})
-    else:
-        require(counts["status_query_count"] == 0, "unexpected baseline query phases")
+    counts = status_metrics(timeline)
+    counts["status_interval_ms"] = timeline["status_interval_ms"]
     for source, prefix in ((timeline, "broker_"), (timeline["driver"], "driver_")):
         for key in ("heartbeat_count", "heartbeat_max_lag_us"):
             counts[prefix + key] = source[key]
         require(source["heartbeat_count"] > 0, "missing heartbeat")
     require(all(type(v) is int and v >= 0 for v in counts.values()), "invalid timeline")
-    require(counts["status_count"] == sum(counts[key] for key in STATUS)
-            and counts["status_ready"] > 0, "incomplete status timeline")
-    require(counts["status_over_750ms"] <= counts["status_count"], "invalid status overruns")
     require(counts["status_interval_ms"] == poll_interval(variant), "wrong status interval")
     periodic = counts["status_periodic_count"]
     require(periodic < counts["status_count"], "missing foreground status")
@@ -95,13 +105,6 @@ def timeline_metrics(timeline, variant, seconds):
         require(periodic == 0, "unexpected periodic status")
     elif seconds >= 3:
         require(periodic > 0, "missing periodic status")
-    if runtime(variant) == VERSIONS[-1]:
-        # A call failing before Manager discovery may have no phase timings.
-        optional = counts["status_timeout"] + counts["status_error"]
-        require(counts["status_count"] - optional <= counts["status_query_count"]
-                <= counts["status_count"], "incomplete status query phases")
-    # A slow status can still be ready. Count it separately from failed probes.
-    counts["status_misses"] = counts["status_count"] - counts["status_ready"]
     return counts
 
 
@@ -235,6 +238,12 @@ def sample(document, n, k, delay, variant, repeat, seconds, control="release"):
     if variant == "no_followup":
         require(result["claim_in_group_count"] == result["claim_deferred_count"] == 0,
                 "unexpected follow-up claim")
+    if version == VERSIONS[-1]:
+        groups = broker.get("registration_group_size", {})
+        require(groups.get("total") == 2 * n and 1 <= groups["count"] <= n
+                and groups["count"] == broker["registration_group_commit_us"]["count"],
+                "incomplete registration groups")
+        result.update(registration_groups=groups["count"], registration_records=groups["total"])
     result["max_pending"] = broker["pending_publications"]["max"]
     result["max_ready"] = broker["ready_count"]["max"]
     return result
@@ -321,7 +330,7 @@ def emit_csv(summary):
         "status_count", "status_max_us", "status_over_750ms", "status_interval_ms",
         "status_periodic_count", "status_query_count", *PHASES,
         "status_misses", "broker_heartbeat_max_lag_us", "driver_heartbeat_max_lag_us",
-        "claim_in_group_count", "claim_deferred_count",
+        "claim_in_group_count", "claim_deferred_count", "registration_groups", "registration_records",
     )
     output = StringIO()
     writer = csv.DictWriter(output, fieldnames=columns, extrasaction="ignore", lineterminator="\n")

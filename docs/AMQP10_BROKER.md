@@ -299,6 +299,31 @@ configuration-only durability, incomplete unsettled maps and transactions.
 
 ### Persistent lease identity and expiry
 
+A fresh durable Source or Target consumes a recovery slot when the
+Manager submits its registration. The key covers both containers, the
+Link name and role across **all** queue addresses. Losing the route or
+timing out a write leaves the reservation intact. A new Attach with that
+name receives `amqp:resource-locked` until a known refusal, a committed
+disconnect or the fenced queue's ordered inventory releases it. A resume
+still checks the saved address, principal, timeout and unsettled map.
+An unrelated name can use a remaining slot on a healthy queue. If a
+new Manager cannot obtain an initial watch on a persistent queue, it
+temporarily refuses new recoverable identities until it has inventoried
+all surviving queues. Otherwise an unseen lease could be recreated on
+another queue. Ordinary fences keep their known reservations. A queue
+also rejects a different nonce for the same retained identity before
+writing a history that would violate the replay uniqueness check.
+
+A new lease writes two existing events in order, `consumer_registered`
+and `lease_deadline/v1` with an active (null) deadline. Up to 16
+registrations in mailbox order can share one WAL sync. The queue installs
+monitors and releases generations only after the commit succeeds. An
+Attach and credit still require that success. An owner that dies during
+sync cannot use the lease. Startup releases an unmatched registration
+as an ordinary consumer and parks each complete pair. A group can leave
+a valid prefix after an uncertain write. Reconcile unsettled tags even
+when the peer never saw an Attach response.
+
 The queue WAL is the only persistence boundary. For a Source the 16-byte
 tag derives from the opaque lease ID and a stable queue claim reference.
 A settled claim disappears from the next inventory. Original bytes stay
@@ -454,6 +479,15 @@ sending publisher Accepted. The internal queue receipt is
 `{:ok, {:accepted_durable, commit_ref}}`. Original encoded messages, stable queue
 incarnation/identities and exact retirement/rejection/release/Modified decisions
 are retained. Append ordering alone never establishes successful acceptance.
+
+Fresh [lease registrations](#persistent-lease-identity-and-expiry)
+form separate groups. The first posts an immediate mailbox marker and
+the group stops at 16 requests, 8 MiB, a conflicting command or the
+remaining WAL budget. Admission includes both frames, a restart
+deadline and a future disconnect per lease. Replacements, expiry work
+and tight record or log limits take the isolated path, which can require
+two separate commits. Registering a new ID skips the claim scan and the
+exclusion cleanup that a replacement still needs.
 
 A queue batches adjacent enqueues, single-credit claims, Retire settlements
 and publication receipt removals that arrive before the flush. A group can

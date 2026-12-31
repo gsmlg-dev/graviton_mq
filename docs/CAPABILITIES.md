@@ -1,5 +1,13 @@
 # Capability and qualification matrix
 
+## [0.15.0 GitHub source release](releases/0.15.0.md)
+
+| Area | Available | Boundary |
+| --- | --- | --- |
+| [AMQP durable Links](AMQP10_BROKER.md#persistent-lease-identity-and-expiry) | Grouped fresh Source and Target registrations. Identity reservations span queue addresses and fencing | 16 requests, 32 records per group. Uncertain outcomes can recover a prefix. Tight limits use isolated commits |
+| [MQTT broker](MQTT_BROKER.md#bounded-tls-writes) | FIFO sends of up to 32 queued TLS packets with individual results and charges | Each packet at most 512 bytes for grouping. Existing write limits still apply |
+| [Qualification](qualification/2026-12-31-phase15.md) | Concurrent cold Attach, post-attach verification, sustained publisher comparisons and 12 upgrade baselines | Storage and host dependent. Single node only. Physical power loss untested |
+
 ## [0.14.0 GitHub source release](releases/0.14.0.md)
 
 | Area | Available | Boundary |

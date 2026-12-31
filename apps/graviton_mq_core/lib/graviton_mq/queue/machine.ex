@@ -697,6 +697,10 @@ defmodule GravitonMQ.Queue.Machine do
     }
   end
 
+  # Only a live generation can hold claims or exclusions. Fresh registrations
+  # can skip walking claims and rebuilding every message in a backlogged queue.
+  defp owned_claims(state, id) when not is_map_key(state.consumers, id), do: []
+
   defp owned_claims(state, consumer_id) do
     state.claims
     |> Enum.filter(fn {_ref, claim} -> claim.consumer_id == consumer_id end)
@@ -730,6 +734,9 @@ defmodule GravitonMQ.Queue.Machine do
 
   defp timestamp(record, nil), do: record
   defp timestamp(record, at), do: Map.put(record, "created_at_ms", at)
+
+  defp end_lease(state, id, [], "generation_replaced") when not is_map_key(state.consumers, id),
+    do: {state, []}
 
   defp end_lease(state, consumer_id, owned, cause) do
     old_generation = Map.get(state.consumers, consumer_id)

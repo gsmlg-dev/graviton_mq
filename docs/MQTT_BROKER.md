@@ -520,6 +520,21 @@ outgoing inflight are 16, auth concurrency is 8, callback deadline is 1 second,
 CONNECT timeout is 3 seconds, and socket send timeout is 1 second.
 `GravitonMQ.status/1` reports current finite machine limits and counts.
 
+### Bounded TLS writes
+
+When small packets are already waiting, the broker TLS writer combines
+up to 32 consecutive packets of at most 512 bytes each in one send.
+A mailbox marker flushes the tail without a batching timer. Larger
+packets flush earlier work and go separately. TCP and WebSocket writers
+still send one packet at a time. Each packet retains its admission charge
+until the send returns and gets its own result in FIFO order. If the
+send fails, every member gets an error and the writer stops. Local send
+success cannot establish receipt by the peer.
+
+The broker defaults remain 4,096 outstanding writes and 4 MiB, counted
+across connections. Reaching either bound can still close a connection.
+A small total byte count alone does not rule out write pressure.
+
 Each instance has a supervised owner for the protocol aggregate, independent
 logical session records, temporary connection readers and bounded writers.
 Connection/listener failure preserves the owner. Since 2026-11-12

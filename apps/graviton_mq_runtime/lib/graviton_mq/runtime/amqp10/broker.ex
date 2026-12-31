@@ -163,6 +163,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
          sasl_failures: %{auth: 0, sys: 0, sys_perm: 0, sys_temp: 0},
          routes: :ets.new(__MODULE__, [:set, :private]),
          parked: %{},
+         durable_names: %{},
+         awaiting_inventory: MapSet.new(),
          link_names: MapSet.new(),
          operations: %{},
          jobs: %{},
@@ -236,6 +238,13 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
               bind_queue(state, queue, owner, links)
 
             {:error, _} ->
+              # A surviving queue may own names unknown to this new Manager.
+              # Later fences already have an inventory and keep those names.
+              state =
+                if state.config.profile == :local_durable,
+                  do: %{state | awaiting_inventory: MapSet.put(state.awaiting_inventory, queue)},
+                  else: state
+
               start_probe(state, queue)
           end
         end)
@@ -634,7 +643,10 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     peer = state.connections[connection].peer_container_id
     id = Terminus.key(state.config.container_id, peer, identity)
     state = expire_if_due(state, id)
-    reserved = Map.has_key?(state.parked, id) and is_nil(pdu.unsettled)
+
+    reserved =
+      is_nil(pdu.unsettled) and
+        (Map.has_key?(state.parked, id) or Map.has_key?(state.durable_names, id))
 
     if active_name?(state, key) or reserved do
       issue_untracked(
@@ -1088,15 +1100,20 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
           error("amqp:not-implemented", "durable terminus requires persistent storage")
         )
 
-      is_nil(request.tags) and saved != nil ->
+      is_nil(request.tags) and (saved != nil or is_map_key(state.durable_names, request.id)) ->
         reject(state, key, error("amqp:resource-locked", "link awaits resumption"))
 
+      is_nil(request.tags) and MapSet.size(state.awaiting_inventory) > 0 ->
+        reject(state, key, unavailable())
+
       is_nil(request.tags) ->
+        # A durable lease still consumes its slot if its route vanished
+        # during registration, cleanup or a queue fence.
         occupied =
-          map_size(state.parked) +
-            count_routes(state, %{recovery: :"$1", phase: :"$2"}, [
-              {:"=/=", :"$1", nil},
-              {:"=/=", :"$2", :authorizing}
+          map_size(state.durable_names) +
+            Enum.count(state.parked, fn {_, link} -> not link.durable end) +
+            count_routes(state, %{recovery: %{durable: false}, phase: :"$1"}, [
+              {:"=/=", :"$1", :authorizing}
             ])
 
         cond do
@@ -1150,12 +1167,49 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     end
   end
 
+  # A Link name spans queue addresses. A lost route, a dead anchor or
+  # a timed-out write cannot prove that a durable registration is gone.
+  # Only a known refusal, committed cleanup or an ordered inventory can.
+  defp reserve_name(state, id, queue) do
+    if Map.has_key?(state.durable_names, id) or Map.has_key?(state.parked, id),
+      do: exit(:duplicate_durable_terminus)
+
+    %{state | durable_names: Map.put(state.durable_names, id, queue)}
+  end
+
+  defp release_name(state, %{queue: queue, data: %{consumer: consumer}}) do
+    with %{id: id} <- Terminus.decode(consumer),
+         ^queue <- state.durable_names[id] do
+      %{state | durable_names: Map.delete(state.durable_names, id)}
+    else
+      _ -> state
+    end
+  end
+
+  # A taken-back request never left the exchange. An in-flight write may
+  # have left a valid lease even when its caller saw no reply.
+  defp registration_absent?(:not_executed), do: true
+
+  defp registration_absent?({:known, {:error, reason}}),
+    do: reason not in [:unknown_outcome, :persistence_failed, :terminus_in_use]
+
+  defp registration_absent?(_), do: false
+
   defp bind_queue(state, queue, owner, links) do
-    state = %{state | anchors: Map.put(state.anchors, queue, owner)}
+    names = Map.reject(state.durable_names, fn {_, owner_queue} -> owner_queue == queue end)
+
+    state = %{
+      state
+      | anchors: Map.put(state.anchors, queue, owner),
+        durable_names: names,
+        awaiting_inventory: MapSet.delete(state.awaiting_inventory, queue)
+    }
 
     Enum.reduce(links, state, fn link, state ->
-      if Map.has_key?(state.parked, link.id), do: exit(:duplicate_durable_terminus)
-      state |> remember_link(Map.put(link, :queue, queue)) |> expire_if_due(link.id)
+      state
+      |> reserve_name(link.id, queue)
+      |> remember_link(Map.put(link, :queue, queue))
+      |> expire_if_due(link.id)
     end)
   end
 
@@ -1290,7 +1344,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
 
     case queue_request(state, route.queue, :register, message, key, %{consumer: consumer}) do
       {:ok, state} ->
-        state
+        if kind == :register_terminus,
+          do: reserve_name(state, route.recovery.id, route.queue),
+          else: state
 
       {:error, :full, state} ->
         reject(state, key, error("amqp:resource-limit-exceeded", "queue request limit reached"))
@@ -1302,7 +1358,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
     if fenced?(state, queue) do
       state
     else
-      case queue_request(state, queue, :disconnect, {:disconnect, consumer, generation}, nil, %{}) do
+      case queue_request(state, queue, :disconnect, {:disconnect, consumer, generation}, nil, %{
+             consumer: consumer
+           }) do
         {:ok, state} -> state
         {:error, :full, state} -> fence(state, queue)
       end
@@ -1729,21 +1787,30 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
         # released at once, so no lease is orphaned.
         cleanup(state, entry.queue, entry.data.consumer, generation)
 
-      {{:known, {:error, _}}, nil} ->
-        state
+      _ ->
+        cond do
+          not registration_absent?(outcome) ->
+            fence(state, entry.queue)
 
-      {{:known, {:error, _}}, _route} ->
-        decide(state, entry.key, :deny)
+          outcome == :not_executed ->
+            state |> release_name(entry) |> fence(entry.queue)
 
-      {_not_executed_or_uncertain, _route} ->
-        # A registration may exist in the queue: fencing kills its anchor and
-        # rejects this registering Link.
-        fence(state, entry.queue)
+          is_nil(route) ->
+            release_name(state, entry)
+
+          true ->
+            state |> release_name(entry) |> decide(entry.key, :deny)
+        end
     end
   end
 
-  defp answered(state, %{kind: :disconnect}, {:known, :ok}), do: state
-  defp answered(state, %{kind: :disconnect}, {:known, {:error, :stale_consumer}}), do: state
+  defp answered(state, %{kind: :disconnect} = entry, {:known, :ok}),
+    do: release_name(state, entry)
+
+  defp answered(state, %{kind: :disconnect} = entry, {:known, {:error, :stale_consumer}}) do
+    if Terminus.decode(entry.data.consumer), do: fence(state, entry.queue), else: state
+  end
+
   # The queue may still hold this lease and its claims.
   defp answered(state, %{kind: :disconnect} = entry, _outcome), do: fence(state, entry.queue)
 
@@ -2722,6 +2789,13 @@ defmodule GravitonMQ.Runtime.AMQP10.Broker do
 
   defp abandoned(state, %{kind: kind} = entry, outcome) when kind in [:enqueue, :publish],
     do: answered(state, entry, outcome)
+
+  defp abandoned(state, %{kind: :register} = entry, outcome) do
+    if registration_absent?(outcome), do: release_name(state, entry), else: state
+  end
+
+  defp abandoned(state, %{kind: :disconnect} = entry, {:known, :ok}),
+    do: release_name(state, entry)
 
   # The killed anchor handles outstanding lease requests.
   defp abandoned(state, _entry, _outcome), do: state

@@ -528,16 +528,7 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
 
   test "16 queued claims and 16 retires share two full sync barriers in FIFO order", context do
     for {mode, barriers} <- [serial: 32, burst: 2] do
-      counts = :ets.new(:syncs, [:public])
-
-      fault = fn
-        stage, _ when stage in [:append_write, :wal_sync, :checkpoint_sync, :directory_sync] ->
-          :ets.update_counter(counts, stage, 1, {stage, 0})
-          :ok
-
-        _, _ ->
-          :ok
-      end
+      {counts, fault} = sync_counter()
 
       config =
         config(context, Atom.to_string(mode))
@@ -1498,6 +1489,196 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
     assert %{ready: 1, durable_through: ^committed} = Queue.status(restored)
   end
 
+  defp sync_counter do
+    counts = :ets.new(:syncs, [:public])
+
+    fault = fn
+      stage, _ when stage in [:append_write, :wal_sync, :checkpoint_sync, :directory_sync] ->
+        :ets.update_counter(counts, stage, 1, {stage, 0})
+        :ok
+
+      _, _ ->
+        :ok
+    end
+
+    {counts, fault}
+  end
+
+  defp terminus(n) do
+    alias GravitonMQ.Runtime.AMQP10.Terminus
+    spec = %{id: <<n::256>>, principal: <<1::256>>, seconds: 120}
+    if rem(n, 2) == 0, do: Terminus.encode_target(spec), else: Terminus.encode(spec)
+  end
+
+  def collect_registrations(_, measures, %{operation: :registration_group_commit}, {queue, pid})
+      when self() == queue,
+      do: send(pid, {:registered, measures})
+
+  def collect_registrations(_, _, _, _), do: :ok
+
+  test "64 alternating Targets and Sources commit in four FIFO groups of 32 events", context do
+    {counts, fault} = sync_counter()
+    config = config(context)
+    queue = open!(put_in(config.persistence.fault_injector, fault))
+    exchange = :ets.new(:exchange, [:public])
+    id = make_ref()
+    event = [:graviton_mq, :amqp10, :stage]
+    :ok = :telemetry.attach(id, event, &__MODULE__.collect_registrations/4, {queue, self()})
+    on_exit(fn -> :telemetry.detach(id) end)
+    before = Queue.status(queue)
+    :ets.delete_all_objects(counts)
+
+    leases = Enum.map(0..63, &terminus/1)
+    commands = for lease <- leases, do: {:register_terminus, lease, self()}
+
+    for {item, generation} <- Enum.with_index(burst(queue, exchange, commands)) do
+      assert {:known, {:ok, ^generation}} = response(exchange, item)
+    end
+
+    for _ <- 1..4 do
+      assert_received {:registered, %{duration: duration, count: 32}} when duration >= 0
+    end
+
+    refute_received {:registered, _}
+
+    assert Map.new(:ets.tab2list(counts)) ==
+             %{append_write: 128, wal_sync: 4, checkpoint_sync: 4, directory_sync: 4}
+
+    assert %{publishers: 32, consumers: 32, event_sequence: 128, durable_through: ref} =
+             Queue.status(queue)
+
+    assert ref.position == before.durable_through.position + 128
+    :ok = GenServer.stop(queue)
+    queue = open!(config)
+    :ok = Queue.watch(queue, self())
+    assert {:ok, recovered} = Queue.request(queue, {:recover_termini, self()})
+    assert Map.new(recovered, &{&1.consumer, &1.generation}) == Map.new(Enum.with_index(leases))
+  end
+
+  test "registration observers share a barrier but data commands cross it both ways", context do
+    {queue, exchange, control, _} = pause_directory_sync(context)
+    target = terminus(0)
+    source = terminus(1)
+
+    [first, a, poll, hint, missed, b, publication, status] =
+      burst(queue, exchange, [
+        command("before"),
+        {:register_terminus, target, self()},
+        :observe,
+        :pump_status,
+        {:claim_in_group, "other", 0, :absent},
+        {:register_terminus, source, self()},
+        {:publish, target, 0, "tag", command("after")},
+        :status
+      ])
+
+    assert_receive {:barrier, wal}, 5_000
+    send(wal, :release)
+    assert_receive {:barrier, ^wal}, 5_000
+
+    try do
+      assert {:known, {:ok, {:accepted_durable, _}}} = response(exchange, first)
+
+      for {request, token} <- [a, poll, hint, missed, b] do
+        assert :timeout = :gen_server.wait_response(request, 0)
+        assert [] == :ets.lookup(exchange, token)
+      end
+    after
+      send(wal, :release)
+    end
+
+    assert_receive {:barrier, ^wal}, 5_000
+
+    try do
+      assert {:known, {:ok, 0}} = response(exchange, a)
+      assert {:known, {:ok, 1}} = response(exchange, b)
+      assert {:known, :deferred} = response(exchange, missed)
+      assert {:known, %{ready: 1, consumers: 1}} = response(exchange, hint)
+
+      assert {:known, %{ready: 1, consumers: 1, publishers: 1, event_sequence: 5}} =
+               response(exchange, poll)
+
+      assert :timeout = :gen_server.wait_response(elem(publication, 0), 0)
+    after
+      :ets.delete(control, :armed)
+      send(wal, :release)
+    end
+
+    assert {:known, {:ok, {:accepted_durable, last}}} = response(exchange, publication)
+
+    assert {:known, %{ready: 2, accepted_publications: 1, durable_through: ^last}} =
+             response(exchange, status)
+  end
+
+  test "replacement releases claims and an invalid owner or capacity failure consumes no generation",
+       context do
+    config = put_in(config(context).queue_options[:max_consumers], 2)
+    queue = open!(config)
+    exchange = :ets.new(:exchange, [:public])
+    source = terminus(1)
+    target = terminus(2)
+    assert {:ok, 0} = Queue.request(queue, {:register_terminus, source, self()})
+    assert {:ok, _} = enqueue(queue, "first", true)
+    assert {:ok, [{old, _, _}]} = Queue.claim(queue, source, 0, 1, 8192)
+
+    [a, invalid, replacement, full] =
+      burst(queue, exchange, [
+        {:register_terminus, target, self()},
+        {:register_terminus, source, :not_a_pid},
+        {:register_terminus, source, self()},
+        {:register_terminus, terminus(3), self()}
+      ])
+
+    assert {:known, {:ok, 1}} = response(exchange, a)
+    assert {:known, {:error, :invalid_owner}} = response(exchange, invalid)
+    assert {:known, {:ok, 2}} = response(exchange, replacement)
+    assert {:known, {:error, :consumer_limit}} = response(exchange, full)
+    assert {:error, :stale_consumer} = Queue.settle(queue, source, 0, old.id, %Outcome.Retire{})
+
+    assert {:error, :wrong_owner} =
+             Task.await(
+               Task.async(fn -> Queue.request(queue, {:register_terminus, source, self()}) end)
+             )
+
+    assert {:ok, [{_, %{encoded_content: "first"}, %{attempt: 2}}]} =
+             Queue.claim(queue, source, 2, 1, 8192)
+
+    assert :ok = Queue.disconnect(queue, target, 1)
+    assert {:ok, 3} = Queue.request(queue, {:register_terminus, terminus(4), self()})
+    :ok = GenServer.stop(queue)
+    restored = open!(config)
+    assert %{inflight: 1, messages: 1, storage: :ready} = Queue.status(restored)
+  end
+
+  test "small records and tight log space fall back to two barriers and recover", context do
+    for {name, record, log} <- [{"record", 1024, 1_048_576}, {"log", 8192, 8192}] do
+      {counts, fault} = sync_counter()
+
+      config =
+        config(context, name)
+        |> put_in([:persistence, :max_record_bytes], record)
+        |> put_in([:persistence, :max_log_bytes], log)
+
+      queue = open!(put_in(config.persistence.fault_injector, fault))
+      :ets.delete_all_objects(counts)
+      target = terminus(0)
+      assert {:ok, 0} = Queue.request(queue, {:register_terminus, target, self()})
+
+      assert Map.new(:ets.tab2list(counts)) ==
+               %{append_write: 2, wal_sync: 2, checkpoint_sync: 2, directory_sync: 2}
+
+      :ok = GenServer.stop(queue)
+
+      restored = open!(config)
+      :ok = Queue.watch(restored, self())
+
+      assert {:ok, [%{consumer: ^target, generation: 0, expires: expiry}]} =
+               Queue.request(restored, {:recover_termini, self()})
+
+      assert :ok = Queue.request(restored, {:activate_target, target, 0, expiry, []})
+    end
+  end
+
   test "only offered claims survive parking and only common tags survive a reopen", context do
     alias GravitonMQ.Runtime.AMQP10.Terminus
 
@@ -1624,16 +1805,7 @@ defmodule GravitonMQ.Runtime.AMQP10.DurableQueueTest do
   end
 
   test "16 durable admissions and 16 reverse-order withdrawals need just two barriers", context do
-    counts = :ets.new(:syncs, [:public])
-
-    fault = fn
-      stage, _ when stage in [:append_write, :wal_sync, :checkpoint_sync, :directory_sync] ->
-        :ets.update_counter(counts, stage, 1, {stage, 0})
-        :ok
-
-      _, _ ->
-        :ok
-    end
+    {counts, fault} = sync_counter()
 
     config =
       config(context)

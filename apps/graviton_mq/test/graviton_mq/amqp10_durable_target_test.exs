@@ -32,10 +32,7 @@ defmodule GravitonMQ.AMQP10.DurableTargetTest do
 
     queue = child(supervisor, {Queue, "orders"})
     manager = child(supervisor, Broker)
-    id = make_ref()
-    event = [:graviton_mq, :amqp10, :stage]
-    :ok = :telemetry.attach(id, event, &__MODULE__.record_deadline/4, {manager, self()})
-    on_exit(fn -> :telemetry.detach(id) end)
+    observe_deadlines(manager)
     assert {:ok, raw} = Message.encode_sections([{:data, Value.binary("recalled")}])
     :sys.suspend(queue)
 
@@ -60,9 +57,267 @@ defmodule GravitonMQ.AMQP10.DurableTargetTest do
     await_publications(broker, "orders", 1, 1)
   end
 
+  defp observe_deadlines(manager) do
+    id = make_ref()
+    event = [:graviton_mq, :amqp10, :stage]
+    :ok = :telemetry.attach(id, event, &__MODULE__.record_deadline/4, {manager, self()})
+    on_exit(fn -> :telemetry.detach(id) end)
+  end
+
   defp child(supervisor, id) do
     {^id, pid, _, _} = List.keyfind(Supervisor.which_children(supervisor), id, 0)
     pid
+  end
+
+  test "a late durable registration reserves its name on other queues until cleanup commits",
+       %{tmp_dir: dir} do
+    {broker, _manager, second, armed, wal} = paused_registration(dir)
+
+    try do
+      assert_name_locked(second)
+      :atomics.put(armed, 1, 1)
+    after
+      send(wal, :continue)
+    end
+
+    # The late registration succeeded with no route. Its disconnect must
+    # commit before another queue can durably claim the same identity.
+    assert_receive {:sync, ^wal}, 5_000
+
+    try do
+      assert_name_locked(second)
+    after
+      send(wal, :continue)
+    end
+
+    wait_for(fn ->
+      match?(
+        {:ok, %{queue_requests: 0, queue_fences: 0, queues: %{"orders" => %{publishers: 0}}}},
+        GravitonMQ.amqp10_status(broker)
+      )
+    end)
+
+    link = sender_link(second, "shared", 1, "items")
+    wait_for(fn -> capacity(second, link) == 1 end)
+    kill(second)
+
+    wait_for(fn ->
+      match?(
+        {:ok, %{connections: 0, suspended_links: 1, queue_requests: 0}},
+        GravitonMQ.amqp10_status(broker)
+      )
+    end)
+
+    stop_supervised!(:target_broker)
+    {broker, _} = start_broker(dir, 2, queues: ["orders", "items"])
+
+    assert {:ok,
+            %{
+              suspended_links: 1,
+              queues: %{"orders" => %{publishers: 0}, "items" => %{publishers: 1}}
+            }} =
+             GravitonMQ.amqp10_status(broker)
+  end
+
+  test "a fenced registration protects only its own identity until the inventory is rebound",
+       %{tmp_dir: dir} do
+    {broker, manager, sender, _, wal} = paused_registration(dir)
+
+    try do
+      assert_receive {:queue_deadline, %{count: 1}}, 7_000
+      assert %{queue_fences: 1, queues: %{"orders" => :unavailable}} = manager_status(manager)
+      assert_name_locked(sender)
+      other = sender_link(sender, "unrelated", 1, "items")
+      wait_for(fn -> capacity(sender, other) == 1 end)
+      # The pending lease and this working Link now occupy both slots.
+      assert_refused(sender, "third", "amqp:resource-limit-exceeded")
+      assert %{queues: %{"orders" => :unavailable}} = manager_status(manager)
+    after
+      send(wal, :continue)
+    end
+
+    wait_for(fn ->
+      match?(
+        {:ok,
+         %{
+           suspended_links: 1,
+           queue_fences: 1,
+           queues: %{"orders" => %{publishers: 1}, "items" => %{publishers: 1}}
+         }},
+        GravitonMQ.amqp10_status(broker)
+      )
+    end)
+
+    # The archived lease is present again. A normal Attach still cannot
+    # steal its name without reconciling the original terminus.
+    assert_name_locked(sender)
+  end
+
+  test "a fence releases both the timed-out and abandoned registrations taken back before execution",
+       %{tmp_dir: dir} do
+    {broker, port} = start_broker(dir, 2, queues: ["orders", "items"])
+    first = client(dir, port)
+    assert {:ok, 1} = op(first, Client.open_session(first, 1))
+
+    supervisor =
+      broker
+      |> child(GravitonMQ.Runtime.Supervisor)
+      |> child(GravitonMQ.Runtime.AMQP10.Supervisor)
+
+    manager = child(supervisor, Broker)
+    queue = child(supervisor, {Queue, "orders"})
+    observe_deadlines(manager)
+    :ok = :sys.suspend(queue)
+
+    try do
+      # Neither request can leave its exchange. The first deadline fences
+      # orders and atomically recalls the second request as well.
+      for {name, count} <- [{"head", 1}, {"tail", 2}] do
+        assert {:ok, _} = attach_sender(first, name, 1, "orders")
+        wait_for(fn -> manager_status(manager).queue_requests == count end)
+      end
+
+      kill(first)
+      wait_for(fn -> match?(%{connections: 0, links: 0}, manager_status(manager)) end)
+      assert_receive {:queue_deadline, %{count: 1}}, 7_000
+      assert %{queue_fences: 1, queues: %{"orders" => :unavailable}} = manager_status(manager)
+
+      other_dir = Path.join(dir, "other")
+      File.mkdir!(other_dir)
+      second = client(other_dir, port)
+      assert {:ok, 1} = op(second, Client.open_session(second, 1))
+
+      for name <- ["head", "tail"] do
+        link = sender_link(second, name, 1, "items")
+        wait_for(fn -> capacity(second, link) == 1 end)
+      end
+
+      assert %{queues: %{"orders" => :unavailable}} = manager_status(manager)
+    after
+      :ok = :sys.resume(queue)
+    end
+
+    await_publications(broker, "orders", 0, 0)
+    await_publications(broker, "items", 0, 2)
+  end
+
+  test "a restarted Manager waits for missing lease inventories before admitting fresh identities",
+       %{tmp_dir: dir} do
+    {broker, port} = start_broker(dir, 2, queues: ["orders", "items"])
+    first = client(dir, port)
+    assert {:ok, 1} = op(first, Client.open_session(first, 1))
+    link = sender_link(first, "shared")
+    wait_for(fn -> capacity(first, link) == 1 end)
+    kill(first)
+    await_queue(broker, 0, 0)
+
+    supervisor =
+      broker
+      |> child(GravitonMQ.Runtime.Supervisor)
+      |> child(GravitonMQ.Runtime.AMQP10.Supervisor)
+
+    manager = child(supervisor, Broker)
+    queue = child(supervisor, {Queue, "orders"})
+    :ok = :sys.suspend(queue)
+
+    second =
+      try do
+        kill(manager)
+
+        wait_for(fn ->
+          case List.keyfind(Supervisor.which_children(supervisor), Broker, 0) do
+            {Broker, pid, _, _} when is_pid(pid) -> pid != manager
+            _ -> false
+          end
+        end)
+
+        # The Manager survives a timeout on its initial watch. Wait for
+        # wiring to finish without querying the stalled queue itself.
+        replacement = child(supervisor, Broker)
+        assert %{queues: %{"orders" => :unavailable}} = manager_status(replacement, 10_000)
+        assert {:ok, %{listeners: [%{port: next_port}]}} = GravitonMQ.amqp10_status(broker)
+
+        other_dir = Path.join(dir, "other")
+        File.mkdir!(other_dir)
+        second = client(other_dir, next_port)
+        assert {:ok, 1} = op(second, Client.open_session(second, 1))
+        assert_refused(second, "shared", "amqp:internal-error")
+        second
+      after
+        :ok = :sys.resume(queue)
+      end
+
+    await_publications(broker, "orders", 0, 1)
+    assert_name_locked(second)
+    link = sender_link(second, "unrelated", 1, "items")
+    wait_for(fn -> capacity(second, link) == 1 end)
+  end
+
+  defp paused_registration(dir) do
+    # Allow time for the real 5 s deadline and the independent Link
+    # exchange before the fault injector gives up on the test process.
+    {armed, pause} = pause_wal(15_000)
+    queues = ["orders", "items"]
+    {broker, port} = start_broker(dir, 2, fault: pause, queues: queues)
+    first = client(dir, port)
+    other_dir = Path.join(dir, "other")
+    File.mkdir!(other_dir)
+    second = client(other_dir, port)
+
+    for sender <- [first, second],
+        do: assert({:ok, 1} = op(sender, Client.open_session(sender, 1)))
+
+    manager =
+      broker
+      |> child(GravitonMQ.Runtime.Supervisor)
+      |> child(GravitonMQ.Runtime.AMQP10.Supervisor)
+      |> child(Broker)
+
+    observe_deadlines(manager)
+    :atomics.put(armed, 1, 1)
+    assert {:ok, ref} = attach_sender(first, "shared", 1, "orders")
+    assert_receive {:sync, wal}, 5_000
+
+    try do
+      refute_received {:graviton_mq, ^first, {:operation, ^ref, _}}
+      kill(first)
+
+      wait_for(fn ->
+        match?(%{connections: 1, links: 0, queue_fences: 0}, manager_status(manager))
+      end)
+
+      {broker, manager, second, armed, wal}
+    rescue
+      error ->
+        send(wal, :continue)
+        reraise error, __STACKTRACE__
+    end
+  end
+
+  # Read the Manager part of status only while the queue is deliberately paused.
+  defp manager_status(manager, timeout \\ 5_000) do
+    exchange = :ets.new(:status, [:public])
+    token = make_ref()
+
+    try do
+      :ok = GenServer.call(manager, {:status, exchange, token}, timeout)
+      :ets.lookup_element(exchange, token, 2)
+    after
+      :ets.delete(exchange)
+    end
+  end
+
+  defp assert_name_locked(sender), do: assert_refused(sender, "shared", "amqp:resource-locked")
+
+  defp assert_refused(sender, name, condition) do
+    assert {:error, :unsupported_link} = op(sender, attach_sender(sender, name, 1, "items"))
+
+    assert_receive {:graviton_mq, ^sender,
+                    {:session, 1,
+                     {:detached, {%Value{value: ^name}, :sender}, {:peer_detach, error}}}},
+                   2_000
+
+    assert error.condition == Value.symbol(condition)
   end
 
   test "a client killed during enqueue recovers its outcome explicitly on a new broker", %{
@@ -398,20 +653,19 @@ defmodule GravitonMQ.AMQP10.DurableTargetTest do
   end
 
   defp sender_link(client, name, sid \\ 1, queue \\ "orders") do
-    assert {:ok, link} =
-             op(
-               client,
-               Client.attach(client, sid, name, :sender,
-                 address: Value.string(queue),
-                 resume_timeout: 120,
-                 durable_terminus: true
-               )
-             )
-
+    assert {:ok, link} = op(client, attach_sender(client, name, sid, queue))
     link
   end
 
-  defp pause_wal do
+  defp attach_sender(client, name, sid, queue) do
+    Client.attach(client, sid, name, :sender,
+      address: Value.string(queue),
+      resume_timeout: 120,
+      durable_terminus: true
+    )
+  end
+
+  defp pause_wal(timeout \\ 8_000) do
     armed = :atomics.new(1, [])
     parent = self()
 
@@ -423,7 +677,7 @@ defmodule GravitonMQ.AMQP10.DurableTargetTest do
           receive do
             :continue -> :ok
           after
-            8_000 -> {:error, :eio}
+            timeout -> {:error, :eio}
           end
         else
           :ok

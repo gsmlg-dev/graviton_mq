@@ -56,15 +56,18 @@ defmodule GravitonMQBench.Timeline do
   end
 
   def stop(t) do
+    stop_heartbeat(t)
+    :ets.delete(t.table)
+    :ok
+  end
+
+  def stop_heartbeat(t) do
     ref = Process.monitor(t.timer)
     Process.exit(t.timer, :kill)
 
     receive do
       {:DOWN, ^ref, _, _, _} -> :ok
     end
-
-    :ets.delete(t.table)
-    :ok
   end
 
   def now_unix_us(t), do: t.unix + (System.monotonic_time(:microsecond) - t.origin)

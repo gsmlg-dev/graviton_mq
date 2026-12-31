@@ -83,6 +83,7 @@ defmodule GravitonMQ.Runtime.Telemetry do
              :publication_checkpoint,
              :publication_retire,
              :publication_group_commit,
+             :registration_group_commit,
              :publication_resume,
              :publication_activate,
              :pump,

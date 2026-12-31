@@ -426,6 +426,31 @@ defmodule GravitonMQ.Queue.MachineTest do
              )
   end
 
+  test "fresh registration preserves other leases, their claims and exclusions" do
+    {state, delivery, _} = claimed()
+    command = {:register_consumer, :fresh, "other", 2}
+    {next, effects} = Machine.apply(state, command)
+    assert event_types(effects) == ["consumer_registered"]
+    assert next.claims == state.claims
+    assert next.messages == state.messages
+
+    {state, _} =
+      Machine.apply(
+        state,
+        {:settle, :modify, "c", 1, delivery.id,
+         %Outcome.ModifyAndMakeAvailable{undeliverable_here?: true}}
+      )
+
+    {state, _} = Machine.apply(state, {:lease_deadline, :lease, "c", 1, 10})
+    {next, _} = Machine.apply(state, command)
+    assert next.lease_deadlines == %{"c" => 10}
+    assert next.messages == state.messages
+    {_, effects} = Machine.apply(next, {:claim, :pull, "c", 1, 1, 4096})
+    assert deliveries(effects) == []
+    {_, effects} = Machine.apply(next, {:claim, :pull, "other", 2, 1, 4096})
+    assert length(deliveries(effects)) == 1
+  end
+
   test "disconnect and lease replacement return responsibility once and fence old traffic" do
     {state, delivery, original} = claimed()
     {state, effects} = Machine.apply(state, {:register_consumer, :replace, "c", 2})

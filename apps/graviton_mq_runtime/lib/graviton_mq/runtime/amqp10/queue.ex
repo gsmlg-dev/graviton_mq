@@ -12,7 +12,8 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   log. Opt-in local durability returns `{:ok, {:accepted_durable, commit_ref}}`
   after the event WAL reaches that durable-through boundary. Up to 16 adjacent
   enqueues, single-credit claims, consumer retirements and publication
-  retirements share a sync in mailbox order.
+  retirements share a sync in mailbox order. Fresh durable registrations
+  use separate groups of up to 16 ordered registration/deadline pairs.
   Each enqueue receives the same inclusive end reference for its group.
   Every persistent transition is synchronized before its effects escape.
   Recovery streams real logical events, validates stable identities and
@@ -182,7 +183,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     {:noreply, save(state, next)}
   end
 
-  # Stage adjacent one-event commands in mailbox order, including a claim of
+  # Stage adjacent data commands in mailbox order, including a claim of
   # a just-staged enqueue. Each intermediate state is replayable on its own.
   # FIFO reads, other commands, timers and monitors cross the barrier first.
   defp group_kind({:publish, _, _, _, {:enqueue, bytes, _, _, _}}) when is_binary(bytes),
@@ -192,6 +193,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   defp group_kind({:claim, _, _, 1, _}), do: :claim
   defp group_kind({:settle, _, _, _, %Outcome.Retire{}}), do: :retire
   defp group_kind({:forget_publication, _, _, _}), do: :publication
+  defp group_kind({:register_terminus, _, _}), do: :registration
   defp group_kind(_), do: nil
 
   # Let one ordinary consumer use new credit behind its own retirement.
@@ -250,11 +252,27 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   defp dispatch(request, waiter, %{persistence: p, storage_failure: nil} = data)
        when not is_nil(p) do
     kind = group_kind(request)
+
+    # Do not consume a provisional lease or change the scheduling of data
+    # commands behind a registration. Both directions cross a FIFO barrier.
+    case data.group do
+      %{kind: pending} when pending != kind and :registration in [pending, kind] ->
+        dispatch_durable(kind, request, waiter, flush(data))
+
+      _ ->
+        dispatch_durable(kind, request, waiter, data)
+    end
+  end
+
+  defp dispatch(request, waiter, data), do: dispatch_now(request, waiter, data)
+
+  defp dispatch_durable(kind, request, waiter, data) do
     pending = if data.group, do: data.group.machine, else: data.machine
     deadline = Machine.next_expiry(pending)
 
     cond do
-      is_nil(kind) or (is_integer(deadline) and deadline <= System.system_time(:millisecond)) ->
+      data.storage_failure != nil or is_nil(kind) or
+          (is_integer(deadline) and deadline <= System.system_time(:millisecond)) ->
         dispatch_now(request, waiter, data)
 
       # An idle single consumer needs no speculative copy, WAL size
@@ -267,8 +285,6 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
         stage(kind, request, waiter, data, pending, false)
     end
   end
-
-  defp dispatch(request, waiter, data), do: dispatch_now(request, waiter, data)
 
   defp dispatch_now(request, {from, _, _} = waiter, data) do
     {:reply, result, next} = call(request, from, data |> flush() |> expire_due())
@@ -312,7 +328,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
            data.group ||
              %{
                marker: make_ref(),
-               adaptive: adaptive?(data),
+               adaptive: kind != :registration and adaptive?(data),
                events: [],
                observers: [],
                ack: nil,
@@ -329,7 +345,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
         observers: group.observers,
         ack: group.ack,
         machine: next,
-        events: [event | group.events],
+        events: prepend_events(event, group.events),
         waiters: [{waiter, started, result} | group.waiters],
         remaining: group.remaining - size - charge
       }
@@ -360,6 +376,9 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     end
   end
 
+  defp prepend_events([registration, deadline], acc), do: [deadline, registration | acc]
+  defp prepend_events(%Event{} = event, acc), do: [event | acc]
+
   defp defer_claim(%{group: nil} = data, waiter, _started) do
     reply(waiter, :deferred)
     data
@@ -372,6 +391,24 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
   defp finish_stage(data, group) do
     data = %{data | group: group}
     if length(group.waiters) == @group_size, do: flush(data), else: data
+  end
+
+  # Stage only new leases. Replacement can release outstanding claims and
+  # must recheck ownership against committed state. No process monitors or
+  # replies can escape the speculative machine.
+  defp prepare({:register_terminus, id, owner}, caller, data, pending, op) do
+    with false <- Map.has_key?(pending.consumers, id),
+         :ok <- validate_terminus(pending, id),
+         :ok <- live_owner(owner),
+         :ok <- registration_controller(data, id, caller),
+         {:ok, generation} <- next_generation(pending),
+         {registered, [{:event, registration} | effects]} <-
+           Machine.apply(pending, {:register_consumer, op, id, generation}),
+         {:operation, ^op, {:ok, :registered}} <- List.last(effects),
+         {next, [{:event, deadline}, {:operation, ^op, {:ok, :updated}}]} <-
+           Machine.apply(registered, {:lease_deadline, op, id, generation, nil}) do
+      {:ok, next, [registration, deadline], {:attach, id, generation, owner, caller}, 0}
+    end
   end
 
   defp prepare({:enqueue, _, _, _, _} = request, _, _, pending, op) do
@@ -444,8 +481,12 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
 
     next =
       case Persistence.commit(data.persistence, events, data.machine, group.machine) do
-        {:ok, p} -> committed(data, p, group.machine)
-        {:error, reason} -> %{data | storage_failure: reason}
+        {:ok, p} ->
+          next = committed(data, p, group.machine)
+          if group.kind == :registration, do: attach_group(next, waiters), else: next
+
+        {:error, reason} ->
+          %{data | storage_failure: reason}
       end
 
     stage =
@@ -454,6 +495,7 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
         :claim -> :claim_group_commit
         :retire -> :retire_group_commit
         :publication -> :publication_group_commit
+        :registration -> :registration_group_commit
         :mixed -> :mixed_group_commit
       end
 
@@ -468,6 +510,10 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
 
           next.storage_failure ->
             {:error, next.storage_failure}
+
+          match?({:attach, _, _, _, _}, prepared) ->
+            {:attach, _, generation, _, _} = prepared
+            {:ok, generation}
 
           prepared == :receipt ->
             {:ok, {:accepted_durable, next.persistence.durable}}
@@ -496,6 +542,17 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
       end
 
     complete_observers(next, group)
+  end
+
+  defp attach_group(data, waiters) do
+    Enum.reduce(waiters, data, fn
+      {_, _, {:attach, id, generation, owner, controller}}, acc ->
+        attach_consumer(acc, id, generation, owner, controller)
+
+      # A missed optional follow-up may be waiting on this barrier.
+      {_, _, :deferred}, acc ->
+        acc
+    end)
   end
 
   defp message({:enqueue, raw, wire_format, index, durable?}) do
@@ -642,10 +699,12 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     end
   end
 
+  # Isolated fallback for replacements, due expiry and tight WAL limits.
   # A crash between these two commits leaves an ordinary registration,
   # which startup releases. The Attach may only succeed after both commits.
   defp call({:register_terminus, id, owner}, from, state) do
-    if state.persistence != nil and Terminus.decode(id) != nil do
+    with true <- state.persistence != nil,
+         :ok <- validate_terminus(state.machine, id) do
       case call({:register, id, owner}, from, state) do
         {:reply, {:ok, generation}, state} ->
           {state, result, []} = deadline(state, id, generation, nil)
@@ -655,14 +714,15 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
           other
       end
     else
-      {:reply, {:error, :durability_unsupported}, state}
+      false -> {:reply, {:error, :durability_unsupported}, state}
+      {:error, _} = error -> {:reply, error, state}
     end
   end
 
   defp call({:register, id, owner}, {controller, _tag}, state) do
     with :ok <- live_owner(owner),
          :ok <- registration_controller(state, id, controller),
-         {:ok, generation} <- next_generation(state) do
+         {:ok, generation} <- next_generation(state.machine) do
       {next, result, []} =
         transition(state, fn op -> {:register_consumer, op, id, generation} end)
 
@@ -1300,10 +1360,27 @@ defmodule GravitonMQ.Runtime.AMQP10.Queue do
     end
   end
 
-  defp next_generation(%{machine: %{last_registration_generation: @max_generation}}),
+  # Two nonces can name the same logical terminus. Replay requires a
+  # unique identity even if a previous Attach lost its reply and cleanup
+  # is still in the mailbox. Check the same invariant on the fallback.
+  defp validate_terminus(machine, id) do
+    case Terminus.decode(id) do
+      nil ->
+        {:error, :durability_unsupported}
+
+      %{id: key} ->
+        if Enum.any?(machine.lease_deadlines, fn {other, _} ->
+             other != id and Terminus.decode(other).id == key
+           end),
+           do: {:error, :terminus_in_use},
+           else: :ok
+    end
+  end
+
+  defp next_generation(%{last_registration_generation: @max_generation}),
     do: {:error, :generation_exhausted}
 
-  defp next_generation(state), do: {:ok, state.machine.last_registration_generation + 1}
+  defp next_generation(machine), do: {:ok, machine.last_registration_generation + 1}
 
   defp live_owner(owner) do
     cond do

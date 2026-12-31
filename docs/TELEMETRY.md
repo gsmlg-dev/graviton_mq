@@ -188,6 +188,7 @@ groups and credit grants.
 | `:publication_settle` | Broker settlement command to its completion, including the sender Disposition on success |
 | `:publication_retire` | Tagged cleanup after sender settlement or abort, through queue reply |
 | `:publication_group_commit` | First staged publication retirement to commit result, with record count |
+| `:registration_group_commit` | First staged durable registration to commit result before replies. Count is WAL records, two per new Source or Target, up to 32. Excludes isolated fallback. Check storage status for failures |
 | `:mixed_group_commit` | First staged command to commit result for a group of different kinds, with total record count |
 
 `:enqueue` includes durable Target publication requests. The queue, stage

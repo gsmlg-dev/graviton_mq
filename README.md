@@ -413,6 +413,13 @@ CI runs the same substantive checks with Elixir 1.18.4 and OTP 28.5.0.1.
 
 ## Releases and Hex packages
 
+[0.15.0](docs/releases/0.15.0.md) groups fresh durable AMQP Source and
+Target registrations, protects identities while cleanup is pending and
+coalesces small queued MQTT TLS writes. The
+[qualification guide](docs/qualification/2026-12-31-phase15.md) separates
+64 simultaneous Attach operations from post-attach delivery and sustained
+publisher traffic.
+
 [0.14.0](docs/releases/0.14.0.md) adapts AMQP batching to sustained
 sync cost and ready work, and avoids copying complete queues and blocked
 publisher routes for repeated scheduling decisions. The

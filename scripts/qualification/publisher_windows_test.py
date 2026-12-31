@@ -9,20 +9,20 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import ablation
+import attach
 from publisher_windows import (
     LATENCIES, PHASES, PUBLISHERS, SYNC, TRANSFER, VERSIONS, aggregate, comparison, emit_csv,
     check_builds, emit_status_events, matrix, measure, report, sample, schedule, variants,
 )
 
 
-def timeline(version=VERSIONS[-1]):
+def timeline():
     counts = dict(status_count=20, status_ready=19, status_unresponsive=1, status_max_us=799000,
                   status_timeout=0, status_storage_error=0, status_error=0, status_unavailable=0,
                   status_over_750ms=2, status_interval_ms=1000, status_periodic_count=16,
-                  status_query_count=0, heartbeat_count=100, heartbeat_max_lag_us=3000,
+                  status_query_count=20, heartbeat_count=100, heartbeat_max_lag_us=3000,
                   driver=dict(heartbeat_count=101, heartbeat_max_lag_us=4567), events=[])
-    if version == VERSIONS[-1]:
-        counts.update(status_query_count=20, **{key: 600 for key in PHASES})
+    counts.update({key: 600 for key in PHASES})
     return counts
 
 
@@ -55,7 +55,10 @@ def document(version, delay=0):
         row["broker"][field] = histogram(42, 6000, 8000)
     if delay:
         row["broker"]["injected_sync_us"] = histogram(42, 5100, 5900)
-    row["broker"]["timeline"] = timeline(version)
+    if version == VERSIONS[-1]:
+        row["broker"].update(registration_group_size=dict(count=2, total=16),
+                             registration_group_commit_us=histogram(2, 6000, 8000))
+    row["broker"]["timeline"] = timeline()
     return dict(profile="fairness", accounting_version=2, results=[row],
                 environment=dict(measure_ms=40000, warmup_ms=1000))
 
@@ -77,6 +80,49 @@ class MatrixTest(unittest.TestCase):
         self.assertEqual(matrix([1], 12, window=1), [(1, 1, 0), (1, 1, 12)])
         with self.assertRaisesRegex(ValueError, "sync delay"):
             matrix([64], -1)
+
+    @patch("sys.stdout", new_callable=StringIO)
+    @patch("attach.subprocess.run")
+    def test_registration_pairs_gate_candidate_reads_and_preserve_failures(self, run, out):
+        def fake_run(command, cwd, stdout, stderr):
+            delay = int(command[command.index("--sync-delay-ms") + 1])
+            self.assertEqual("--require-ready" in command, cwd == VERSIONS[-1])
+            status = dict(timeline(), misses=1)
+            if cwd == VERSIONS[-1] and run.call_count != 2:
+                status.update(status_ready=20, status_unresponsive=0, misses=0)
+            cold = dict(status, attached=64, failed=0, records=128, syncs=128,
+                        gate_to_attach_us=dict(count=64))
+            if cwd == VERSIONS[-1]:
+                cold.update(syncs=4, registration_group_size=dict(count=4, total=128))
+            steady = dict(status, accepted=64, delivered=64, settled=64, retired=64)
+            row = dict(runtime=cwd, client=cwd, publishers=64, sync_delay_ms=delay,
+                       cold=cold, steady=steady)
+            if run.call_count == 3:
+                cold["registration_group_size"]["total"] = 64
+            if run.call_count == 4:
+                steady["retired"] = 63
+            if run.call_count == 5:
+                row["client"] = VERSIONS[0]
+            if run.call_count != 6:
+                print("ATTACH_RESULT", json.dumps(row), file=stdout)
+            return SimpleNamespace(returncode=int(run.call_count == 7))
+
+        run.side_effect = fake_run
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = attach.compare({v: v for v in VERSIONS}, tmp, Path(tmp))
+            self.assertEqual(len(list(Path(tmp).glob("*.log"))), 20)
+        self.assertEqual(len(rows), 20)
+        self.assertEqual([i for i, r in enumerate(rows, 1) if "error" in r], [2, 3, 4, 5, 6, 7])
+        self.assertIn("status missed", rows[1]["error"])
+        self.assertIn("registration groups", rows[2]["error"])
+        self.assertIn("post-attach", rows[3]["error"])
+        self.assertIn("version", rows[4]["error"])
+        self.assertEqual(rows[6]["exit_code"], 1)
+        for delay in (0, 5):
+            for i in range(5):
+                pair = [r["version"] for r in rows
+                        if r["repeat"] == i + 1 and r["sync_delay_ms"] == delay]
+                self.assertEqual(tuple(pair), VERSIONS if (i + delay) % 2 == 0 else VERSIONS[::-1])
 
     def test_idle_publisher_fails_either_version(self):
         for v in VERSIONS:
@@ -135,6 +181,9 @@ class MatrixTest(unittest.TestCase):
             lambda r: r["receivers"][2].update(in_window=0),
             lambda r: r["drained_queue"].update(pending_publications=1),
             lambda r: r["broker"]["publication_retire_us"].update(count=95),
+            lambda r: r["broker"].pop("registration_group_size"),
+            lambda r: r["broker"]["registration_group_size"].update(total=8),
+            lambda r: r["broker"]["registration_group_commit_us"].update(count=1),
             lambda r: r["post_transfer_us"].update(count=80),
             lambda r: r["e2e_latency_us"].update(count=80),
             lambda r: r.update(throughput=2.3),
@@ -299,8 +348,8 @@ class MatrixTest(unittest.TestCase):
         doc = document(VERSIONS[0])
         baseline = sample(doc, 8, 16, 0, VERSIONS[0], 1, 40)
         self.assertEqual(baseline["status_count"], 20)
-        self.assertEqual(baseline["status_query_count"], 0)
-        self.assertNotIn("status_barrier_max_us", baseline)
+        self.assertEqual(baseline["status_query_count"], 20)
+        self.assertEqual(baseline["status_barrier_max_us"], 600)
         doc["results"][0]["broker"].pop("timeline")
         with self.assertRaisesRegex(ValueError, "missing timeline"):
             sample(doc, 8, 16, 0, VERSIONS[0], 1, 40)
@@ -308,6 +357,18 @@ class MatrixTest(unittest.TestCase):
         doc["results"][0]["broker"]["timeline"].update(
             status_unresponsive=0, status_timeout=1, status_query_count=19)
         self.assertEqual(sample(doc, 8, 16, 0, version, 1, 40)["status_misses"], 1)
+
+    def test_phase_counters_required_for_both_releases(self):
+        for version in VERSIONS:
+            for key in (*PHASES, "status_query_count"):
+                doc = document(version)
+                doc["results"][0]["broker"]["timeline"].pop(key)
+                with self.assertRaisesRegex(ValueError, "missing status"):
+                    sample(doc, 8, 16, 0, version, 1, 40)
+            doc = document(version)
+            doc["results"][0]["broker"]["timeline"]["status_query_count"] = 0
+            with self.assertRaisesRegex(ValueError, "incomplete status"):
+                sample(doc, 8, 16, 0, version, 1, 40)
 
     def test_medians_ratios_worst_replicates_and_nonblocking_targets(self):
         previous, current = VERSIONS
@@ -322,10 +383,10 @@ class MatrixTest(unittest.TestCase):
             ])
         medians = [aggregate(group) for group in groups]
         ratios = comparison(medians, zip(*groups))
-        self.assertEqual(ratios["vs_0.13.0"]["throughput"], 0.95)
-        self.assertEqual(ratios["vs_0.13.0"]["accept_latency_us"], 0.6)
-        self.assertIsNone(ratios["vs_0.13.0"]["pre_transfer_us"])
-        self.assertEqual(ratios["vs_0.13.0"]["e2e_latency_us"], 0.6)
+        self.assertEqual(ratios["vs_" + previous]["throughput"], 0.95)
+        self.assertEqual(ratios["vs_" + previous]["accept_latency_us"], 0.6)
+        self.assertIsNone(ratios["vs_" + previous]["pre_transfer_us"])
+        self.assertEqual(ratios["vs_" + previous]["e2e_latency_us"], 0.6)
         self.assertEqual(ratios["targets"], dict(jain_ge_0_99=False,
                                                  throughput_ge_95pct_control=True,
                                                  p99s_below_control=True,
@@ -367,7 +428,11 @@ class MatrixTest(unittest.TestCase):
                                    out.getvalue().splitlines()))
         self.assertEqual([r["claim_in_group_count"] for r in rows], ["0", "45", "", "45"])
         self.assertEqual([r["claim_deferred_count"] for r in rows], ["0", "9", "", "9"])
-        self.assertEqual([r["status_barrier_max_us"] for r in rows], ["", "600", "", "600"])
+        self.assertEqual([r["status_query_count"] for r in rows], ["20", "20", "", "20"])
+        for key in PHASES:
+            self.assertEqual([r[key] for r in rows], ["600", "600", "", "600"])
+        self.assertEqual([r["registration_groups"] for r in rows], ["", "2", "", "2"])
+        self.assertEqual([r["registration_records"] for r in rows], ["", "16", "", "16"])
         self.assertEqual(rows[2]["status"], "failed")
         self.assertEqual(rows[2]["wal_sync_us"], "")
         self.assertEqual(rows[3]["repeat"], "median")

@@ -2,6 +2,11 @@ defmodule GravitonMQ.Runtime.MQTT.Writer do
   @moduledoc false
   use GenServer, restart: :temporary
 
+  # Small packets already waiting in the mailbox can share a single TLS
+  # record. Never wait for more input or extend the socket send timeout.
+  @tls_packet_bytes 512
+  @tls_batch 32
+
   def start_link(options), do: GenServer.start_link(__MODULE__, options)
 
   # Obtain once, before admitting writes. Admission never calls the writer,
@@ -23,7 +28,7 @@ defmodule GravitonMQ.Runtime.MQTT.Writer do
         true = :ets.insert(handle.table, {token, send_id, bytes})
         # sys keeps debug-ring messages outside format_status/1. Keep both the
         # packet and its caller's correlation value out of that ring entirely.
-        send(handle.pid, {:write, token})
+        send(handle.pid, {:write, token, size})
         :ok
       else
         :ets.update_counter(handle.table, :credits, [{2, -1}, {3, -size}])
@@ -60,6 +65,8 @@ defmodule GravitonMQ.Runtime.MQTT.Writer do
        connection_id: Keyword.fetch!(options, :connection_id),
        generation: Keyword.fetch!(options, :generation),
        socket: Keyword.fetch!(options, :socket),
+       tls_pending: [],
+       tls_flush: false,
        transport: Keyword.fetch!(options, :transport),
        handle: %{pid: self(), table: table, max_packets: max_packets, max_bytes: max_bytes}
      }}
@@ -73,18 +80,48 @@ defmodule GravitonMQ.Runtime.MQTT.Writer do
   @impl true
   def handle_info(message, state), do: protect(fn -> info(message, state) end)
 
-  defp info({:write, token}, state) do
-    # DOWN can be behind already admitted writes in the mailbox. Do not drain
-    # that queue after its broker or reader has died.
-    if Process.alive?(state.owner) and Process.alive?(state.lifetime_owner) do
-      [{^token, send_id, bytes}] = :ets.take(state.handle.table, token)
-      result = socket_send(state.transport, state.socket, bytes)
-      :ets.update_counter(state.handle.table, :credits, [{2, -1}, {3, -byte_size(bytes)}])
+  # One marker behind the current burst. Store only unguessable references
+  # in the process state. Keep every packet charged until SSL.send returns.
+  defp info({:write, token, size}, %{transport: :tls} = state)
+       when size <= @tls_packet_bytes do
+    unless state.tls_flush, do: send(self(), :flush_tls)
+    pending = [token | state.tls_pending]
+    state = %{state | tls_pending: pending, tls_flush: true}
 
-      send(
-        state.owner,
-        {:mqtt_write, state.connection_id, state.generation, send_id, result}
-      )
+    if length(pending) == @tls_batch, do: flush_tls(state), else: {:noreply, state}
+  end
+
+  defp info(:flush_tls, state), do: flush_tls(%{state | tls_flush: false})
+
+  defp info({:write, token, _size}, state) do
+    with {:noreply, state} <- flush_tls(state), do: write(state, [token])
+  end
+
+  defp info({:DOWN, monitor, :process, _pid, _reason}, state)
+       when monitor == state.owner_monitor or monitor == state.lifetime_monitor,
+       do: {:stop, :normal, state}
+
+  defp info(_message, state), do: {:noreply, state}
+
+  defp flush_tls(%{tls_pending: []} = state), do: {:noreply, state}
+
+  defp flush_tls(state),
+    do: write(%{state | tls_pending: []}, Enum.reverse(state.tls_pending))
+
+  defp write(state, tokens) do
+    # DOWN may be behind queued writes. Never drain after an owner exits.
+    if Process.alive?(state.owner) and Process.alive?(state.lifetime_owner) do
+      {ids, data} = take(state.handle.table, tokens)
+      result = socket_send(state.transport, state.socket, data)
+
+      :ets.update_counter(state.handle.table, :credits, [
+        {2, -length(ids)},
+        {3, -IO.iodata_length(data)}
+      ])
+
+      Enum.each(ids, fn id ->
+        send(state.owner, {:mqtt_write, state.connection_id, state.generation, id, result})
+      end)
 
       case result do
         :ok -> {:noreply, state}
@@ -95,11 +132,19 @@ defmodule GravitonMQ.Runtime.MQTT.Writer do
     end
   end
 
-  defp info({:DOWN, monitor, :process, _pid, _reason}, state)
-       when monitor == state.owner_monitor or monitor == state.lifetime_monitor,
-       do: {:stop, :normal, state}
+  # Single writes (including TCP and WebSocket) retain their binary form.
+  defp take(table, [token]) do
+    {id, packet} = take_packet(table, token)
+    {[id], packet}
+  end
 
-  defp info(_message, state), do: {:noreply, state}
+  defp take(table, tokens),
+    do: Enum.unzip(Enum.map(tokens, &take_packet(table, &1)))
+
+  defp take_packet(table, token) do
+    [{^token, id, packet}] = :ets.take(table, token)
+    {id, packet}
+  end
 
   @impl true
   def format_status(status),

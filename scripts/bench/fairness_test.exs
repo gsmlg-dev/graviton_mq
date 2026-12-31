@@ -775,6 +775,7 @@ defmodule GravitonMQBench.FairnessTest do
           publication_settle: 1,
           publication_retire: 1,
           publication_group_commit: 12,
+          registration_group_commit: 32,
           publication_checkpoint: 1,
           publication_resume: 1,
           publication_activate: 1,
@@ -803,6 +804,8 @@ defmodule GravitonMQBench.FairnessTest do
     result = Observation.snapshot(table)
     assert result.pending_publications.p99 == 14
     assert result.publication_group_size.p99 == 12
+    assert result.registration_group_size.total == 32
+    assert result["registration_group_commit_us"].p99 == 56
 
     assert result["queue_deadline_us"].p99 == 56
 
